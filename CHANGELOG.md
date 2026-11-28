@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+## [4.5.0] - 2026-11-28
+
+### Added
+
+- **AICode support (Phases 1–4)**: Adds the `https://www.googleapis.com/auth/aicode` OAuth scope, a `v1alpha` client (`fetchConfig`, `fetchLicenses`) and payload/SSE translation for `aicode.googleapis.com`, dual routing (AICode for eligible models in `availableExperiences`, CCPA fallback otherwise), `v1alpha:fetchQuotaStatus` polling merged with CCPA catalog discovery, and a `missing-aicode-scope` auth warning surfaced in `/api/status`, Overview, Accounts, and AccountDetail. Auto-warmup now defaults to off. See [`docs/aicode-support-plan.md`](docs/aicode-support-plan.md).
+- **Dynamic Antigravity quota groups and windows**: Supports dynamically advertised quota groups/windows (`Argon`, `Gemini Models`, `Claude/GPT`, and custom pools) with per-window dashboard breakdowns, cooldown isolation, and self-healing resets.
+- **SSE keepalive configuration**: New `sseKeepaliveIntervalMs` (default `15000`) writes a `: ping` comment on idle SSE streams so proxies do not drop slow reasoning responses. `0` disables it.
+- **`USE_AICODE` toggle**: `auto` (default) follows Google's `enable-inference-traffic-migration` experiment, `false`/`off` never uses AICode, and `true`/`on` forces it for eligible personal accounts with the `aicode` scope. `TUXEVIL_ROTATOR_USE_AICODE` is accepted as an alias.
+
+### Changed
+
+- **Google Antigravity parity**: Aligns wire `User-Agent`, ProtoJSON metadata, `SystemInstruction`/identity prompt composition, `sessionId`, `requestId`, single-account retry curves, and `onboardUser` payloads with the current Antigravity client; the default Antigravity version is now `2.35.2`.
+- **`sticky-quota` draining**: Drains one account sequentially down to 0% before rotating, skipping `rotateOnQuotaDrop` and least-loaded scatter, queuing on concurrency saturation, and restoring the preferred account after cooldowns.
+- **Quota polling**: Adds `0.85x–1.20x` jitter, idle backoff, and staggered per-account spacing to scheduled polls.
+- **Kickstart selection**: Chooses an active eligible alternative when the default model is disabled, and uses `gemini-3.8-flash-tiered` as the default Gemini kickstart model.
+
+### Fixed
+
+- Stops cascading HTTP 401/403 responses across endpoints and avoids sending `X-Goog-User-Project` unless explicitly enabled with `GOOG_USER_PROJECT`.
+- Preserves dynamic account catalogs when a refresh fails and matches Carbon/Pro access rules for model discovery.
+- Aligns the default upstream headers timeout with the stream idle limit, strips framing and hop-by-hop headers case-insensitively, flushes multibyte UTF-8 safely, bounds error-body reads, and keeps in-flight lease symmetry.
+- Hardens compatibility schema sanitization, telemetry receiver streaming/auth/pricing, and telemetry URL normalization.
+- Sanitizes non-string enums and `const` unions for Gemini schemas.
+
+### Security
+
+- Resolves CodeQL URL-substring sanitization and clear-text logging alerts.
+
+### Contributors
+
+- Thanks to [@javargasm](https://github.com/javargasm) (Jeisson Alexander Vargas Marroquin) for the consolidated Antigravity parity, AICode support, sticky-quota draining, and proxy/streaming hardening work in [PR #55](https://github.com/tuxevil/tuxevil-rotator/pull/55), which supersedes [PR #51](https://github.com/tuxevil/tuxevil-rotator/pull/51), [PR #52](https://github.com/tuxevil/tuxevil-rotator/pull/52), and [PR #53](https://github.com/tuxevil/tuxevil-rotator/pull/53), plus the Gemini schema sanitization fix in [PR #54](https://github.com/tuxevil/tuxevil-rotator/pull/54).
+
 ## [4.4.9] - 2026-11-24
 
 ### Fixed
