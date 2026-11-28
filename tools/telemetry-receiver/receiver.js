@@ -4823,7 +4823,7 @@ warmFlagDedupCache();
 server.listen(PORT, "0.0.0.0", () => {
 	console.log(`Telemetry receiver listening on 0.0.0.0:${PORT}`);
 	console.log(`Data dir: ${DATA_DIR}`);
-	console.log(`Trusted proxies: ${TRUSTED_PROXIES_RAW}`);
+	console.log(`Trusted proxies: ${TRUSTED_PROXY_TOKENS.size} configured`);
 	if (STATS_TOKEN) {
 		console.log("Stats: protected by STATS_TOKEN");
 	} else {

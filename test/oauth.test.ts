@@ -182,9 +182,10 @@ describe("oauth fallback credentials warning", () => {
 	});
 
 	it("includes the aicode scope in OAuth SCOPES and auth URLs", () => {
-		assert.ok(SCOPES.includes("https://www.googleapis.com/auth/aicode"));
+		const aicodeScope = "https://www.googleapis.com/auth/aicode";
+		assert.ok(SCOPES.some((scope) => scope === aicodeScope));
 		const url = new URL(buildAuthUrl("state-1", "challenge-1"));
 		const scopes = (url.searchParams.get("scope") ?? "").split(/\s+/);
-		assert.ok(scopes.includes("https://www.googleapis.com/auth/aicode"));
+		assert.ok(scopes.some((scope) => scope === aicodeScope));
 	});
 });
