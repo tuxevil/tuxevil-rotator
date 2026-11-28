@@ -1,7 +1,9 @@
 // Runtime discovery for the OpenCode Zen model catalog.
 //
-// `/zen/v1/models` is public, so discovery works before the first login and
-// keeps working when every Zen account is temporarily unusable.
+// `/zen/v1/models` is public and returns the full catalog when called without
+// an Authorization header. Authenticated requests return only the subset
+// enabled in that single workspace, which would hide models and cause the
+// catalog to flap between accounts.
 
 import { fetchWithRetry } from "../../fetch-with-retry.js";
 import type { AccountRuntime } from "../../types.js";
@@ -13,26 +15,22 @@ import {
   setDiscoveredOpenCodeZenModels,
   type OpenCodeZenModelSpec,
 } from "./catalog.js";
-import { getOpenCodeZenApiKey, OPENCODE_ZEN_PROVIDER_ID } from "./credentials.js";
+import { OPENCODE_ZEN_PROVIDER_ID } from "./credentials.js";
 
 /**
- * Fetch and cache the live catalog. Returns null on network, HTTP or parse
- * failure; callers keep the previous (or curated) list in that case.
+ * Fetch and cache the live public catalog. Returns null on network, HTTP or
+ * parse failure; callers keep the previous (or curated) list in that case.
  */
 export async function discoverOpenCodeZenModels(
   account?: AccountRuntime,
 ): Promise<OpenCodeZenModelSpec[] | null> {
-  const apiKey = account ? getOpenCodeZenApiKey(account.config) : undefined;
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-    "User-Agent": OPENCODE_ZEN_USER_AGENT,
-  };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
   try {
     const response = await fetchWithRetry(OPENCODE_ZEN_MODELS_URL, {
       method: "GET",
-      headers,
+      headers: {
+        Accept: "application/json",
+        "User-Agent": OPENCODE_ZEN_USER_AGENT,
+      },
       timeoutMs: 8000,
       dispatcher: account
         ? getAccountProxyDispatcher(account, OPENCODE_ZEN_PROVIDER_ID)

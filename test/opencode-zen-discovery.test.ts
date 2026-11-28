@@ -11,6 +11,7 @@ import {
   parseOpenCodeZenCatalogResponse,
   setDiscoveredOpenCodeZenModels,
 } from "../src/providers/opencode-zen/catalog.js";
+import { discoverOpenCodeZenModels } from "../src/providers/opencode-zen/discovery.js";
 
 function model(overrides: Record<string, unknown>): Record<string, unknown> {
   return {
@@ -123,5 +124,32 @@ describe("OpenCode Zen dynamic catalog", () => {
         ollamaModels: ["big-pickle"],
       }).some((spec) => spec.id === "big-pickle"),
     );
+  });
+
+  it("queries the public catalog without Authorization even when given an account", async () => {
+    const originalFetch = globalThis.fetch;
+    let seenHeaders: HeadersInit | undefined;
+    globalThis.fetch = (async (_url, init) => {
+      seenHeaders = init?.headers;
+      return new Response(JSON.stringify(LIVE_CATALOG), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      const discovered = await discoverOpenCodeZenModels({
+        config: {
+          email: "zen@example.com",
+          credentials: { "opencode-zen": { apiKey: "sk-zen-secret" } },
+        },
+      } as never);
+      assert.equal(discovered?.length, 3);
+      const headers = new Headers(seenHeaders);
+      assert.equal(headers.get("authorization"), null);
+      assert.ok(getOpenCodeZenModels().some((spec) => spec.id === "gpt-5.6-sol"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

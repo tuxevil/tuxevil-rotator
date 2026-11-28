@@ -315,6 +315,8 @@ export class AccountRotator {
   private lastOllamaCatalogFetch = 0;
   private lastCodexCatalogFetch = 0;
   private codexCatalogFetch: Promise<void> | null = null;
+  private lastOpenCodeZenCatalogFetch = 0;
+  private openCodeZenCatalogFetch: Promise<void> | null = null;
 
   setOllamaModels(models: string[]): void {
     this.ollamaModels = new Set(models.map((m) => m.trim()).filter(Boolean));
@@ -493,10 +495,15 @@ export class AccountRotator {
 
   /** Fetch the OpenCode Zen catalog once at startup so free and paid models are routable before the first quota poll. */
   primeOpenCodeZenCatalog(): Promise<void> {
-    return this.refreshOpenCodeZenCatalogOnce();
+    return this.refreshOpenCodeZenCatalogOnce(true);
   }
 
-  private async refreshOpenCodeZenCatalogOnce(): Promise<void> {
+  private refreshOpenCodeZenCatalogOnce(force = false): Promise<void> {
+    if (this.openCodeZenCatalogFetch) return this.openCodeZenCatalogFetch;
+    const now = Date.now();
+    if (!force && now - this.lastOpenCodeZenCatalogFetch < TAGS_CACHE_TTL_MS) {
+      return Promise.resolve();
+    }
     const account = this.accounts.find(
       (candidate) =>
         hasCredential(candidate.config, OPENCODE_ZEN_PROVIDER_ID) &&
@@ -505,8 +512,17 @@ export class AccountRotator {
         !candidate.invalidProviders?.[OPENCODE_ZEN_PROVIDER_ID] &&
         !this.isProviderOffForAccount(candidate, OPENCODE_ZEN_PROVIDER_ID),
     );
+    // Background quota polls skip outbound Zen fetches when no Zen account is active;
+    // startup and manual refreshes (force=true) still learn the public catalog.
+    if (!force && !account) return Promise.resolve();
+    this.lastOpenCodeZenCatalogFetch = now;
     // The endpoint is public; without an account we still learn the catalog.
-    await discoverOpenCodeZenModels(account);
+    this.openCodeZenCatalogFetch = discoverOpenCodeZenModels(account)
+      .then(() => undefined)
+      .finally(() => {
+        this.openCodeZenCatalogFetch = null;
+      });
+    return this.openCodeZenCatalogFetch;
   }
 
     private async refreshOllamaCatalogOnce(): Promise<void> {
@@ -1301,6 +1317,7 @@ export class AccountRotator {
   private async pollAllQuotasOnce(scheduled = false): Promise<void> {
     void this.refreshOllamaCatalogOnce().catch(() => {});
     void this.refreshCodexCatalogOnce().catch(() => {});
+    void this.refreshOpenCodeZenCatalogOnce().catch(() => {});
 
     const available = this.accounts.filter((a) => !a.disabled && !a.flagged);
     this.reconcileDynamicCatalog();
@@ -4148,7 +4165,7 @@ export class AccountRotator {
     await Promise.all([
       this.refreshOllamaCatalogOnce(),
       this.primeCodexCatalog(),
-      this.refreshOpenCodeZenCatalogOnce(),
+      this.primeOpenCodeZenCatalog(),
     ]);
   }
 
