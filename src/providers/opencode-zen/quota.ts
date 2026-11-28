@@ -5,7 +5,12 @@ import { fetchWithRetry } from "../../fetch-with-retry.js";
 import type { AccountRuntime, ModelQuota } from "../../types.js";
 import type { QuotaFetchContext } from "../adapter.js";
 import { getAccountProxyDispatcher } from "../proxy-dispatcher.js";
-import { OPENCODE_ZEN_MODELS_URL, OPENCODE_ZEN_USER_AGENT } from "./catalog.js";
+import {
+  OPENCODE_ZEN_MODELS_URL,
+  OPENCODE_ZEN_USER_AGENT,
+  parseOpenCodeZenCatalogResponse,
+  setDiscoveredOpenCodeZenModels,
+} from "./catalog.js";
 import { getOpenCodeZenApiKey, OPENCODE_ZEN_PROVIDER_ID } from "./credentials.js";
 import { sortQuotaPools } from "../registry.js";
 
@@ -42,6 +47,14 @@ export async function fetchOpenCodeZenQuota(
         }
       }
       return;
+    }
+
+    // The same response doubles as the live model catalog.
+    try {
+      const models = parseOpenCodeZenCatalogResponse(await response.json());
+      if (models.length > 0) setDiscoveredOpenCodeZenModels(models);
+    } catch {
+      // A malformed catalog must not fail the quota poll.
     }
 
     const oldQuota = account.quota || [];

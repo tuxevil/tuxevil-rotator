@@ -95,6 +95,7 @@ import {
 import { CodexOAuthError } from "./providers/openai-codex/oauth.js";
 import { CODEX_QUOTA_MODEL_KEY } from "./providers/openai-codex/quota.js";
 import { OPENCODE_ZEN_PROVIDER_ID } from "./providers/opencode-zen/credentials.js";
+import { discoverOpenCodeZenModels } from "./providers/opencode-zen/discovery.js";
 import { getUpdateInfo } from "./version-check.js";
 import { getNotifications } from "./notification-poller.js";
 import { getConfiguredAdminToken } from "./admin-auth.js";
@@ -488,6 +489,24 @@ export class AccountRotator {
   /** Fetch the Ollama Cloud catalog once at startup so provider-aware routing and /v1/models work before the first quota poll. */
   primeOllamaCatalog(): Promise<void> {
     return this.refreshOllamaCatalogOnce();
+  }
+
+  /** Fetch the OpenCode Zen catalog once at startup so free and paid models are routable before the first quota poll. */
+  primeOpenCodeZenCatalog(): Promise<void> {
+    return this.refreshOpenCodeZenCatalogOnce();
+  }
+
+  private async refreshOpenCodeZenCatalogOnce(): Promise<void> {
+    const account = this.accounts.find(
+      (candidate) =>
+        hasCredential(candidate.config, OPENCODE_ZEN_PROVIDER_ID) &&
+        !candidate.disabled &&
+        !candidate.flagged &&
+        !candidate.invalidProviders?.[OPENCODE_ZEN_PROVIDER_ID] &&
+        !this.isProviderOffForAccount(candidate, OPENCODE_ZEN_PROVIDER_ID),
+    );
+    // The endpoint is public; without an account we still learn the catalog.
+    await discoverOpenCodeZenModels(account);
   }
 
     private async refreshOllamaCatalogOnce(): Promise<void> {
@@ -4123,10 +4142,14 @@ export class AccountRotator {
     return plan;
   }
 
-  /** Re-read the Ollama and Codex model lists now instead of on the next poll. */
+  /** Re-read the Ollama, Codex and OpenCode Zen model lists now instead of on the next poll. */
   async refreshModelCatalogs(): Promise<void> {
     this.lastOllamaCatalogFetch = 0;
-    await Promise.all([this.refreshOllamaCatalogOnce(), this.primeCodexCatalog()]);
+    await Promise.all([
+      this.refreshOllamaCatalogOnce(),
+      this.primeCodexCatalog(),
+      this.refreshOpenCodeZenCatalogOnce(),
+    ]);
   }
 
   /** Applies a settings patch; returns false (and saves nothing) when nothing changes. */

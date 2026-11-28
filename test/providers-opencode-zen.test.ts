@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { getProviderAdapter, isKnownProvider } from "../src/providers/registry.js";
 import { opencodeZenAdapter, OPENCODE_ZEN_PROVIDER_ID } from "../src/providers/opencode-zen/index.js";
@@ -7,8 +7,11 @@ import {
   OPENCODE_ZEN_RESPONSES_URL,
   OPENCODE_ZEN_MODELS_URL,
   OPENCODE_ZEN_USER_AGENT,
+  clearDiscoveredOpenCodeZenModels,
   isOpenCodeZenResponsesModel,
   isOpenCodeZenModel,
+  parseOpenCodeZenCatalogResponse,
+  setDiscoveredOpenCodeZenModels,
 } from "../src/providers/opencode-zen/catalog.js";
 import {
   getOpenCodeZenApiKey,
@@ -27,7 +30,7 @@ import {
 } from "../src/providers/opencode-zen/forward.js";
 import { fetchOpenCodeZenQuota } from "../src/providers/opencode-zen/quota.js";
 import { validateApiKey } from "../src/providers/opencode-zen/login.js";
-import { parseOpenAiJson, anthropicToOpenAIChatRequest } from "../src/compat.js";
+import { parseOpenAiJson, anthropicToOpenAIChatRequest, serveOpenAIModels } from "../src/compat.js";
 import type { AccountRuntime } from "../src/types.js";
 import type { QuotaFetchContext } from "../src/providers/adapter.js";
 
@@ -494,5 +497,89 @@ describe("OpenCode Zen Provider Adapter", () => {
     assert.equal(converted.messages[0].content, "You are helpful");
     assert.equal(converted.messages[1].role, "user");
     assert.equal(converted.messages[1].content, "Hi");
+  });
+});
+
+describe("OpenCode Zen discovered catalog", () => {
+  afterEach(() => clearDiscoveredOpenCodeZenModels());
+
+  const liveCatalog = {
+    data: [
+      {
+        id: "big-pickle",
+        type: "chat",
+        api: { "chat-completions": {} },
+        limit: { context: 200_000 },
+        cost: { text: { output: { price: 0 } } },
+        capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+        modalities: { input: ["text"] },
+      },
+      {
+        id: "gpt-5.6-sol",
+        type: "chat",
+        api: { responses: {} },
+        limit: { context: 1_050_000 },
+        cost: { text: { output: { price: 20 } } },
+        capabilities: { tools: { supported: true }, reasoning: { supported: true } },
+        modalities: { input: ["text", "image/png"] },
+      },
+    ],
+  };
+
+  function captureJson(render: (res: never) => void): unknown {
+    let raw = "";
+    render({
+      writeHead() {},
+      end(chunk: string) {
+        raw += chunk;
+      },
+    } as never);
+    return JSON.parse(raw);
+  }
+
+  it("lists discovered free and paid models through the adapter", () => {
+    setDiscoveredOpenCodeZenModels(parseOpenCodeZenCatalogResponse(liveCatalog));
+
+    const listed = opencodeZenAdapter.listModels({
+      ollamaModels: [],
+      codexModels: [],
+      activeProviders: ["opencode-zen"],
+    });
+
+    const paid = listed.find((entry) => entry.id === "gpt-5.6-sol");
+    assert.equal(paid?.source, "discovered");
+    assert.equal(paid?.contextWindow, 1_050_000);
+    assert.ok(listed.some((entry) => entry.id === "big-pickle"));
+  });
+
+  it("keeps an id owned by an active Codex account out of the Zen list", () => {
+    setDiscoveredOpenCodeZenModels(parseOpenCodeZenCatalogResponse(liveCatalog));
+
+    const listed = opencodeZenAdapter.listModels({
+      ollamaModels: [],
+      codexModels: ["gpt-5.6-sol"],
+      activeProviders: ["opencode-zen", "openai-codex"],
+    });
+
+    assert.ok(!listed.some((entry) => entry.id === "gpt-5.6-sol"));
+    assert.ok(listed.some((entry) => entry.id === "big-pickle"));
+  });
+
+  it("exposes discovered models in /v1/models with upstream metadata", () => {
+    setDiscoveredOpenCodeZenModels(parseOpenCodeZenCatalogResponse(liveCatalog));
+
+    const payload = captureJson((res) =>
+      serveOpenAIModels(res, {
+        hasActiveProvider: (providerId: string) => providerId === "opencode-zen",
+        getOllamaModels: () => [],
+        getCodexModels: () => [],
+      } as never),
+    ) as { data: Array<{ id: string; owned_by: string; meta: Record<string, unknown> }> };
+
+    const entry = payload.data.find((row) => row.id === "gpt-5.6-sol");
+    assert.equal(entry?.owned_by, "opencode-zen");
+    assert.equal(entry?.meta.context_length, 1_050_000);
+    assert.equal(entry?.meta.reasoning, true);
+    assert.equal(entry?.meta.multimodal, true);
   });
 });

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **OpenCode Zen dynamic catalog**: Discovers `https://opencode.ai/zen/v1/models` at startup, on every quota poll and from the Models page refresh, so `/v1/models`, the dashboard, auto routing and `install-opencode` see current free and paid chat models instead of the hardcoded list (4 of 6 curated ids were retired upstream). Upstream context windows, multimodal/tool/reasoning flags and the `chat-completions` vs `responses` wire format are used. Discovered ids already served by an active Codex or Ollama account are not duplicated, so default routing does not silently move `gpt-5.6-*`/`gpt-6-*` or `kimi-k3` traffic to paid Zen.
+
 ## [4.5.0] - 2026-11-28
 
 ### Added

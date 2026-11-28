@@ -117,6 +117,7 @@ function listFor(source: ModelCatalogSource, settings: ModelSettings): CatalogMo
   const context = {
     ollamaModels: source.getOllamaModels?.() ?? [],
     codexModels: source.getCodexModels?.() ?? [],
+    activeProviders: settings.order.filter((id) => source.hasActiveProvider?.(id) ?? false),
   };
   const out: CatalogModel[] = [];
   for (const providerId of settings.order) {

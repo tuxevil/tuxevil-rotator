@@ -94,9 +94,10 @@ import {
   parseOllamaNdjson,
 } from "./providers/ollama/translators.js";
 import {
-  OPENCODE_ZEN_CATALOG,
+  excludeModelsOwnedByActiveProviders,
+  getOpenCodeZenModels,
   isOpenCodeZenModel,
-  isOpenCodeZenResponsesModel,
+  type OpenCodeZenModelSpec,
 } from "./providers/opencode-zen/catalog.js";
 import { OPENCODE_ZEN_PROVIDER_ID } from "./providers/opencode-zen/index.js";
 import type {
@@ -219,6 +220,28 @@ function autoCandidateKey(providerId: string, modelId: string): string {
   return JSON.stringify([providerId, modelId]);
 }
 
+/**
+ * Zen models minus ids an active Codex or Ollama account already serves.
+ *
+ * The default provider order puts Zen first, so without this filter the live
+ * catalog would silently move `gpt-5.6-*`/`gpt-6-*` or `kimi-k3` traffic to
+ * paid Zen. When the sibling provider is inactive, the Zen copy stays.
+ */
+function servableOpenCodeZenModels(
+  rotator: Pick<AccountRotator, "hasActiveProvider" | "getOllamaModels"> | undefined,
+): OpenCodeZenModelSpec[] {
+  const codexActive = rotator?.hasActiveProvider?.("openai-codex") ?? false;
+  const ollamaActive = rotator?.hasActiveProvider?.("ollama") ?? false;
+  return excludeModelsOwnedByActiveProviders(getOpenCodeZenModels(), {
+    activeProviders: [
+      ...(codexActive ? ["openai-codex"] : []),
+      ...(ollamaActive ? ["ollama"] : []),
+    ],
+    codexModels: codexActive ? getCodexModels().map((model) => model.id) : [],
+    ollamaModels: ollamaActive ? (rotator?.getOllamaModels?.() ?? []) : [],
+  });
+}
+
 function buildAllAutoRoutingCandidates(
   rotator: AccountRotator,
   route: AutoRoutingRoute,
@@ -261,15 +284,15 @@ function buildAllAutoRoutingCandidates(
       family: "ollama-cloud",
     });
   }
-  for (const model of OPENCODE_ZEN_CATALOG) {
+  for (const model of servableOpenCodeZenModels(rotator)) {
     catalog.push({
       providerId: OPENCODE_ZEN_PROVIDER_ID,
       modelId: model.id,
       contextWindow: model.contextWindow,
-      multimodal: false,
-      tools: true,
-      reasoning: false,
-      responses: isOpenCodeZenResponsesModel(model.id),
+      multimodal: model.multimodal,
+      tools: model.tools,
+      reasoning: model.reasoning,
+      responses: model.api === "responses",
       family: "opencode-zen",
     });
   }
@@ -2915,7 +2938,7 @@ export function buildOpenAIModelCatalog(
     });
   }
   if (hasActiveProvider(OPENCODE_ZEN_PROVIDER_ID)) {
-    for (const spec of OPENCODE_ZEN_CATALOG) {
+    for (const spec of servableOpenCodeZenModels(rotator)) {
       if (!served(OPENCODE_ZEN_PROVIDER_ID)(spec.id)) continue;
       catalog.push({
         id: spec.id,
@@ -2928,8 +2951,9 @@ export function buildOpenAIModelCatalog(
           context_length: spec.contextWindow,
           family: "opencode-zen",
           provider: OPENCODE_ZEN_PROVIDER_ID,
-          multimodal: false,
-          tool_calling: true,
+          multimodal: spec.multimodal,
+          tool_calling: spec.tools,
+          reasoning: spec.reasoning,
         },
       });
     }
