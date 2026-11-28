@@ -31,6 +31,7 @@ import {
 import { fetchOpenCodeZenQuota } from "../src/providers/opencode-zen/quota.js";
 import { validateApiKey } from "../src/providers/opencode-zen/login.js";
 import { parseOpenAiJson, anthropicToOpenAIChatRequest, serveOpenAIModels } from "../src/compat.js";
+import { listCatalogModels } from "../src/model-catalog.js";
 import type { AccountRuntime } from "../src/types.js";
 import type { QuotaFetchContext } from "../src/providers/adapter.js";
 
@@ -543,7 +544,6 @@ describe("OpenCode Zen discovered catalog", () => {
     const listed = opencodeZenAdapter.listModels({
       ollamaModels: [],
       codexModels: [],
-      activeProviders: ["opencode-zen"],
     });
 
     const paid = listed.find((entry) => entry.id === "gpt-5.6-sol");
@@ -552,17 +552,24 @@ describe("OpenCode Zen discovered catalog", () => {
     assert.ok(listed.some((entry) => entry.id === "big-pickle"));
   });
 
-  it("keeps an id owned by an active Codex account out of the Zen list", () => {
+  it("keeps an id served by Codex out of the Zen catalog, but not one Codex turned off", () => {
     setDiscoveredOpenCodeZenModels(parseOpenCodeZenCatalogResponse(liveCatalog));
 
-    const listed = opencodeZenAdapter.listModels({
-      ollamaModels: [],
-      codexModels: ["gpt-5.6-sol"],
-      activeProviders: ["opencode-zen", "openai-codex"],
-    });
+    const base = {
+      getOllamaModels: () => [],
+      getCodexModels: () => ["gpt-5.6-sol"],
+      hasActiveProvider: () => true,
+    };
 
-    assert.ok(!listed.some((entry) => entry.id === "gpt-5.6-sol"));
-    assert.ok(listed.some((entry) => entry.id === "big-pickle"));
+    const served = listCatalogModels({ ...base, getConfig: () => ({}) } as never);
+    assert.ok(!served.some((row) => row.providerId === "opencode-zen" && row.id === "gpt-5.6-sol"));
+    assert.ok(served.some((row) => row.providerId === "openai-codex" && row.id === "gpt-5.6-sol"));
+
+    const codexOff = listCatalogModels({
+      ...base,
+      getConfig: () => ({ disabledModels: ["openai-codex/gpt-5.6-sol"] }),
+    } as never);
+    assert.ok(codexOff.some((row) => row.providerId === "opencode-zen" && row.id === "gpt-5.6-sol"));
   });
 
   it("exposes discovered models in /v1/models with upstream metadata", () => {

@@ -79,8 +79,6 @@ export interface ProviderModel {
 export interface ModelListContext {
   ollamaModels: readonly string[];
   codexModels: readonly string[];
-  /** Providers with a usable account right now; lets discovery avoid stealing ids. */
-  activeProviders?: readonly string[];
 }
 
 export interface ProviderFeatures {

@@ -15,6 +15,7 @@ import {
   getProviderAdapter,
   isKnownProvider,
 } from "./providers/registry.js";
+import { OPENCODE_ZEN_PROVIDER_ID } from "./providers/opencode-zen/credentials.js";
 
 /**
  * Priority for ids more than one provider lists, before the operator changes
@@ -117,7 +118,6 @@ function listFor(source: ModelCatalogSource, settings: ModelSettings): CatalogMo
   const context = {
     ollamaModels: source.getOllamaModels?.() ?? [],
     codexModels: source.getCodexModels?.() ?? [],
-    activeProviders: settings.order.filter((id) => source.hasActiveProvider?.(id) ?? false),
   };
   const out: CatalogModel[] = [];
   for (const providerId of settings.order) {
@@ -130,7 +130,29 @@ function listFor(source: ModelCatalogSource, settings: ModelSettings): CatalogMo
       });
     }
   }
-  return out;
+  return dropDiscoveredIdsServedElsewhere(out);
+}
+
+/**
+ * A discovered Zen id is redundant while another provider lists the same id
+ * and serves it. Dropping it keeps default provider order from moving that
+ * traffic to paid Zen. Curated ids and ids the sibling provider turned off
+ * stay, so the operator can still enable or disable each copy.
+ */
+function dropDiscoveredIdsServedElsewhere(models: CatalogModel[]): CatalogModel[] {
+  const servedElsewhere = new Set<string>();
+  for (const entry of models) {
+    if (entry.providerId === OPENCODE_ZEN_PROVIDER_ID) continue;
+    if (entry.offReason !== null) continue;
+    servedElsewhere.add(fold(entry.id));
+  }
+  if (servedElsewhere.size === 0) return models;
+  return models.filter(
+    (entry) =>
+      entry.providerId !== OPENCODE_ZEN_PROVIDER_ID ||
+      entry.source !== "discovered" ||
+      !servedElsewhere.has(fold(entry.id)),
+  );
 }
 
 /** Every provider's models, in provider order, with whether each is off. */

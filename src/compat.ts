@@ -232,13 +232,23 @@ function servableOpenCodeZenModels(
 ): OpenCodeZenModelSpec[] {
   const codexActive = rotator?.hasActiveProvider?.("openai-codex") ?? false;
   const ollamaActive = rotator?.hasActiveProvider?.("ollama") ?? false;
+  const codexModels = codexActive && rotator
+    ? getCodexModels()
+        .map((model) => model.id)
+        .filter((id) => isModelServed(rotator, "openai-codex", id))
+    : [];
+  const ollamaModels = ollamaActive && rotator
+    ? (rotator.getOllamaModels?.() ?? []).filter((id) =>
+        isModelServed(rotator, "ollama", id),
+      )
+    : [];
   return excludeModelsOwnedByActiveProviders(getOpenCodeZenModels(), {
     activeProviders: [
       ...(codexActive ? ["openai-codex"] : []),
       ...(ollamaActive ? ["ollama"] : []),
     ],
-    codexModels: codexActive ? getCodexModels().map((model) => model.id) : [],
-    ollamaModels: ollamaActive ? (rotator?.getOllamaModels?.() ?? []) : [],
+    codexModels,
+    ollamaModels,
   });
 }
 
