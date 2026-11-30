@@ -17,7 +17,7 @@ export interface AccessRule {
   note: string;
 }
 const google = "https://antigravity.google/docs/models";
-const rule = (id: string, provider: string, plans: string[], modelPrefix: string, state: AccessState, evidence: AccessRule["evidence"], source: string, note: string, extra: Partial<AccessRule> = {}): AccessRule => ({ id, provider, plans, modelPrefix, state, evidence, source, verifiedAt: provider === "google-antigravity" ? "2026-11-20" : "2026-10-30", validFrom: "2026-10-30", reviewAfter: provider === "google-antigravity" ? "2026-12-20" : "2026-11-29", note, ...extra });
+const rule = (id: string, provider: string, plans: string[], modelPrefix: string, state: AccessState, evidence: AccessRule["evidence"], source: string, note: string, extra: Partial<AccessRule> = {}): AccessRule => ({ id, provider, plans, modelPrefix, state, evidence, source, verifiedAt: provider === "google-antigravity" ? "2026-11-20" : "2026-10-30", validFrom: "2026-10-30", reviewAfter: "2026-12-20", note, ...extra });
 export const MODEL_ACCESS_RULES: readonly AccessRule[] = [
   rule("ag-flash-free", "google-antigravity", ["free", "plus", "pro-trial", "pro-paid", "ultra", "enterprise"], "gemini-3.8-flash", "allowed", "documented", google, "Gemini 3.8 Flash is listed for Free/Plus."),
   ...["gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.1-pro"].flatMap(model => [

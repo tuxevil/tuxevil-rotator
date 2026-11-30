@@ -2,9 +2,16 @@
 
 ## Unreleased
 
+## [4.6.0] - 2026-11-30
+
+### Added
+
+- **OpenCode Zen dynamic model discovery**: Discovers the complete chat model catalog (free and paid) from `https://opencode.ai/zen/v1/models` at startup, during quota polls, and on manual refresh from the Models page. Replaces the stale hardcoded list with real-time upstream context windows, multimodal support, tool calling, reasoning capabilities, and wire format negotiation (`chat-completions` vs `responses`).
+- **Resilient public discovery**: Fetches the public catalog without authorization headers to prevent model inventory flapping across accounts with varying tier access.
+
 ### Fixed
 
-- **OpenCode Zen dynamic catalog**: Discovers `https://opencode.ai/zen/v1/models` at startup, on every quota poll and from the Models page refresh, so `/v1/models`, the dashboard, auto routing and `install-opencode` see current free and paid chat models instead of the hardcoded list (4 of 6 curated ids were retired upstream). Upstream context windows, multimodal/tool/reasoning flags and the `chat-completions` vs `responses` wire format are used. Discovered ids already served by an active Codex or Ollama account are not duplicated, so default routing does not silently move `gpt-5.6-*`/`gpt-6-*` or `kimi-k3` traffic to paid Zen.
+- **Provider collision avoidance**: Prevents OpenCode Zen from capturing traffic for models actively served by Codex or Ollama (such as `gpt-6-luna`), while keeping models visible and controllable in the dashboard when disabled on sibling providers (such as `gpt-5.6-sol`).
 
 ## [4.5.0] - 2026-11-28
 
