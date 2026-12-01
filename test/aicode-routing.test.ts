@@ -210,6 +210,7 @@ describe("AICode Phase 2 & Phase 3 routing", () => {
               { name: "use-aicode-mendel", boolValue: true },
               { name: "enable-inference-traffic-migration", boolValue: false },
               { name: "dark-launch-aicode-quota-status", boolValue: true },
+              { name: "generic-system-prompt", boolValue: false },
             ],
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
@@ -231,6 +232,7 @@ describe("AICode Phase 2 & Phase 3 routing", () => {
       assert.equal(eligibility?.useAicodeMendel, true);
       assert.equal(eligibility?.inferenceTrafficMigration, false);
       assert.equal(eligibility?.darkLaunchAicodeQuotaStatus, true);
+      assert.equal(eligibility?.genericSystemPrompt, false);
       assert.equal(eligibility?.userTierId, "g1-pro-tier");
     } finally {
       globalThis.fetch = originalFetch;

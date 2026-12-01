@@ -4,6 +4,7 @@ import { afterEach, describe, it } from "node:test";
 import { forwardCodeAssistRequest, validateCodeAssistPayload } from "../src/providers/google-antigravity/code-assist.js";
 import { forwardRequest, getBenchmarkSpec } from "../src/providers/google-antigravity/forward.js";
 import { getProviderAdapter } from "../src/providers/registry.js";
+import { resolveAntigravityIdentityPrompt } from "../src/providers/google-antigravity/twin-payload.js";
 import {
 	computeAntigravityRequestId,
 	computeAntigravitySessionId,
@@ -39,6 +40,8 @@ import {
 	ANTIGRAVITY_CLIENT_METADATA,
 	ANTIGRAVITY_ENDPOINTS,
 	ANTIGRAVITY_IDENTITY_PROMPT,
+	ANTIGRAVITY_IDENTITY_PROMPT_GENERIC,
+	ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
 	ANTIGRAVITY_BUILD_CL,
 	ANTIGRAVITY_VERSION,
 	MODEL_PRICING,
@@ -167,6 +170,100 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			`${ANTIGRAVITY_IDENTITY_PROMPT}\n\nCustom prompt`,
 		);
 		assert.equal(composeAntigravitySystemInstruction("", "passthrough"), null);
+	});
+
+	it("matches the Antigravity.app 2.37.0 antigravity_identity template for both generic-system-prompt variants", () => {
+		assert.equal(
+			ANTIGRAVITY_IDENTITY_PROMPT_GENERIC,
+			"You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n" +
+				"You are working with a USER to solve their task.\n" +
+				"The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.",
+		);
+		assert.equal(
+			ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
+			"You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.\n" +
+				"You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.\n" +
+				"The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.",
+		);
+		assert.equal(ANTIGRAVITY_IDENTITY_PROMPT, ANTIGRAVITY_IDENTITY_PROMPT_GENERIC);
+
+		// Account flag decides the variant; unknown defaults to generic (rolled out everywhere).
+		assert.equal(resolveAntigravityIdentityPrompt({}), ANTIGRAVITY_IDENTITY_PROMPT_GENERIC);
+		const withFlag = (genericSystemPrompt: boolean | null) =>
+			({
+				aicodeEligibility: {
+					credentialGeneration: "g",
+					checkedAt: 0,
+					personalConsumer: true,
+					useAicodeMendel: true,
+					genericSystemPrompt,
+				},
+			}) as Pick<AccountRuntime, "aicodeEligibility">;
+		assert.equal(resolveAntigravityIdentityPrompt(withFlag(true)), ANTIGRAVITY_IDENTITY_PROMPT_GENERIC);
+		assert.equal(resolveAntigravityIdentityPrompt(withFlag(null)), ANTIGRAVITY_IDENTITY_PROMPT_GENERIC);
+		assert.equal(resolveAntigravityIdentityPrompt(withFlag(false)), ANTIGRAVITY_IDENTITY_PROMPT_LEGACY);
+
+		// A payload composed with one variant is swapped, never stacked.
+		assert.equal(
+			composeAntigravitySystemInstruction(
+				`${ANTIGRAVITY_IDENTITY_PROMPT_GENERIC}\n\nClient rules`,
+				"twin",
+				ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
+			),
+			`${ANTIGRAVITY_IDENTITY_PROMPT_LEGACY}\n\nClient rules`,
+		);
+		assert.equal(
+			composeAntigravitySystemInstruction(
+				`${ANTIGRAVITY_IDENTITY_PROMPT_LEGACY}\n\nClient rules`,
+				"twin",
+				ANTIGRAVITY_IDENTITY_PROMPT_GENERIC,
+			),
+			`${ANTIGRAVITY_IDENTITY_PROMPT_GENERIC}\n\nClient rules`,
+		);
+		assert.equal(
+			composeAntigravitySystemInstruction("", "twin", ANTIGRAVITY_IDENTITY_PROMPT_LEGACY),
+			ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
+		);
+	});
+
+	it("sends the identity variant of the target account on the wire", async () => {
+		const { server, url, captures } = await startCaptureServer(() => ({
+			status: 200,
+			headers: { "Content-Type": "text/event-stream" },
+			body: 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}}\n\n',
+		}));
+		endpointOverrides.splice(0, endpointOverrides.length, url);
+		try {
+			// Compat translation composes the default (generic) identity before the account is known.
+			const compatBody = openAIToAntigravityBody({
+				model: "gemini-3.8-flash-high",
+				messages: [
+					{ role: "system", content: "Client rules" },
+					{ role: "user", content: "hi" },
+				],
+			}) as RequestBody;
+
+			const legacyAccount = createTwinAccount();
+			legacyAccount.aicodeEligibility = {
+				credentialGeneration: "g",
+				checkedAt: 0,
+				personalConsumer: true,
+				useAicodeMendel: true,
+				genericSystemPrompt: false,
+			};
+			await forwardRequest(legacyAccount, structuredClone(compatBody), {}, undefined, { apiRetry: false });
+			await forwardRequest(createTwinAccount(), structuredClone(compatBody), {}, undefined, { apiRetry: false });
+
+			const systemText = (i: number) =>
+				(JSON.parse(captures[i].body).request.systemInstruction.parts[0].text as string);
+			assert.equal(systemText(0), `${ANTIGRAVITY_IDENTITY_PROMPT_LEGACY}\n\nClient rules`);
+			assert.equal(systemText(1), `${ANTIGRAVITY_IDENTITY_PROMPT_GENERIC}\n\nClient rules`);
+			for (const i of [0, 1]) {
+				assert.equal(systemText(i).split("You are Antigravity").length - 1, 1, "exactly one identity");
+			}
+		} finally {
+			await stopServer(server);
+		}
 	});
 
 	it("preserves systemInstruction for Gemini thinking models, uses camelCase Claude thinkingConfig, and stamps tracking IDs", () => {

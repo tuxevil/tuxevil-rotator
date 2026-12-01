@@ -1,6 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { rotatorEnv } from "../../env.js";
-import { ANTIGRAVITY_IDENTITY_PROMPT } from "../../types.js";
+import {
+  ANTIGRAVITY_IDENTITY_PROMPT,
+  ANTIGRAVITY_IDENTITY_PROMPT_GENERIC,
+  ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
+  type AccountRuntime,
+} from "../../types.js";
+
+const KNOWN_IDENTITY_PROMPTS = [
+  ANTIGRAVITY_IDENTITY_PROMPT_GENERIC,
+  ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
+];
 
 export type AntigravitySystemPromptMode =
   | "default-identity"
@@ -59,21 +69,40 @@ export function wrapAntigravityUserRequest(text: string): string {
   return `<USER_REQUEST>\n${text}\n</USER_REQUEST>`;
 }
 
+/**
+ * Identity prompt Antigravity.app would send for this account: the generic
+ * variant unless Google explicitly turned `generic-system-prompt` off for it.
+ */
+export function resolveAntigravityIdentityPrompt(
+  account: Pick<AccountRuntime, "aicodeEligibility">,
+): string {
+  return account.aicodeEligibility?.genericSystemPrompt === false
+    ? ANTIGRAVITY_IDENTITY_PROMPT_LEGACY
+    : ANTIGRAVITY_IDENTITY_PROMPT_GENERIC;
+}
+
 export function composeAntigravitySystemInstruction(
   callerSystemText: string,
   mode: AntigravitySystemPromptMode = getAntigravitySystemPromptMode(),
+  identity: string = ANTIGRAVITY_IDENTITY_PROMPT,
 ): string | null {
   const trimmed = callerSystemText.trim();
   if (mode === "passthrough") {
     return trimmed || null;
   }
   if (!trimmed) {
-    return ANTIGRAVITY_IDENTITY_PROMPT;
+    return identity;
   }
   if (mode === "prepend" || mode === "twin") {
-    return trimmed.includes(ANTIGRAVITY_IDENTITY_PROMPT)
-      ? trimmed
-      : `${ANTIGRAVITY_IDENTITY_PROMPT}\n\n${trimmed}`;
+    if (trimmed.includes(identity)) return trimmed;
+    // A payload composed before the account was known may carry the other
+    // variant; swap it so exactly one identity matching the account remains.
+    for (const known of KNOWN_IDENTITY_PROMPTS) {
+      if (known !== identity && trimmed.includes(known)) {
+        return trimmed.replace(known, identity);
+      }
+    }
+    return `${identity}\n\n${trimmed}`;
   }
   return trimmed;
 }
@@ -119,6 +148,8 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
   options?: {
     skipTrailingContinueWrap?: boolean;
     skipPromptInjection?: boolean;
+    /** Identity variant for the target account (`generic-system-prompt`). */
+    identityPrompt?: string;
   },
 ): T {
   const out: Record<string, unknown> = { ...payload };
@@ -210,6 +241,7 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
     const systemText = composeAntigravitySystemInstruction(
       existingSystemText,
       promptMode,
+      options?.identityPrompt,
     );
     if (systemText) {
       reqClone.systemInstruction = buildTwinSystemInstruction(

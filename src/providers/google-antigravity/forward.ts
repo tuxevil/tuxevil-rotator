@@ -25,7 +25,10 @@ import {
   extractRetryDelayMs,
   isAntigravityRetryableError,
 } from "../../rate-limit-parser.js";
-import { applyAntigravityTwinPayload } from "./twin-payload.js";
+import {
+  applyAntigravityTwinPayload,
+  resolveAntigravityIdentityPrompt,
+} from "./twin-payload.js";
 import {
   forwardAicodeRequestOnce,
   resolveAicodeTarget,
@@ -272,21 +275,24 @@ const BENCHMARK_MAX_OUTPUT_TOKENS = 16;
 const BENCHMARK_TIMEOUT_MS = 30_000;
 
 function benchmarkRequestBody(account: AccountRuntime): RequestBody {
-  return applyAntigravityTwinPayload({
-    project: getProviderProjectId(account.config, DEFAULT_PROVIDER),
-    model: BENCHMARK_MODEL,
-    request: {
-      contents: [
-        {
-          role: "user",
-          parts: [{ text: BENCHMARK_PROMPT }],
+  return applyAntigravityTwinPayload(
+    {
+      project: getProviderProjectId(account.config, DEFAULT_PROVIDER),
+      model: BENCHMARK_MODEL,
+      request: {
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: BENCHMARK_PROMPT }],
+          },
+        ],
+        generationConfig: {
+          maxOutputTokens: BENCHMARK_MAX_OUTPUT_TOKENS,
         },
-      ],
-      generationConfig: {
-        maxOutputTokens: BENCHMARK_MAX_OUTPUT_TOKENS,
       },
     },
-  });
+    { identityPrompt: resolveAntigravityIdentityPrompt(account) },
+  );
 }
 
 function benchmarkUsage(raw: string): { outputTokens: number } | null {
@@ -568,6 +574,7 @@ export async function forwardRequest(
   } = body;
   const bodyToForward = applyAntigravityTwinPayload(strippedBody, {
     skipPromptInjection: preservePrompt === true,
+    identityPrompt: resolveAntigravityIdentityPrompt(account),
   });
   const requestBody = JSON.stringify(bodyToForward);
   const forwardHeaders = buildAntigravityWireHeaders(account, originalHeaders);

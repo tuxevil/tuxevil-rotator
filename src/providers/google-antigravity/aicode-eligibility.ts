@@ -70,6 +70,8 @@ export const USE_AICODE_MENDEL_FLAG = "use-aicode-mendel";
 // ListExperiments to fetchConfig.
 export const INFERENCE_TRAFFIC_MIGRATION_FLAG = "enable-inference-traffic-migration";
 export const DARK_LAUNCH_AICODE_QUOTA_STATUS_FLAG = "dark-launch-aicode-quota-status";
+// Selects the antigravity_identity prompt variant in Antigravity.app.
+export const GENERIC_SYSTEM_PROMPT_FLAG = "generic-system-prompt";
 
 /**
  * Read a boolean experiment flag from a `listExperiments` (`{ flags }`) or
@@ -122,7 +124,9 @@ export async function refreshAicodeEligibilityIfNeeded(
     prev.personalConsumer !== null &&
     prev.useAicodeMendel !== null &&
     prev.inferenceTrafficMigration !== undefined &&
-    prev.inferenceTrafficMigration !== null;
+    prev.inferenceTrafficMigration !== null &&
+    prev.genericSystemPrompt !== undefined &&
+    prev.genericSystemPrompt !== null;
   const ttl = isComplete ? AICODE_ELIGIBILITY_TTL_MS : AICODE_ELIGIBILITY_RETRY_MS;
   if (prev && now - prev.checkedAt < ttl) {
     return;
@@ -133,6 +137,7 @@ export async function refreshAicodeEligibilityIfNeeded(
   let useAicodeMendel = prev?.useAicodeMendel ?? null;
   let inferenceTrafficMigration = prev?.inferenceTrafficMigration ?? null;
   let darkLaunchAicodeQuotaStatus = prev?.darkLaunchAicodeQuotaStatus ?? null;
+  let genericSystemPrompt = prev?.genericSystemPrompt ?? null;
   const dispatcher = getAccountProxyDispatcher(account, DEFAULT_PROVIDER);
 
   if (personalConsumer === null || now - (prev?.checkedAt ?? 0) >= AICODE_ELIGIBILITY_TTL_MS) {
@@ -167,6 +172,7 @@ export async function refreshAicodeEligibilityIfNeeded(
     projectId &&
     (useAicodeMendel === null ||
       inferenceTrafficMigration === null ||
+      genericSystemPrompt === null ||
       now - (prev?.checkedAt ?? 0) >= AICODE_ELIGIBILITY_TTL_MS)
   ) {
     try {
@@ -196,6 +202,10 @@ export async function refreshAicodeEligibilityIfNeeded(
         if (darkLaunch !== null) {
           darkLaunchAicodeQuotaStatus = darkLaunch;
         }
+        const genericPrompt = parseExperimentBoolFlag(raw, GENERIC_SYSTEM_PROMPT_FLAG);
+        if (genericPrompt !== null) {
+          genericSystemPrompt = genericPrompt;
+        }
       }
     } catch {
       // Non-fatal: keep cached/partial value and retry on next cycle.
@@ -210,6 +220,7 @@ export async function refreshAicodeEligibilityIfNeeded(
     useAicodeMendel,
     inferenceTrafficMigration,
     darkLaunchAicodeQuotaStatus,
+    genericSystemPrompt,
     userTierId,
   };
 }

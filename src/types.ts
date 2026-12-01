@@ -590,6 +590,8 @@ export interface AccountRuntime {
     inferenceTrafficMigration?: boolean | null;
     /** `dark-launch-aicode-quota-status`: shadow fetchQuotaStatus next to CCPA quota. */
     darkLaunchAicodeQuotaStatus?: boolean | null;
+    /** `generic-system-prompt`: selects the Antigravity identity prompt variant. */
+    genericSystemPrompt?: boolean | null;
     userTierId?: string | null;
   };
   /** Cached Google AICode runtime discovery (fetchConfig/fetchLicenses/cooldown). */
@@ -1520,10 +1522,20 @@ export const REQUEST_CLIENT_METADATA =
     platform: "MACOS",
     pluginType: "GEMINI",
   });
-export const ANTIGRAVITY_IDENTITY_PROMPT =
+// Antigravity.app `antigravity_identity` template (non-autonomous). Google ties
+// it to prediction_service/config/abuse.pi, so the text must match the app.
+/** Identity when the account's `generic-system-prompt` experiment is on. */
+export const ANTIGRAVITY_IDENTITY_PROMPT_GENERIC =
+  "You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n" +
+  "You are working with a USER to solve their task.\n" +
+  "The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.";
+/** Identity when the account's `generic-system-prompt` experiment is off. */
+export const ANTIGRAVITY_IDENTITY_PROMPT_LEGACY =
   "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.\n" +
   "You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.\n" +
   "The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.";
+/** Default identity when the account's experiment is unknown (rolled out to all observed accounts). */
+export const ANTIGRAVITY_IDENTITY_PROMPT = ANTIGRAVITY_IDENTITY_PROMPT_GENERIC;
 
 // ── Virtual Keys & Spend Logging ─────────────────────────────────────
 
