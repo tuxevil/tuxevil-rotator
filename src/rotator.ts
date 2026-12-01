@@ -48,6 +48,11 @@ import {
 } from "./account-store.js";
 import { isHostedOAuthConfigured } from "./providers/google-antigravity/oauth.js";
 import { buildAccountAuthWarning } from "./providers/google-antigravity/aicode-eligibility.js";
+import {
+  ANTIGRAVITY_QUARANTINE_PREFIX,
+  antigravityQuarantineReason,
+  isAntigravityAccountSanction,
+} from "./providers/google-antigravity/account-sanction.js";
 import type { RequestBody } from "./proxy.js";
 import { UsagePredictor, type ExhaustionPrediction } from "./providers/ollama/prediction.js";
 import { fetchWithRetry } from "./fetch-with-retry.js";
@@ -1223,6 +1228,7 @@ export class AccountRotator {
   }
 
   private async pollAccountQuotaOnce(account: AccountRuntime): Promise<boolean> {
+    if (account.disabled || account.flagged) return false;
     let quotaPublished = false;
     const snapshotRevision = dynamicCatalog.snapshotRevision;
     const cooldownSnapshotAtStart: Record<string, number> = { ...account.cooldownsByModel };
@@ -1234,6 +1240,7 @@ export class AccountRotator {
           this.markFlagged(acc, reason, options),
         reportQuotaPollFlag: (acc, statusCode, errorText) =>
           this.reportQuotaPollFlag(acc, statusCode, errorText),
+        quarantineAccountAfterForbidden: (acc, reason) => this.quarantineAccountAfterForbidden(acc, reason),
         markProviderInvalid: (acc, providerId, reason) =>
           this.markProviderInvalid(acc, providerId, reason),
         setProviderCooldown: (acc, providerId, durationMs) =>
@@ -1246,6 +1253,7 @@ export class AccountRotator {
       );
       if (providerIds.size === 0) providerIds.add(primaryProviderId(account.config));
       for (const pid of providerIds) {
+        if (account.disabled || account.flagged) break;
         if (account.invalidProviders?.[pid]) continue;
         if (this.isProviderOffForAccount(account, pid)) continue;
         const providerQuotaCtx: QuotaFetchContext = {
@@ -1255,7 +1263,9 @@ export class AccountRotator {
         };
         try {
           await this.ensureValidTokenForProvider(account, pid);
+          if (account.disabled || account.flagged) break;
           await getProviderAdapter(pid).fetchQuota(account, providerQuotaCtx);
+          if (account.flagged) break;
           if (pid === DEFAULT_PROVIDER) {
             this.migratePersistedQuotaStateKeys();
           }
@@ -3251,7 +3261,7 @@ export class AccountRotator {
     account.totalRequests++;
     account.lastUsed = Date.now();
     account.consecutiveErrors = 0;
-    account.lastError = null;
+    if (!account.flagged) account.lastError = null;
 
     const modelKey = model ? this.resolveRequestPoolKey(model, providerId) : null;
     const state = modelKey ? this.modelState.get(modelKey) : null;
@@ -3922,6 +3932,7 @@ export class AccountRotator {
   }
 
   markError(account: AccountRuntime, error: string): void {
+    if (account.flagged) return;
     account.lastError = error;
     account.consecutiveErrors++;
     if (account.consecutiveErrors >= 5) {
@@ -3961,7 +3972,7 @@ export class AccountRotator {
     const account = this.accounts.find((a) => a.config.email === email);
     if (!account) return false;
     account.disabled = true;
-    account.lastError = "Disabled by operator";
+    if (!account.flagged) account.lastError = "Disabled by operator";
     this.reconcileDynamicCatalog();
     await this.saveState();
     this.log(`${email}: disabled by operator`, "warn");
@@ -3982,13 +3993,14 @@ export class AccountRotator {
     return true;
   }
 
-  /** Takes the whole account out of rotation after an unequivocal account-level 403 sanction. */
-  quarantineAccountAfterForbidden(account: AccountRuntime, reason: string): void {
+  /** Takes one account out of rotation after an explicit ToS sanction. */
+  async quarantineAccountAfterForbidden(account: AccountRuntime, reason: string): Promise<void> {
     account.flagged = true;
     account.lastError = reason;
     this.reconcileDynamicCatalog();
+    this.requestWaiterDrain();
     this.log(`${account.config.email}: quarantined after 403`, "warn");
-    this.scheduleStateSave();
+    await this.flushPendingStateSave();
   }
 
   async restoreAccount(email: string): Promise<boolean> {
@@ -4417,7 +4429,7 @@ export class AccountRotator {
     account.invalidProviders[providerId] = reason;
     account.providerTokens ??= {};
     account.providerTokens[providerId] = { accessToken: null, tokenExpires: 0 };
-    account.lastError = reason;
+    if (!account.flagged) account.lastError = reason;
     if (providerId === DEFAULT_PROVIDER) this.reconcileDynamicCatalog();
     this.log(`${account.config.email}: ${providerId} credential requires re-authentication`, "warn");
     this.scheduleStateSave();
@@ -5235,9 +5247,12 @@ export class AccountRotator {
         credentials: mergeCredentials(existing.config.credentials, normalizedConfig.credentials),
         tier: normalizedConfig.tier || existing.config.tier || "unknown",
       };
+      const keepQuarantine = existing.flagged && existing.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX);
       existing.disabled = false;
-      existing.flagged = false;
-      existing.lastError = null;
+      if (!keepQuarantine) {
+        existing.flagged = false;
+        existing.lastError = null;
+      }
       existing.consecutiveErrors = 0;
       existing.accessToken = null;
       existing.tokenExpires = 0;
@@ -5703,6 +5718,7 @@ export class AccountRotator {
     }
 
     const poolKey = target.poolKey;
+    const generation = getCredentialGeneration(account, target.providerId);
 
     const activeCooldown = Math.max(
       account.cooldownsByModel[poolKey] ?? 0,
@@ -5721,6 +5737,9 @@ export class AccountRotator {
     let failedFrom: string | null = null;
     for (let index = 0; index < runnableCandidates.length; index++) {
       const upstreamModel = runnableCandidates[index];
+      if (account.flagged || account.disabled || account.invalidProviders?.[target.providerId]) {
+        return { ok: false, status: 409, upstreamModel, error: "account is no longer eligible for kickstart" };
+      }
       const denialKey = `${email}\0${upstreamModel}`;
       const nextCandidate = runnableCandidates[index + 1];
       const controller = new AbortController();
@@ -5811,6 +5830,11 @@ export class AccountRotator {
         }
       }
 
+      if (account.flagged || account.disabled ||
+          getCredentialGeneration(account, target.providerId) !== generation) {
+        return { ok: false, status: 409, upstreamModel, error: "account changed during kickstart" };
+      }
+
       if (response.status === 429) {
         this.kickstartDeniedUntil.delete(denialKey);
         const providerResourceExhausted =
@@ -5837,6 +5861,13 @@ export class AccountRotator {
       }
 
       if (response.status === 401 || response.status === 403) {
+        if (response.status === 403 && isAntigravityAccountSanction(target.providerId, errorText)) {
+          this.kickstartDeniedUntil.delete(denialKey);
+          this.reportQuotaPollFlag(account, 403, errorText, upstreamModel, target.providerId);
+          const reason = antigravityQuarantineReason("kickstart", errorText);
+          await this.quarantineAccountAfterForbidden(account, reason);
+          return { ok: false, status: 403, upstreamModel, error: reason };
+        }
         const failure = describeKickstartAuthFailure(response.status, upstreamModel, errorText);
         if (target.providerId === "openai-codex") {
           this.markProviderInvalid(account, target.providerId, failure.description);

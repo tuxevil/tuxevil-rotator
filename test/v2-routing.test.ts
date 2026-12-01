@@ -1,6 +1,6 @@
 import { describe, it, before, after, afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -987,6 +987,93 @@ describe("v2 routing and status", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  for (const [source, operation, expectedInitialCalls] of [
+    ["kickstart", "streamGenerateContent", 1],
+    ["quota-poll", "fetchAvailableModels", 1],
+    ["quota-poll", "retrieveUserQuotaSummary", 2],
+    ["quota-poll", "fetchQuotaStatus", 2],
+  ] as const) {
+    it(`persists a ToS quarantine from ${operation} without pausing other accounts`, async (t) => {
+      const config = makeConfig();
+      const email = `${operation}@example.com`;
+      const healthyEmail = `${operation}-healthy@example.com`;
+      config.accounts = config.accounts!.map((entry, index) => ({
+        ...entry, email: index === 0 ? email : healthyEmail, tier: "pro",
+      }));
+      const rotator = new AccountRotator(config) as any;
+      rotator.stopQuotaPolling();
+      advertiseGoogleModelForRotator(rotator, "gemini-3.8-flash-tiered");
+      rotator.ensureValidTokenForProvider = async () => {};
+      const account = rotator.accounts[0];
+      account.accessToken = "test-access-token";
+      account.tokenExpires = Date.now() + 60_000;
+      const { getCredentialGeneration } = await import("../src/account-identity.js");
+      const shadowQuota = operation === "fetchQuotaStatus";
+      const previousUseAicode = process.env.USE_AICODE;
+      process.env.USE_AICODE = shadowQuota ? "true" : "false";
+      t.after(() => {
+        if (previousUseAicode === undefined) delete process.env.USE_AICODE;
+        else process.env.USE_AICODE = previousUseAicode;
+      });
+      account.tokenScopes = ["https://www.googleapis.com/auth/aicode"];
+      account.aicodeEligibility = {
+        credentialGeneration: getCredentialGeneration(account, "google-antigravity"),
+        checkedAt: Date.now(),
+        personalConsumer: shadowQuota,
+        darkLaunchAicodeQuotaStatus: shadowQuota,
+      };
+
+      const calls: string[] = [];
+      const message = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
+      t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.includes(operation)) {
+          return Response.json({ error: { code: 403, status: "PERMISSION_DENIED", message } }, { status: 403 });
+        }
+        assert.match(url, /fetchAvailableModels/);
+        return Response.json({ models: { "gemini-3.8-flash-tiered": { quotaInfo: { remainingFraction: 1 } } } });
+      });
+
+      if (source === "kickstart") {
+        const result = await rotator.kickstartTimerForAccount(email, "gemini");
+        assert.equal(result.status, 403);
+      } else {
+        await rotator.pollAccountQuota(account);
+      }
+      assert.equal(calls.length, expectedInitialCalls, "no additional calls to the provider after a sanction");
+      assert.equal(account.flagged, true);
+      assert.equal(account.invalidProviders?.["google-antigravity"], undefined);
+      assert.match(account.lastError, new RegExp(`^Quarantined after 403 \\(${source}\\): .*violation of Terms of Service`));
+      const saved = JSON.parse(readFileSync(join(testDir, "state.json"), "utf-8"));
+      assert.equal(saved.accounts[email].flagged, true, "quarantine is written before the request completes");
+      assert.equal(saved.accounts[email].flagReason, account.lastError);
+
+      const restarted = new AccountRotator(config) as any;
+      restarted.stopQuotaPolling();
+      assert.equal(restarted.accounts[0].flagged, true);
+      assert.equal(restarted.accounts[0].lastError, account.lastError);
+      assert.equal(restarted.getStatus().protectivePauseRemaining, 0);
+      restarted.recordRequest(restarted.accounts[0], "gemini-3.8-flash-tiered", "google-antigravity");
+      assert.equal(restarted.accounts[0].lastError, account.lastError, "an already in-flight success keeps the reason");
+      await restarted.pollAccountQuota(restarted.accounts[0]);
+      assert.equal((await restarted.kickstartTimerForAccount(email, "gemini")).status, 409);
+      assert.equal(calls.length, expectedInitialCalls, "restart prevents new requests to the quarantined account");
+      restarted.ensureValidTokenForProvider = async () => {};
+      const healthy = await restarted.getActiveAccount("gemini-3.8-flash-tiered", undefined, "google-antigravity");
+      assert.equal(healthy?.config.email, healthyEmail);
+      restarted.finishRequest(healthy, "gemini-3.8-flash-tiered", "google-antigravity");
+
+      if (source === "kickstart") {
+        t.mock.method(restarted, "pollAllQuotas", async () => {});
+        await restarted.addOrUpdateAccount({ ...config.accounts![0], refreshToken: "new-refresh-token" });
+        assert.equal(restarted.getStatus().accounts[0].status, "flagged", "OAuth login cannot lift a provider sanction");
+        assert.equal(await restarted.restoreAccount(email), true);
+        assert.equal(restarted.accounts[0].flagged, false, "explicit restore clears the local quarantine");
+      }
+    });
+  }
 
   it("uses the Antigravity reset duration for a kickstart 429 on one pool", async () => {
     const originalFetch = globalThis.fetch;

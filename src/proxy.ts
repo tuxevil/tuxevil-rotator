@@ -48,6 +48,7 @@ import {
   GOOGLE_BENCHMARK_CONSTANTS,
 } from "./providers/google-antigravity/forward.js";
 import { isDynamicallyAvailableAntigravityModel } from "./providers/google-antigravity/catalog.js";
+import { antigravityQuarantineReason, isAntigravityAccountSanction } from "./providers/google-antigravity/account-sanction.js";
 import { dynamicCatalog } from "./providers/google-antigravity/dynamic-catalog.js";
 export { forwardRequest, SseEventAccumulator, extractUsageFromSseEvent };
 
@@ -698,16 +699,7 @@ function isModelScopedForbidden(errorText: string, providerId: string, model: st
   return kind === "entitlement" || kind === "client-restriction";
 }
 
-/**
- * Google Antigravity's account-level ToS sanction, e.g. "This service has been
- * disabled in this account for violation of Terms of Service".
- */
-export function isAntigravityAccountSanction(providerId: string, errorText: string): boolean {
-  return (
-    providerId === DEFAULT_PROVIDER &&
-    /violation of (the )?terms of service/i.test(errorText)
-  );
-}
+export { isAntigravityAccountSanction };
 
 /**
  * A provider 403 takes only the failing provider credential out of rotation;
@@ -722,10 +714,7 @@ async function invalidateProviderAfterForbidden(
   const errorText = "errorText" in action ? action.errorText : "";
   const accountSanction = isAntigravityAccountSanction(provider.id, errorText);
   if (accountSanction) {
-    rotator.quarantineAccountAfterForbidden(
-      account,
-      `Quarantined after 403 (${cause}): ${errorText.slice(0, 300)}`,
-    );
+    await rotator.quarantineAccountAfterForbidden(account, antigravityQuarantineReason(cause, errorText));
   } else {
     rotator.markProviderInvalid(
       account,

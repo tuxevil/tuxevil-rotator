@@ -9,6 +9,7 @@ import { AICODE_ENDPOINTS, REQUEST_USER_AGENT } from "../../types.js";
 import type { AccountRuntime } from "../../types.js";
 import { DEFAULT_PROVIDER } from "../credential-helpers.js";
 import { getAccountProxyDispatcher } from "../proxy-dispatcher.js";
+import { isAntigravityAccountSanction } from "./account-sanction.js";
 import {
   INFERENCE_TRAFFIC_MIGRATION_FLAG,
   parseExperimentBoolFlag,
@@ -440,6 +441,7 @@ export async function fetchAicodeQuotaStatus(
   account: AccountRuntime,
   originalHeaders: Record<string, string> = {},
   signal?: AbortSignal,
+  onAccountSanction?: (errorText: string) => void,
 ): Promise<AicodeQuotaStatusResult | null> {
   if (!account.accessToken) return null;
   const gen = getCredentialGeneration(account, DEFAULT_PROVIDER);
@@ -460,7 +462,10 @@ export async function fetchAicodeQuotaStatus(
 
     if (!response.ok) {
       const errorText = await response.text().catch(() => "");
-      if (isAicodeInsufficientScopeError(response.status, errorText)) {
+      if (getCredentialGeneration(account, DEFAULT_PROVIDER) !== gen) return null;
+      if (response.status === 403 && isAntigravityAccountSanction(DEFAULT_PROVIDER, errorText)) {
+        onAccountSanction?.(errorText);
+      } else if (isAicodeInsufficientScopeError(response.status, errorText)) {
         markAicodeScopeMissing(account);
       }
       return null;

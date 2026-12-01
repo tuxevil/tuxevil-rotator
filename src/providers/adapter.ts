@@ -43,6 +43,7 @@ export interface QuotaFetchContext {
     statusCode: number,
     errorText: string,
   ): void;
+  quarantineAccountAfterForbidden?(account: AccountRuntime, reason: string): Promise<void>;
   /** Provider-scoped invalidation/cooldown hooks; never affect sibling providers. */
   markProviderInvalid?(
     account: AccountRuntime,
