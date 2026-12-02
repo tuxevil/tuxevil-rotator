@@ -34,6 +34,7 @@ import {
   resolveDisplayModelKey,
 } from "./types.js";
 import { dynamicCatalog } from "./providers/google-antigravity/dynamic-catalog.js";
+import { isDeprecatedAntigravityModel } from "./providers/google-antigravity/deprecated-models.js";
 import {
   reportFlagEvent,
   extractFlagReason,
@@ -755,6 +756,7 @@ export class AccountRotator {
     }
 
     try {
+      let prunedDeprecatedModels = false;
       dynamicCatalog.restoreDiscoveredQuotaPools(state.dynamicModelQuotaPools);
       dynamicCatalog.restorePersistedModelOwnership(
         state.dynamicModelOwnership,
@@ -775,6 +777,10 @@ export class AccountRotator {
       // Load per-model account assignments
       if (state.modelAccounts) {
         for (const [model, idx] of Object.entries(state.modelAccounts)) {
+          if (isDeprecatedAntigravityModel(model)) {
+            prunedDeprecatedModels = true;
+            continue;
+          }
           this.modelState.set(model, {
             activeAccountIndex: Math.min(idx, this.accounts.length - 1),
             stickyAccountIndex:
@@ -864,6 +870,10 @@ export class AccountRotator {
         }
       }
       this.log("Loaded persisted state");
+      if (prunedDeprecatedModels) {
+        this.log("Pruned persisted state for deprecated Antigravity models");
+        this.scheduleStateSave();
+      }
     } catch {
       this.log("Could not load state, starting fresh");
     }
@@ -4973,6 +4983,7 @@ export class AccountRotator {
     }
     const routingDiagnostics: Record<string, RoutingModelDiagnostics> = {};
     for (const modelKey of knownModels) {
+      if (isDeprecatedAntigravityModel(modelKey)) continue;
       routingDiagnostics[modelKey] = this.buildRoutingDiagnostics(
         modelKey,
         now,

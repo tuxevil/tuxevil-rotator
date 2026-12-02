@@ -2058,7 +2058,7 @@ describe("v2 routing and status", () => {
   it("marks positive-quota accounts as exhausted once local daily safety budget is spent", () => {
     const rotator = new AccountRotator(makeConfig()) as any;
     rotator.stopQuotaPolling();
-    advertiseGoogleModelForRotator(rotator, "gemini-3.8-flash-high");
+    advertiseGoogleModelForRotator(rotator, "gemini-4-hydrogen-high");
     for (const account of rotator.accounts) {
       account.quota = [
         {
@@ -2072,24 +2072,38 @@ describe("v2 routing and status", () => {
       account.dailyRequestCount = 350;
     }
 
-    const best = rotator.pickBestModelAccount("gemini-3.8-flash-high", Date.now(), -1);
+    const best = rotator.pickBestModelAccount("gemini-4-hydrogen-high", Date.now(), -1);
     assert.equal(best, null);
-    rotator.modelState.set("gemini-3.8-flash-high", { activeAccountIndex: 0, quotaAtRotationStart: 44, requestsOnActiveAccount: 0 });
+    rotator.modelState.set("gemini-4-hydrogen-high", { activeAccountIndex: 0, quotaAtRotationStart: 44, requestsOnActiveAccount: 0 });
 
     const status = rotator.getStatus();
     assert.equal(status.accounts[0].status, "exhausted");
     assert.equal(status.accounts[0].dailyRequestCount, 350);
     assert.equal(
-      status.routingDiagnostics["gemini-3.8-flash-high"].accounts[0].rejectedReason,
+      status.routingDiagnostics["gemini-4-hydrogen-high"].accounts[0].rejectedReason,
       "daily-account-stop",
     );
     assert.match(
-      status.routingDiagnostics["gemini-3.8-flash-high"].reason,
+      status.routingDiagnostics["gemini-4-hydrogen-high"].reason,
       /daily account budget exhausted/,
     );
-    const retryAfterMs = rotator.getRetryAfterMs("gemini-3.8-flash-high");
+    const retryAfterMs = rotator.getRetryAfterMs("gemini-4-hydrogen-high");
     assert.ok(retryAfterMs > 0);
     assert.ok(retryAfterMs <= 24 * 60 * 60 * 1000);
+  });
+
+  it("omits deprecated Antigravity models from routing diagnostics", () => {
+    const rotator = new AccountRotator(makeConfig()) as any;
+    rotator.stopQuotaPolling();
+    for (const model of ["claude-opus-4-6-thinking", "gemini-4-argon-high", "gemini-2.5-pro"]) {
+      rotator.modelState.set(model, { activeAccountIndex: 0, quotaAtRotationStart: -1, requestsOnActiveAccount: 0 });
+    }
+    rotator.accounts[0].cooldownsByModel["gemini-pro-agent"] = Date.now() + 60_000;
+
+    const status = rotator.getStatus();
+    for (const model of ["claude-opus-4-6-thinking", "gemini-4-argon-high", "gemini-2.5-pro", "gemini-pro-agent"]) {
+      assert.equal(status.routingDiagnostics[model], undefined, model);
+    }
   });
 
   it("prioritizes daily safety stops in diagnostics even when earlier accounts have zero quota", () => {
