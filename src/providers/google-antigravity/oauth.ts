@@ -225,6 +225,32 @@ function extractDefaultTierId(data: Record<string, unknown> | null): string {
  * IDE; calling the same `onboardUser` endpoint the IDE uses lets login
  * complete without requiring a manual IDE activation step.
  */
+/** Google error status/reason only; never echoes credentials. */
+async function briefError(response: Response): Promise<string> {
+	const text = await response.text().catch(() => "");
+	try {
+		const error = (JSON.parse(text) as { error?: Record<string, unknown> }).error ?? {};
+		const details = Array.isArray(error.details) ? error.details : [];
+		const reasons = details
+			.map((d) => (d && typeof d === "object" ? (d as { reason?: unknown }).reason : undefined))
+			.filter((r): r is string => typeof r === "string");
+		return [error.status, ...reasons, typeof error.message === "string" ? error.message.slice(0, 160) : ""]
+			.filter(Boolean).join(" ");
+	} catch {
+		return text.replace(/\s+/g, " ").slice(0, 160);
+	}
+}
+
+function describeTiers(data: Record<string, unknown> | null): string {
+	const tiers = Array.isArray(data?.allowedTiers) ? data.allowedTiers : [];
+	const ids = tiers.map((t) => (t && typeof t === "object" ? String((t as { id?: unknown }).id) : "?"));
+	const current = data?.currentTier && typeof data.currentTier === "object" ? String((data.currentTier as { id?: unknown }).id) : "none";
+	const ineligible = Array.isArray(data?.ineligibleTiers)
+		? data.ineligibleTiers.map((t) => (t && typeof t === "object" ? String((t as { reasonCode?: unknown }).reasonCode) : "?"))
+		: [];
+	return `current=${current} allowed=${ids.join(",") || "none"} ineligible=${ineligible.join(",") || "none"}`;
+}
+
 async function onboardUser(accessToken: string, tierId: string): Promise<string | null> {
 	const headers: Record<string, string> = {
 		Authorization: `Bearer ${accessToken}`,
@@ -246,7 +272,10 @@ async function onboardUser(accessToken: string, tierId: string): Promise<string 
 				body,
 				retryPolicy: "antigravity",
 			});
-			if (!response.ok) return null;
+			if (!response.ok) {
+				console.warn(`[cli-login] onboardUser HTTP ${response.status}: ${await briefError(response)}`);
+				return null;
+			}
 			const data = (await response.json()) as Record<string, unknown> | null;
 			if (data && data.done === true) {
 				const inner =
@@ -290,9 +319,12 @@ export async function discoverProject(accessToken: string): Promise<ProjectDisco
 				if (projectId) {
 					return { projectId, source: "google", endpoint };
 				}
+				console.warn(`[cli-login] loadCodeAssist ${endpoint}: no project (tiers: ${describeTiers(data)})`);
+			} else {
+				console.warn(`[cli-login] loadCodeAssist ${endpoint} HTTP ${response.status}: ${await briefError(response)}`);
 			}
-		} catch {
-			// Try next endpoint
+		} catch (err) {
+			console.warn(`[cli-login] loadCodeAssist ${endpoint} failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 	}
 
