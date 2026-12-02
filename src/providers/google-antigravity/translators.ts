@@ -261,19 +261,6 @@ export function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-function containsUnresolvedFunctionResponseRef(value: unknown): boolean {
-  if (Array.isArray(value)) {
-    return value.some(containsUnresolvedFunctionResponseRef);
-  }
-  if (!isRecord(value)) return false;
-
-  // Gemini reserves { "$ref": "..." } inside function responses for a
-  // FunctionResponsePart display_name. This converter does not attach named
-  // response parts, so JSON Schema/OpenAPI refs cannot be resolved here.
-  if (typeof value.$ref === "string") return true;
-  return Object.values(value).some(containsUnresolvedFunctionResponseRef);
-}
-
 /**
  * Normalize a tool-call `arguments` field into the JSON-encoded string
  * shape that OpenAI-compat responses expect. The Ollama adapter feeds us
@@ -530,14 +517,6 @@ export function convertToolChoiceToGemini(
     };
   }
   return { functionCallingConfig: { mode: "AUTO" } };
-}
-
-function forcesToolUse(toolChoice: unknown): boolean {
-  if (toolChoice === "required") return true;
-  return isRecord(toolChoice) &&
-    toolChoice.type === "function" &&
-    ((isRecord(toolChoice.function) && isNonEmptyString(toolChoice.function.name)) ||
-      isNonEmptyString(toolChoice.name));
 }
 
 export function validateMessages(value: unknown): value is ChatMessage[] {
@@ -1253,7 +1232,7 @@ export function openAIToAntigravityBody(
           parts.push({
             ...(cachedSig ? { thoughtSignature: cachedSig } : {}),
             functionCall: {
-              ...(isClaude ? { id: tc.id } : {}),
+              ...(tc.id ? { id: tc.id } : {}),
               name: tc.function.name,
               args,
             },
@@ -1321,21 +1300,7 @@ export function openAIToAntigravityBody(
       ) {
         continue;
       }
-      let responseData: unknown;
-      try {
-        const parsed = JSON.parse(responseText);
-        responseData =
-          parsed !== null &&
-          typeof parsed === "object" &&
-          !Array.isArray(parsed)
-            ? parsed
-            : { output: parsed };
-        if (containsUnresolvedFunctionResponseRef(responseData)) {
-          responseData = { output: responseText };
-        }
-      } catch {
-        responseData = { output: responseText };
-      }
+      const responseData = { output: responseText };
       const toolImages: AntigravityPart[] = [];
       if (msg.content && Array.isArray(msg.content)) {
         for (const part of msg.content) {
@@ -1364,7 +1329,7 @@ export function openAIToAntigravityBody(
 
       const fnResponsePart = {
         functionResponse: {
-          ...(isClaude && toolCallId ? { id: toolCallId } : {}),
+          ...(toolCallId ? { id: toolCallId } : {}),
           name: fnName,
           response: responseData,
         },
@@ -1448,25 +1413,7 @@ export function openAIToAntigravityBody(
   }
 
   let thinkingConfigObj: Record<string, unknown> | undefined;
-  if (modelFamily === "claude" && isThinking && !forcesToolUse(input.tool_choice)) {
-    if (modelSpec.thinkingBudget === -1) {
-      thinkingConfigObj = { includeThoughts: true };
-    } else {
-      const normalized = normalizeFixedThinking(modelSpec, maxOutputTokens);
-      if (normalized.budget !== undefined) {
-        thinkingConfigObj = {
-          includeThoughts: true,
-          thinkingBudget: normalized.budget,
-        };
-      }
-      if (maxOutputTokens !== normalized.maxOutputTokens) {
-        maxOutputTokens = normalized.maxOutputTokens;
-        compatLogger.debug(
-          `Adjusted Claude maxOutputTokens → ${maxOutputTokens}`,
-        );
-      }
-    }
-  } else if (isThinking && modelFamily !== "claude") {
+  if (isThinking) {
     const tb = modelSpec.thinkingBudget;
     // Only the exact tiered model selects its thinking level from an
     // OpenAI-style reasoning_effort, and only while its spec stays adaptive
@@ -1474,20 +1421,21 @@ export function openAIToAntigravityBody(
     // modelSpecs override — deterministically wins and is never combined
     // with thinkingLevel.
     const tieredThinkingLevel =
-      tb === -1
+      modelFamily !== "claude" && tb === -1
         ? mapTieredReasoningEffortToThinkingLevel(
             input.reasoning_effort,
             effortTarget,
           )
         : undefined;
-    if (tieredThinkingLevel) {
+    const effectiveThinkingLevel = tieredThinkingLevel ?? modelSpec.thinkingLevel;
+    if (effectiveThinkingLevel !== undefined) {
       thinkingConfigObj = {
         includeThoughts: true,
-        thinkingLevel: tieredThinkingLevel,
+        thinkingLevel: effectiveThinkingLevel,
       };
     } else if (tb === -1) {
       thinkingConfigObj = { includeThoughts: true };
-      if (maxOutputTokens !== undefined) {
+      if (modelFamily !== "claude" && maxOutputTokens !== undefined) {
         // Adaptive models spend from the output budget before emitting visible text.
         const targetTokens = Math.max(maxOutputTokens + 8192, 8192);
         maxOutputTokens = Math.min(targetTokens, modelSpec.maxOutputTokens);
@@ -1506,7 +1454,7 @@ export function openAIToAntigravityBody(
       if (maxOutputTokens !== normalized.maxOutputTokens) {
         maxOutputTokens = normalized.maxOutputTokens;
         compatLogger.debug(
-          `Adjusted Gemini maxOutputTokens → ${maxOutputTokens}`,
+          `Adjusted ${modelFamily === "claude" ? "Claude" : "Gemini"} maxOutputTokens → ${maxOutputTokens}`,
         );
       }
     }

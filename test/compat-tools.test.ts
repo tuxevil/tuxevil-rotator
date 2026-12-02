@@ -41,14 +41,17 @@ describe("OpenAI Compat Tool Calling", () => {
 		assert.strictEqual(request.tools, undefined);
 	});
 
-	it("disables Claude thinking when tool_choice forces a function", () => {
+	it("keeps thinkingConfig enabled when tool_choice forces a function", () => {
 		const result = openAIToAntigravityBody({
-			model: "claude-sonnet-4-6",
+			model: "claude-opus-5-5-high",
 			messages: [{ role: "user", content: "Call lookup" }],
 			tools: [{ type: "function", function: { name: "lookup" } }],
 			tool_choice: { type: "function", function: { name: "lookup" } },
 		});
-		assert.equal((result.request as any).generationConfig.thinkingConfig, undefined);
+		assert.deepStrictEqual((result.request as any).generationConfig.thinkingConfig, {
+			includeThoughts: true,
+			thinkingLevel: "HIGH",
+		});
 	});
 
 	it("converts tools to Gemini functionDeclarations", () => {
@@ -373,8 +376,35 @@ describe("OpenAI Compat Tool Calling", () => {
 		assert.deepStrictEqual(request.contents, [
 			{ role: "user", parts: [{ text: "<USER_REQUEST>\nWhat is the weather in NYC?\n</USER_REQUEST>" }] },
 			{ role: "model", parts: [{ functionCall: { id: "call_123", name: "get_weather", args: { location: "NYC" } } }] },
-			{ role: "user", parts: [{ functionResponse: { id: "call_123", name: "get_weather", response: { temp: 72 } } }] }
+			{ role: "user", parts: [{ functionResponse: { id: "call_123", name: "get_weather", response: { output: "{\"temp\": 72}" } } }] }
 		]);
+	});
+
+	it("includes tool call and response ids for Gemini models and wraps JSON outputs as text", () => {
+		const callId = "call_gemini_123";
+		cacheThoughtSignature(callId, "SG_GEMINI_TEST");
+		try {
+			const result = openAIToAntigravityBody({
+				model: "gemini-3.8-flash-high",
+				messages: [
+					{ role: "user", content: "Check weather" },
+					{
+						role: "assistant",
+						content: null,
+						tool_calls: [{ id: callId, type: "function", function: { name: "get_weather", arguments: "{\"location\":\"NYC\"}" } }],
+					},
+					{ role: "tool", name: "get_weather", tool_call_id: callId, content: "{\"temp\":72}" },
+				],
+			});
+			const contents = (result.request as any).contents;
+			assert.deepStrictEqual(contents, [
+				{ role: "user", parts: [{ text: "<USER_REQUEST>\nCheck weather\n</USER_REQUEST>" }] },
+				{ role: "model", parts: [{ thoughtSignature: "SG_GEMINI_TEST", functionCall: { id: callId, name: "get_weather", args: { location: "NYC" } } }] },
+				{ role: "user", parts: [{ functionResponse: { id: callId, name: "get_weather", response: { output: "{\"temp\":72}" } } }] },
+			]);
+		} finally {
+			thoughtSignatureCache.delete(callId);
+		}
 	});
 
 	it("preserves JSON Schema and OpenAPI references as tool output text", () => {

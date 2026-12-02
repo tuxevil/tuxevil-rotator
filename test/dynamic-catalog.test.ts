@@ -634,4 +634,57 @@ describe("DynamicModelRegistry", () => {
       setModelSpecsOverride({});
     }
   });
+
+  it("stores catalog thinkingLevel without inventing 32768 thinkingBudget for Claude or adaptive models", () => {
+    const accounts = [{ id: "a", credentialGenerationFingerprint: "fp" }];
+    dynamicCatalog.updateFromEndpointResponse({
+      models: {
+        "claude-opus-5-5-high": {
+          maxTokens: 1_000_000,
+          maxOutputTokens: 128_000,
+          supportsThinking: true,
+          supportsAdaptiveThinking: true,
+          thinkingLevel: 3,
+          quotaInfo: { remainingFraction: 1 },
+        },
+        "claude-opus-future": {
+          quotaInfo: { remainingFraction: 1 },
+        },
+        "gemini-4-hydrogen-xhigh": {
+          maxTokens: 1_048_576,
+          maxOutputTokens: 262_144,
+          supportsThinking: true,
+          thinkingLevel: 100,
+          quotaInfo: { remainingFraction: 1 },
+        },
+      },
+    }, "a");
+
+    assert.deepEqual(getModelSpec("claude-opus-5-5-high"), {
+      maxOutputTokens: 128_000,
+      thinkingBudget: -1,
+      thinkingLevel: "HIGH",
+      isThinking: true,
+      contextWindow: 1_000_000,
+    });
+    assert.deepEqual(getModelSpec("claude-opus-future"), {
+      maxOutputTokens: 64_000,
+      thinkingBudget: -1,
+      isThinking: true,
+      contextWindow: 1_000_000,
+    });
+    assert.deepEqual(getModelSpec("gemini-4-hydrogen-xhigh"), {
+      maxOutputTokens: 262_144,
+      thinkingBudget: -1,
+      thinkingLevel: 100,
+      isThinking: true,
+      contextWindow: 1_048_576,
+    });
+
+    const saved = JSON.parse(JSON.stringify(dynamicCatalog.getPersistedSnapshots(accounts)));
+    dynamicCatalog.reset();
+    dynamicCatalog.restorePersistedSnapshots(saved, accounts);
+    assert.equal(getModelSpec("claude-opus-5-5-high").thinkingLevel, "HIGH");
+    assert.equal(getModelSpec("gemini-4-hydrogen-xhigh").thinkingLevel, 100);
+  });
 });

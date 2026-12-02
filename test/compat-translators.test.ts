@@ -427,6 +427,67 @@ describe("dynamic thinking constraints", () => {
 		}
 	});
 
+	it("emits catalog thinkingLevel without thinkingBudget or +8192 maxOutputTokens padding", () => {
+		dynamicCatalog.updateFromEndpointResponse({
+			models: {
+				"claude-opus-5-5-high": {
+					maxTokens: 1_000_000,
+					maxOutputTokens: 128_000,
+					supportsThinking: true,
+					supportsAdaptiveThinking: true,
+					thinkingLevel: 3,
+					quotaInfo: { remainingFraction: 1 },
+				},
+				"gemini-4-hydrogen-xhigh": {
+					maxTokens: 1_048_576,
+					maxOutputTokens: 262_144,
+					supportsThinking: true,
+					thinkingLevel: 100,
+					quotaInfo: { remainingFraction: 1 },
+				},
+			},
+		});
+
+		try {
+			const claudeBody = openAIToAntigravityBody({
+				model: "claude-opus-5-5-high",
+				messages: [{ role: "user", content: "ping" }],
+				tools: [{ type: "function", function: { name: "lookup" } }],
+				tool_choice: "required",
+			}) as AntigravityBodyWithRequest;
+			assert.deepEqual(claudeBody.request.generationConfig?.thinkingConfig, {
+				includeThoughts: true,
+				thinkingLevel: "HIGH",
+			});
+			assert.equal(claudeBody.request.generationConfig?.maxOutputTokens, undefined);
+
+			const claudeCapped = openAIToAntigravityBody({
+				model: "claude-opus-5-5-high",
+				messages: [{ role: "user", content: "ping" }],
+				max_tokens: 512,
+			}) as AntigravityBodyWithRequest;
+			assert.equal(claudeCapped.request.generationConfig?.maxOutputTokens, 512);
+
+			const xhighBody = openAIToAntigravityBody({
+				model: "gemini-4-hydrogen-xhigh",
+				messages: [{ role: "user", content: "ping" }],
+				max_tokens: 512,
+				tools: [{ type: "function", function: { name: "lookup" } }],
+				tool_choice: "auto",
+			}) as AntigravityBodyWithRequest & {
+				request: { toolConfig?: { functionCallingConfig?: { mode?: unknown } } };
+			};
+			assert.deepEqual(xhighBody.request.generationConfig?.thinkingConfig, {
+				includeThoughts: true,
+				thinkingLevel: 100,
+			});
+			assert.equal(xhighBody.request.generationConfig?.maxOutputTokens, 512);
+			assert.equal(xhighBody.request.toolConfig?.functionCallingConfig?.mode, 5);
+		} finally {
+			dynamicCatalog.reset();
+		}
+	});
+
 	it("never emits a fixed thinking budget that consumes all output tokens", () => {
 		dynamicCatalog.updateFromEndpointResponse({
 			models: {

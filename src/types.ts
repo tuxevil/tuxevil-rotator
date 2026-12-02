@@ -367,7 +367,9 @@ export interface GoogleQuotaResponse {
       maxOutputTokens?: number;
       thinkingBudget?: number;
       minThinkingBudget?: number;
+      thinkingLevel?: string | number;
       supportsThinking?: boolean;
+      supportsAdaptiveThinking?: boolean;
       supportsImages?: boolean;
       supportsVideo?: boolean;
     }
@@ -382,6 +384,7 @@ export interface ModelSpecConfig {
   maxOutputTokens?: number;
   thinkingBudget?: number; // -1 = adaptive (model decides), >=0 = fixed
   minThinkingBudget?: number;
+  thinkingLevel?: string | number;
   isThinking?: boolean;
   contextWindow?: number;
 }
