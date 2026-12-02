@@ -5,6 +5,7 @@ import { PayloadTooLargeError, readLimitedBody } from "./body-limit.js";
 import {
   buildAuthUrl,
   discoverProject,
+  ProjectProvisioningError,
   exchangeAuthorizationCode,
   generatePkce,
   generateState,
@@ -893,10 +894,23 @@ export async function handleCliLoginApi(
     res.end(
       JSON.stringify({
         ok: false,
-        error: "Unable to complete login. Please try again.",
+        error: describeCliLoginFailure(err),
       }),
     );
   }
+}
+
+/** Maps a login failure to an actionable message without echoing token bodies. */
+function describeCliLoginFailure(err: unknown): string {
+  if (err instanceof ProjectProvisioningError) return err.userMessage;
+  const detail = err instanceof Error ? err.message : String(err);
+  if (detail.startsWith("Token exchange failed") && detail.includes("invalid_grant")) {
+    return "Google rejected the sign-in code: it expired or was already used. Reload the page, sign in again, and paste the new URL right away.";
+  }
+  if (detail.startsWith("Token exchange failed")) {
+    return "Google rejected the sign-in code exchange. Reload the page and sign in again.";
+  }
+  return "Unable to complete login. Please try again.";
 }
 
 async function handleTypeSafeCliLogin(

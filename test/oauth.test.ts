@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildAuthUrl, discoverProject, getOAuthClientConfig, SCOPES, warnIfUsingFallbackOAuthCreds } from "../src/providers/google-antigravity/oauth.js";
+import { buildAuthUrl, discoverProject, getOAuthClientConfig, ProjectProvisioningError, SCOPES, setOnboardPollIntervalForTests, warnIfUsingFallbackOAuthCreds } from "../src/providers/google-antigravity/oauth.js";
 import { CLIENT_ID, CLIENT_SECRET } from "../src/types.js";
 
 const originalFetch = globalThis.fetch;
@@ -85,6 +85,72 @@ describe("oauth project discovery", () => {
 		const result = await discoverProject("token");
 		assert.equal(result.projectId, "onboarded-proj");
 		assert.ok(result.endpoint.includes("onboardUser"));
+	});
+
+	it("onboards with free-tier and GET-polls the operation like Antigravity", async () => {
+		setOnboardPollIntervalForTests(1);
+		const calls: Array<{ method: string; url: string; body?: string }> = [];
+		let polls = 0;
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			calls.push({ method: init?.method ?? "GET", url, body: init?.body as string | undefined });
+			const json = (body: unknown) =>
+				new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+			if (url.endsWith(":loadCodeAssist")) return json({ allowedTiers: [{ id: "standard-tier", isDefault: true }] });
+			if (url.endsWith(":onboardUser")) return json({ name: "operations/op-1", done: false });
+			polls++;
+			return polls < 2
+				? json({ name: "operations/op-1", done: false })
+				: json({ name: "operations/op-1", done: true, response: { cloudaicompanionProject: { id: "new-proj" } } });
+		}) as typeof fetch;
+
+		const result = await discoverProject("token");
+		assert.equal(result.projectId, "new-proj");
+		const onboard = calls.find((c) => c.url.endsWith(":onboardUser"));
+		assert.equal(JSON.parse(onboard?.body ?? "{}").tierId, "free-tier");
+		const pollCalls = calls.filter((c) => c.url.endsWith("/v1internal/operations/op-1"));
+		assert.equal(pollCalls.length, 2);
+		assert.ok(pollCalls.every((c) => c.method === "GET"));
+		assert.equal(calls.filter((c) => c.url.endsWith(":onboardUser")).length, 1);
+	});
+
+	it("explains an ineligible free tier instead of onboarding", async () => {
+		let onboardCalls = 0;
+		globalThis.fetch = (async (input: RequestInfo | URL) => {
+			if (String(input).includes("onboardUser")) onboardCalls++;
+			return new Response(JSON.stringify({
+				ineligibleTiers: [{
+					tierId: "free-tier",
+					reasonCode: "INELIGIBLE_ACCOUNT",
+					reasonMessage: "Account needs verification",
+					validationUrl: "https://example.test/verify",
+				}],
+			}), { status: 200, headers: { "Content-Type": "application/json" } });
+		}) as typeof fetch;
+
+		await assert.rejects(discoverProject("token"), (err: unknown) => {
+			assert.ok(err instanceof ProjectProvisioningError);
+			assert.match(err.userMessage, /INELIGIBLE_ACCOUNT/);
+			assert.match(err.userMessage, /https:\/\/example\.test\/verify/);
+			return true;
+		});
+		assert.equal(onboardCalls, 0);
+	});
+
+	it("reports a failed onboarding operation with an actionable message", async () => {
+		globalThis.fetch = (async (input: RequestInfo | URL) => {
+			const body = String(input).includes("onboardUser")
+				? { name: "operations/op-2", done: true, error: { code: 9, message: "precondition failed" } }
+				: { allowedTiers: [{ id: "free-tier", isDefault: true }] };
+			return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+		}) as typeof fetch;
+
+		await assert.rejects(discoverProject("token"), (err: unknown) => {
+			assert.ok(err instanceof ProjectProvisioningError);
+			assert.match(err.message, /precondition failed/);
+			assert.match(err.userMessage, /Open Antigravity once/);
+			return true;
+		});
 	});
 
 	it("fails instead of falling back to a shared project id", async () => {

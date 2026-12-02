@@ -171,11 +171,26 @@ const LOAD_CODE_ASSIST_ENDPOINTS = [
 	"https://cloudcode-pa.googleapis.com",
 ] as const;
 
-const ONBOARD_USER_ENDPOINT =
-	"https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser";
+const ONBOARD_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
+const ONBOARD_USER_ENDPOINT = `${ONBOARD_ENDPOINT}/v1internal:onboardUser`;
+// Antigravity's language_server onboards with this literal tier and polls the
+// returned operation with GET {endpoint}/v1internal/{name} about once a second.
+const ONBOARD_TIER_ID = "free-tier";
+const ONBOARD_MAX_POLLS = 30;
+let onboardPollIntervalMs = 1_000;
 
-const ONBOARD_MAX_POLLS = 5;
-const ONBOARD_POLL_INTERVAL_MS = 2_000;
+/** Test hook: shortens the operation poll interval. */
+export function setOnboardPollIntervalForTests(ms: number): void {
+	onboardPollIntervalMs = ms;
+}
+
+/** Login failure with a message that is safe to show on the login page. */
+export class ProjectProvisioningError extends Error {
+	constructor(message: string, readonly userMessage: string) {
+		super(message);
+		this.name = "ProjectProvisioningError";
+	}
+}
 
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
@@ -198,33 +213,6 @@ function extractProjectId(data: Record<string, unknown> | null): string | null {
 	return null;
 }
 
-// Mirrors the reference clients: the default tier is the allowedTiers entry
-// marked isDefault, then currentTier.id, then "free-tier".
-function extractDefaultTierId(data: Record<string, unknown> | null): string {
-	if (!data || typeof data !== "object") return "free-tier";
-	const allowedTiers = Array.isArray(data.allowedTiers) ? data.allowedTiers : [];
-	for (const rawTier of allowedTiers) {
-		const tier = rawTier && typeof rawTier === "object" ? (rawTier as Record<string, unknown>) : null;
-		if (tier && tier.isDefault === true && typeof tier.id === "string" && tier.id.trim()) {
-			return tier.id.trim();
-		}
-	}
-	const currentTier =
-		data.currentTier && typeof data.currentTier === "object"
-			? (data.currentTier as Record<string, unknown>)
-			: null;
-	if (currentTier && typeof currentTier.id === "string" && currentTier.id.trim()) {
-		return currentTier.id.trim();
-	}
-	return "free-tier";
-}
-
-/**
- * Provision a Cloud Code companion project for an account that has none yet.
- * New accounts normally only get one bound after first use in the Antigravity
- * IDE; calling the same `onboardUser` endpoint the IDE uses lets login
- * complete without requiring a manual IDE activation step.
- */
 /** Google error status/reason only; never echoes credentials. */
 async function briefError(response: Response): Promise<string> {
 	const text = await response.text().catch(() => "");
@@ -251,45 +239,66 @@ function describeTiers(data: Record<string, unknown> | null): string {
 	return `current=${current} allowed=${ids.join(",") || "none"} ineligible=${ineligible.join(",") || "none"}`;
 }
 
-async function onboardUser(accessToken: string, tierId: string): Promise<string | null> {
+function findIneligibleFreeTier(data: Record<string, unknown> | null): Record<string, unknown> | null {
+	const tiers = Array.isArray(data?.ineligibleTiers) ? data.ineligibleTiers : [];
+	for (const tier of tiers) {
+		if (tier && typeof tier === "object" && (tier as { tierId?: unknown }).tierId === ONBOARD_TIER_ID) {
+			return tier as Record<string, unknown>;
+		}
+	}
+	return null;
+}
+
+function operationProject(data: Record<string, unknown>): string | null {
+	const inner = data.response && typeof data.response === "object"
+		? (data.response as Record<string, unknown>)
+		: data;
+	return extractProjectId(inner);
+}
+
+async function onboardUser(accessToken: string): Promise<string> {
 	const headers: Record<string, string> = {
 		Authorization: `Bearer ${accessToken}`,
 		"Content-Type": "application/json",
 		"User-Agent": REQUEST_USER_AGENT,
 	};
+	const failed = (detail: string) => {
+		console.warn(`[cli-login] onboardUser ${detail}`);
+		return new ProjectProvisioningError(
+			`Cloud Code project provisioning failed: ${detail}`,
+			"Google could not create the Cloud Code project for this account. Open Antigravity once with this account, send one message, then retry.",
+		);
+	};
 
-	const body = JSON.stringify({
-		tierId,
-		metadata: ANTIGRAVITY_CLIENT_METADATA,
+	let response = await fetchWithRetry(ONBOARD_USER_ENDPOINT, {
+		method: "POST",
+		headers,
+		body: JSON.stringify({ tierId: ONBOARD_TIER_ID, metadata: ANTIGRAVITY_CLIENT_METADATA }),
+		retryPolicy: "antigravity",
 	});
-
-	for (let attempt = 0; attempt < ONBOARD_MAX_POLLS; attempt++) {
-		if (attempt > 0) await sleep(ONBOARD_POLL_INTERVAL_MS);
-		try {
-			const response = await fetchWithRetry(ONBOARD_USER_ENDPOINT, {
-				method: "POST",
-				headers,
-				body,
-				retryPolicy: "antigravity",
-			});
-			if (!response.ok) {
-				console.warn(`[cli-login] onboardUser HTTP ${response.status}: ${await briefError(response)}`);
-				return null;
-			}
-			const data = (await response.json()) as Record<string, unknown> | null;
-			if (data && data.done === true) {
-				const inner =
-					data.response && typeof data.response === "object"
-						? (data.response as Record<string, unknown>)
-						: data;
-				return extractProjectId(inner);
-			}
-			// done:false — provisioning still running; poll again.
-		} catch {
-			return null;
+	for (let poll = 0; ; poll++) {
+		if (!response.ok) throw failed(`HTTP ${response.status}: ${await briefError(response)}`);
+		const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+		if (!data) throw failed("returned an unreadable response");
+		if (data.error && typeof data.error === "object") {
+			const message = (data.error as { message?: unknown }).message;
+			throw failed(`operation failed: ${typeof message === "string" ? message.slice(0, 160) : "unknown error"}`);
 		}
+		if (data.done === true) {
+			const projectId = operationProject(data);
+			if (!projectId) throw failed("finished without a project");
+			return projectId;
+		}
+		const name = typeof data.name === "string" ? data.name : "";
+		if (!name) throw failed("returned an unfinished operation without a name");
+		if (poll >= ONBOARD_MAX_POLLS) throw failed(`operation ${name} still running after ${ONBOARD_MAX_POLLS} polls`);
+		await sleep(onboardPollIntervalMs);
+		response = await fetchWithRetry(`${ONBOARD_ENDPOINT}/v1internal/${name}`, {
+			method: "GET",
+			headers,
+			retryPolicy: "antigravity",
+		});
 	}
-	return null;
 }
 
 export async function discoverProject(accessToken: string): Promise<ProjectDiscoveryResult> {
@@ -328,15 +337,27 @@ export async function discoverProject(accessToken: string): Promise<ProjectDisco
 		}
 	}
 
-	// No project bound yet — provision one the same way the IDE does.
-	if (lastLoadData) {
-		const onboarded = await onboardUser(accessToken, extractDefaultTierId(lastLoadData));
-		if (onboarded) {
-			return { projectId: onboarded, source: "google", endpoint: ONBOARD_USER_ENDPOINT };
-		}
+	if (!lastLoadData) {
+		throw new ProjectProvisioningError(
+			"Could not discover Cloud Code companion project ID from Google: loadCodeAssist failed on every endpoint.",
+			"Google did not answer the Cloud Code account check. Wait a minute and retry.",
+		);
 	}
 
-	throw new Error("Could not discover Cloud Code companion project ID from Google. If this account is new, open it in Antigravity IDE and send one message first, then retry login. Login failed instead of falling back to a shared projectId.");
+	// Same gate as Antigravity: an ineligible free tier stops onboarding.
+	const ineligible = findIneligibleFreeTier(lastLoadData);
+	if (ineligible) {
+		const reason = typeof ineligible.reasonMessage === "string" ? ineligible.reasonMessage : "";
+		const code = typeof ineligible.reasonCode === "string" ? ineligible.reasonCode : "UNKNOWN";
+		const url = typeof ineligible.validationUrl === "string" ? ineligible.validationUrl : "";
+		throw new ProjectProvisioningError(
+			`Account is not eligible for the Antigravity free tier (${code})`,
+			`Google says this account cannot use Antigravity (${code})${reason ? `: ${reason}` : "."}${url ? ` Verify the account at ${url} and retry.` : ""}`,
+		);
+	}
+
+	const projectId = await onboardUser(accessToken);
+	return { projectId, source: "google", endpoint: ONBOARD_USER_ENDPOINT };
 }
 
 export async function getUserEmail(accessToken: string): Promise<string | undefined> {
