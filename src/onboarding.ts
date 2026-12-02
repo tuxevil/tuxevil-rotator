@@ -885,7 +885,10 @@ export async function handleCliLoginApi(
         projectId: project.projectId,
       }),
     );
-  } catch {
+  } catch (err) {
+    // Log the step's message only; token bodies are never part of these errors.
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(`[cli-login] Login failed: ${detail.slice(0, 300)}`);
     res.writeHead(500, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify({
