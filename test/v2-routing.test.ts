@@ -1808,6 +1808,45 @@ describe("v2 routing and status", () => {
     assert.equal(rotator.modelState.get(model).stickyAccountIndex, 1);
   });
 
+  it("moves sticky-quota to the next account when the daily account cap is reached", async () => {
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.rotateOnQuotaDrop = 0;
+    config.dailyAccountStopRequests = 3;
+    config.dailyProjectStopRequests = 1000;
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    rotator.modelState.clear();
+    rotator.defaultIndex = 0;
+    rotator.ensureValidToken = async () => {};
+    rotator.ensureValidTokenForModel = async () => {};
+    const model = "gemini";
+    for (const account of rotator.accounts) {
+      account.dailyRequestCount = 0;
+      account.quota = [
+        { modelKey: model, displayName: "G3.1Pro", percentRemaining: 100, resetTime: null, timerType: "fresh" },
+      ];
+    }
+
+    const served: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const account = await rotator.getActiveAccount(model);
+      served.push(account?.config.email);
+      rotator.recordUpstreamAttempt(account);
+      rotator.finishRequest(account, model);
+    }
+
+    // A serves exactly the cap with quota left, then B takes over and stays.
+    assert.deepEqual(served, [
+      "a@example.com",
+      "a@example.com",
+      "a@example.com",
+      "b@example.com",
+      "b@example.com",
+    ]);
+    assert.equal(rotator.accounts[0].quota[0].percentRemaining, 100);
+  });
+
   it("adds jitter and idle backoff to quota polling schedule", () => {
     const config = makeConfig();
     config.quotaPollIntervalMs = 300_000;
