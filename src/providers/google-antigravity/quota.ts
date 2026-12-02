@@ -4,6 +4,7 @@ import { observeQuota } from "../../quota-observation.js";
 
 import type {
   AccountRuntime,
+  AntigravitySanction,
   GoogleQuotaResponse,
   GoogleQuotaSummaryBucket,
   GoogleQuotaSummaryGroup,
@@ -42,7 +43,7 @@ import {
 import { refreshAicodeEligibilityIfNeeded } from "./aicode-eligibility.js";
 import { fetchAicodeQuotaStatus } from "./aicode.js";
 import { shouldShadowAicodeQuotaStatus } from "./aicode-forward.js";
-import { antigravityQuarantineReason, isAntigravityAccountSanction } from "./account-sanction.js";
+import { parseAntigravityAccountSanction } from "./account-sanction.js";
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -824,11 +825,13 @@ export async function fetchProviderQuota(
     Authorization: `Bearer ${account.accessToken}`,
     "User-Agent": QUOTA_USER_AGENT,
   };
-  const quarantineIfSanction = async (status: number, errorText: string): Promise<boolean> => {
-    if (status !== 403 || !isAntigravityAccountSanction(DEFAULT_PROVIDER, errorText) ||
-        !ctx.quarantineAccountAfterForbidden) return false;
+  const quarantineIfSanction = async (
+    operation: AntigravitySanction["operation"], status: number, errorText: string,
+  ): Promise<boolean> => {
+    const sanction = parseAntigravityAccountSanction(DEFAULT_PROVIDER, operation, status, errorText);
+    if (!sanction || !ctx.quarantineAccountAfterForbidden || !isCurrentGeneration()) return false;
     ctx.reportQuotaPollFlag(account, status, errorText);
-    await ctx.quarantineAccountAfterForbidden(account, antigravityQuarantineReason("quota-poll", errorText));
+    await ctx.quarantineAccountAfterForbidden(account, sanction);
     return true;
   };
 
@@ -849,7 +852,7 @@ export async function fetchProviderQuota(
       if (response.status === 401 || response.status === 403) {
         const errorText = await response.text();
         if (!isCurrentGeneration()) return;
-        if (await quarantineIfSanction(response.status, errorText) || !isCurrentGeneration()) return;
+        if (await quarantineIfSanction("fetchAvailableModels", response.status, errorText) || !isCurrentGeneration()) return;
         ctx.reportQuotaPollFlag(account, response.status, errorText);
         ctx.log(
           `${account.config.email}: quota API returned ${response.status}, invalidating provider credential`,
@@ -868,8 +871,9 @@ export async function fetchProviderQuota(
       account,
       quotaHeaders,
       isCurrentGeneration,
+      quarantineIfSanction,
     );
-    if (!isCurrentGeneration()) return;
+    if (!isCurrentGeneration() || account.flagged) return;
 
     const hasModels = Object.keys(data.models).length > 0;
     let summary: GoogleQuotaSummaryResponse | null = null;
@@ -880,7 +884,7 @@ export async function fetchProviderQuota(
         sanction = errorText;
       }).catch(() => null);
       if (!isCurrentGeneration()) return;
-      if (sanction && await quarantineIfSanction(403, sanction)) return;
+      if (sanction && await quarantineIfSanction("fetchQuotaStatus", 403, sanction)) return;
     }
 
     if (hasModels) {
@@ -899,7 +903,7 @@ export async function fetchProviderQuota(
         } else if (summaryResponse.status === 403) {
           const errorText = await summaryResponse.text();
           if (!isCurrentGeneration()) return;
-          if (await quarantineIfSanction(summaryResponse.status, errorText)) return;
+          if (await quarantineIfSanction("retrieveUserQuotaSummary", summaryResponse.status, errorText)) return;
         }
       } catch {
         // Quota summary is additive; fall back to fetchAvailableModels when unavailable.

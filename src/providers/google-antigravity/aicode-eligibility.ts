@@ -103,6 +103,7 @@ export async function refreshAicodeEligibilityIfNeeded(
   account: AccountRuntime,
   headers: Record<string, string>,
   isCurrentGeneration: () => boolean,
+  quarantineIfSanction?: (operation: "loadCodeAssist" | "listExperiments", status: number, body: string) => Promise<boolean>,
 ): Promise<void> {
   if (
     !hasGoogleAntigravityCredential(account) ||
@@ -151,6 +152,10 @@ export async function refreshAicodeEligibilityIfNeeded(
         dispatcher,
       });
       if (!isCurrentGeneration()) return;
+      if (lcRes.status === 403 && quarantineIfSanction) {
+        const errorText = await lcRes.text().catch(() => "");
+        if (!isCurrentGeneration() || await quarantineIfSanction("loadCodeAssist", lcRes.status, errorText)) return;
+      }
       if (lcRes.ok) {
         const parsed = parseLoadCodeAssistPersonalConsumer(
           await lcRes.json().catch(() => null),
@@ -167,6 +172,7 @@ export async function refreshAicodeEligibilityIfNeeded(
     }
   }
 
+  if (!isCurrentGeneration()) return;
   const projectId = getProviderProjectId(account.config, DEFAULT_PROVIDER);
   if (
     projectId &&
@@ -188,6 +194,10 @@ export async function refreshAicodeEligibilityIfNeeded(
         dispatcher,
       });
       if (!isCurrentGeneration()) return;
+      if (expRes.status === 403 && quarantineIfSanction) {
+        const errorText = await expRes.text().catch(() => "");
+        if (!isCurrentGeneration() || await quarantineIfSanction("listExperiments", expRes.status, errorText)) return;
+      }
       if (expRes.ok) {
         const raw: unknown = await expRes.json().catch(() => null);
         const mendel = parseUseAicodeMendel(raw);

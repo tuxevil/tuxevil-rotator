@@ -568,6 +568,17 @@ export function resolveDisplayModelKey(
   return requestModel;
 }
 
+export interface AntigravitySanction {
+  operation:
+    | "generation" | "kickstart" | "benchmark" | "access-probe"
+    | "loadCodeAssist" | "listExperiments" | "onboardUser" | "countTokens"
+    | "fetchAvailableModels" | "retrieveUserQuota" | "retrieveUserQuotaSummary"
+    | "fetchQuotaStatus";
+  httpStatus: 403;
+  googleStatus?: "PERMISSION_DENIED";
+  googleReason?: string;
+}
+
 // Runtime state for a single account
 export interface AccountRuntime {
   config: AccountConfig;
@@ -638,6 +649,7 @@ export interface AccountRuntime {
   // Status
   lastUsed: number;
   lastError: string | null;
+  antigravitySanction?: AntigravitySanction;
   consecutiveErrors: number;
   disabled: boolean; // permanently disabled (revoked token, etc.)
   flagged: boolean; // flagged for infringement/abuse by Google
@@ -729,6 +741,7 @@ export interface PersistedState {
       disabled: boolean;
       flagged: boolean;
       flagReason?: string | null;
+      antigravitySanction?: AntigravitySanction;
       allowFreshWindowStartsOverride?: boolean;
       disabledProviders?: string[];
     }
@@ -858,6 +871,7 @@ export interface AccountStatus {
   cooldownsByModel: Record<string, number>;
   lastUsed: number;
   lastError: string | null;
+  antigravitySanction?: AntigravitySanction;
   consecutiveErrors: number;
   hasValidToken: boolean;
   /** Provider-scoped authentication failures; sibling providers may remain usable. */

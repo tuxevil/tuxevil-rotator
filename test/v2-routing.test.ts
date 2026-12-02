@@ -990,9 +990,11 @@ describe("v2 routing and status", () => {
 
   for (const [source, operation, expectedInitialCalls] of [
     ["kickstart", "streamGenerateContent", 1],
-    ["quota-poll", "fetchAvailableModels", 1],
-    ["quota-poll", "retrieveUserQuotaSummary", 2],
-    ["quota-poll", "fetchQuotaStatus", 2],
+    ["fetchAvailableModels", "fetchAvailableModels", 1],
+    ["loadCodeAssist", "loadCodeAssist", 2],
+    ["listExperiments", "listExperiments", 3],
+    ["retrieveUserQuotaSummary", "retrieveUserQuotaSummary", 2],
+    ["fetchQuotaStatus", "fetchQuotaStatus", 2],
   ] as const) {
     it(`persists a ToS quarantine from ${operation} without pausing other accounts`, async (t) => {
       const config = makeConfig();
@@ -1017,7 +1019,8 @@ describe("v2 routing and status", () => {
         else process.env.USE_AICODE = previousUseAicode;
       });
       account.tokenScopes = ["https://www.googleapis.com/auth/aicode"];
-      account.aicodeEligibility = {
+      const eligibilityProbe = operation === "loadCodeAssist" || operation === "listExperiments";
+      account.aicodeEligibility = eligibilityProbe ? undefined : {
         credentialGeneration: getCredentialGeneration(account, "google-antigravity"),
         checkedAt: Date.now(),
         personalConsumer: shadowQuota,
@@ -1032,6 +1035,7 @@ describe("v2 routing and status", () => {
         if (url.includes(operation)) {
           return Response.json({ error: { code: 403, status: "PERMISSION_DENIED", message } }, { status: 403 });
         }
+        if (url.includes("loadCodeAssist")) return Response.json({ currentTier: { id: "standard-tier" } });
         assert.match(url, /fetchAvailableModels/);
         return Response.json({ models: { "gemini-3.8-flash-tiered": { quotaInfo: { remainingFraction: 1 } } } });
       });
@@ -1046,14 +1050,17 @@ describe("v2 routing and status", () => {
       assert.equal(account.flagged, true);
       assert.equal(account.invalidProviders?.["google-antigravity"], undefined);
       assert.match(account.lastError, new RegExp(`^Quarantined after 403 \\(${source}\\): .*violation of Terms of Service`));
+      assert.deepEqual(account.antigravitySanction, { operation: source, httpStatus: 403, googleStatus: "PERMISSION_DENIED" });
       const saved = JSON.parse(readFileSync(join(testDir, "state.json"), "utf-8"));
       assert.equal(saved.accounts[email].flagged, true, "quarantine is written before the request completes");
       assert.equal(saved.accounts[email].flagReason, account.lastError);
+      assert.deepEqual(saved.accounts[email].antigravitySanction, account.antigravitySanction);
 
       const restarted = new AccountRotator(config) as any;
       restarted.stopQuotaPolling();
       assert.equal(restarted.accounts[0].flagged, true);
       assert.equal(restarted.accounts[0].lastError, account.lastError);
+      assert.deepEqual(restarted.accounts[0].antigravitySanction, account.antigravitySanction);
       assert.equal(restarted.getStatus().protectivePauseRemaining, 0);
       restarted.recordRequest(restarted.accounts[0], "gemini-3.8-flash-tiered", "google-antigravity");
       assert.equal(restarted.accounts[0].lastError, account.lastError, "an already in-flight success keeps the reason");
@@ -1071,6 +1078,7 @@ describe("v2 routing and status", () => {
         assert.equal(restarted.getStatus().accounts[0].status, "flagged", "OAuth login cannot lift a provider sanction");
         assert.equal(await restarted.restoreAccount(email), true);
         assert.equal(restarted.accounts[0].flagged, false, "explicit restore clears the local quarantine");
+        assert.equal(restarted.accounts[0].antigravitySanction, undefined);
       }
     });
   }
@@ -2281,7 +2289,7 @@ describe("v2 routing and status", () => {
       );
       assert.equal(hits, 2, `ToS request reached upstream: ${JSON.stringify(tosOutcome).slice(0, 200)}`);
       assert.equal(account.flagged, true, "ToS sanction quarantines the account");
-      assert.match(account.lastError ?? "", /^Quarantined after 403 \(flagged\): .*violation of Terms of Service/);
+      assert.match(account.lastError ?? "", /^Quarantined after 403 \(generation\): .*violation of Terms of Service/);
     } finally {
       endpoints.splice(0, endpoints.length, ...savedEndpoints);
       await new Promise<void>((resolve) => upstream.close(() => resolve()));

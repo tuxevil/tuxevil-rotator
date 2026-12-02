@@ -8,6 +8,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { once } from "node:events";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
+  benchmarkAccount,
   startProxy,
   withRotation,
   type RequestBody,
@@ -15,6 +16,7 @@ import {
 import {
 	ANTIGRAVITY_ENDPOINTS,
 	type AccountRuntime,
+	type AntigravitySanction,
 	type Config,
 } from "../src/types.js";
 import {
@@ -1417,19 +1419,112 @@ describe("proxy e2e: 403 non-flagged", () => {
 		});
 		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
 		const tracking = { markFlagged: 0, markError: 0, finishRequest: 0 };
-		const quarantined: string[] = [];
+		const quarantined: AntigravitySanction[] = [];
 		const invalidated: string[] = [];
 		const rotator = makeRotator(makeAccount("tos@example.com"), tracking);
 		Object.assign(rotator as object, {
-			quarantineAccountAfterForbidden: (_account: AccountRuntime, reason: string) => { quarantined.push(reason); },
+			quarantineAccountAfterForbidden: async (_account: AccountRuntime, sanction: AntigravitySanction) => { quarantined.push(sanction); },
 			markProviderInvalid: (_account: AccountRuntime, providerId: string) => { invalidated.push(providerId); },
 		});
 		try {
 			const outcome = await withRotation(rotator, "gemini-3.1-pro", {}, makeBody(), async () => "should-not-reach");
 			assert.equal(outcome.ok, false);
 			assert.equal(quarantined.length, 1, "ToS sanction must quarantine the account");
-			assert.match(quarantined[0], /^Quarantined after 403 \(flagged\): .*violation of Terms of Service/);
+			assert.deepEqual(quarantined[0], {
+				operation: "generation",
+				httpStatus: 403,
+				googleStatus: "PERMISSION_DENIED",
+				googleReason: "TOS_VIOLATION",
+			});
 			assert.deepEqual(invalidated, [], "ToS sanction uses account quarantine, not provider invalidation");
+		} finally {
+			await upstream.close();
+		}
+	});
+});
+
+describe("proxy e2e: ToS sanction outside generation", () => {
+	const message = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
+	const sanctionBody = JSON.stringify({
+		error: {
+			code: 403,
+			message,
+			status: "PERMISSION_DENIED",
+			details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "TOS_VIOLATION" }],
+		},
+	});
+
+	it("quarantines from a native Code Assist 403 and stops before the next request", async () => {
+		let calls = 0;
+		const upstream = await listen((req, res) => {
+			calls++;
+			req.resume();
+			res.writeHead(403, { "Content-Type": "application/json" });
+			res.end(sanctionBody);
+		});
+		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+		const account = makeAccount("code-assist-tos@example.com");
+		const quarantined: AntigravitySanction[] = [];
+		const rotator = makeRotator(account);
+		Object.assign(rotator as object, {
+			quarantineAccountAfterForbidden: async (target: AccountRuntime, sanction: AntigravitySanction) => {
+				target.flagged = true;
+				quarantined.push(sanction);
+			},
+		});
+		const proxy = startProxy(rotator, 0, "127.0.0.1");
+		await once(proxy, "listening");
+		const address = proxy.address();
+		if (!address || typeof address === "string") throw new Error("proxy did not bind");
+		try {
+			const url = `http://127.0.0.1:${address.port}/v1internal:loadCodeAssist`;
+			const init = { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ metadata: {} }) };
+			const first = await fetch(url, init);
+			assert.equal(first.status, 403);
+			await first.text();
+			assert.deepEqual(quarantined, [{
+				operation: "loadCodeAssist",
+				httpStatus: 403,
+				googleStatus: "PERMISSION_DENIED",
+				googleReason: "TOS_VIOLATION",
+			}]);
+			const second = await fetch(url, init);
+			assert.equal(second.status, 503);
+			await second.text();
+			assert.equal(calls, 1, "no further upstream calls after quarantine");
+		} finally {
+			await new Promise<void>((resolve, reject) => proxy.close((err) => (err ? reject(err) : resolve())));
+			await upstream.close();
+		}
+	});
+
+	it("quarantines from a benchmark 403 without exposing the raw body", async () => {
+		const upstream = await listen((req, res) => {
+			req.resume();
+			res.writeHead(403, { "Content-Type": "application/json" });
+			res.end(sanctionBody);
+		});
+		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+		const account = makeAccount("benchmark-tos@example.com");
+		const quarantined: AntigravitySanction[] = [];
+		const rotator = makeRotator(account);
+		Object.assign(rotator as object, {
+			getConfig: () => ({ maxConcurrentRequestsPerAccount: 5 }),
+			ensureValidToken: async () => {},
+			startRequest: () => {},
+			quarantineAccountAfterForbidden: async (target: AccountRuntime, sanction: AntigravitySanction) => {
+				target.flagged = true;
+				quarantined.push(sanction);
+			},
+		});
+		try {
+			const result = await benchmarkAccount(rotator, account);
+			assert.equal(result.status, "failed");
+			assert.equal(quarantined[0]?.operation, "benchmark");
+			assert.equal(quarantined[0]?.googleReason, "TOS_VIOLATION");
+			assert.doesNotMatch(result.error ?? "", /appeal/);
+			const skipped = await benchmarkAccount(rotator, account);
+			assert.equal(skipped.status, "skipped");
 		} finally {
 			await upstream.close();
 		}

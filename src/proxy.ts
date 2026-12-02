@@ -25,6 +25,7 @@ import {
   resolveDisplayModelKey,
 } from "./types.js";
 import type { AccountRuntime } from "./types.js";
+import { getCredentialGeneration } from "./account-identity.js";
 import type { AccountRotator } from "./rotator.js";
 import { DEFAULT_PROVIDER, getProviderAdapter, getProviderForAccount, findProviderForModel, isKnownProvider } from "./providers/registry.js";
 import {
@@ -48,7 +49,7 @@ import {
   GOOGLE_BENCHMARK_CONSTANTS,
 } from "./providers/google-antigravity/forward.js";
 import { isDynamicallyAvailableAntigravityModel } from "./providers/google-antigravity/catalog.js";
-import { antigravityQuarantineReason, isAntigravityAccountSanction } from "./providers/google-antigravity/account-sanction.js";
+import { antigravityQuarantineReason, isAntigravityAccountSanction, parseAntigravityAccountSanction } from "./providers/google-antigravity/account-sanction.js";
 import { dynamicCatalog } from "./providers/google-antigravity/dynamic-catalog.js";
 export { forwardRequest, SseEventAccumulator, extractUsageFromSseEvent };
 
@@ -643,6 +644,7 @@ type UpstreamActionHandlerOptions = {
   provider: ProviderAdapter;
   rotator: AccountRotator;
   account: AccountRuntime;
+  credentialGeneration: string;
   model: string;
   modelKey: string;
   label: string;
@@ -712,9 +714,12 @@ async function invalidateProviderAfterForbidden(
 ): Promise<UpstreamActionDecision> {
   const { action, provider, rotator, account, label, rotateAndRelease } = options;
   const errorText = "errorText" in action ? action.errorText : "";
-  const accountSanction = isAntigravityAccountSanction(provider.id, errorText);
+  const accountSanction = parseAntigravityAccountSanction(provider.id, "generation", 403, errorText);
   if (accountSanction) {
-    await rotator.quarantineAccountAfterForbidden(account, antigravityQuarantineReason(cause, errorText));
+    if (getCredentialGeneration(account, provider.id) !== options.credentialGeneration) {
+      return buildFailureDecision(options, 403, errorText);
+    }
+    await rotator.quarantineAccountAfterForbidden(account, accountSanction);
   } else {
     rotator.markProviderInvalid(
       account,
@@ -1317,6 +1322,9 @@ export async function benchmarkAccount(
     tokensPerSecond: null,
     error: `${benchmarkProvider.displayName} is turned off on the Models page`,
   };
+  const unavailable = (): boolean => account.disabled || account.flagged || Boolean(account.invalidProviders?.[benchmarkProvider.id]);
+  const unavailableResult: BenchmarkResult = { ...turnedOffResult, error: "Account or credential is unavailable" };
+  if (unavailable()) return unavailableResult;
   if (turnedOff()) return turnedOffResult;
   rotator.startRequest(account, benchmarkSpec.body.model, benchmarkProvider.id);
   const timeoutController = new AbortController();
@@ -1330,21 +1338,24 @@ export async function benchmarkAccount(
   let ttfbMs: number | null = null;
 
   try {
-    await rotator.ensureValidToken(account);
+    await rotator.ensureValidToken(account, benchmarkProvider.id);
+    if (unavailable()) return unavailableResult;
     if (turnedOff()) return turnedOffResult;
-    const forwarded = await providerAdapterForModel(
-      account,
-      benchmarkSpec.body.model,
-      rotator,
-    ).forwardRequest(account, benchmarkSpec.body, {}, signal, { apiRetry: false });
+    signal.throwIfAborted();
+    const generation = getCredentialGeneration(account, benchmarkProvider.id);
+    const forwarded = await benchmarkProvider.forwardRequest(account, benchmarkSpec.body, {}, signal, { apiRetry: false });
     ttfbMs = Date.now() - startedAt;
     const raw = await forwarded.response.text();
     const latencyMs = Date.now() - startedAt;
     if (!forwarded.response.ok) {
+      const sanction = parseAntigravityAccountSanction(benchmarkProvider.id, "benchmark", forwarded.response.status, raw);
+      if (sanction && getCredentialGeneration(account, benchmarkProvider.id) === generation) {
+        await rotator.quarantineAccountAfterForbidden(account, sanction);
+      }
       return benchmarkFailure(
         account,
         startedAt,
-        `HTTP ${forwarded.response.status}: ${raw || forwarded.response.statusText}`,
+        sanction ? antigravityQuarantineReason(sanction.operation) : `HTTP ${forwarded.response.status}: ${raw || forwarded.response.statusText}`,
         ttfbMs,
       );
     }
@@ -1665,6 +1676,12 @@ export async function withRotation<T>(
         return sendNoAccountsAvailable(`${provider.id} turned off for ${label}`);
       }
       if (rotator.getConfig?.().modelAccessShadow === true) logAccessPolicyShadow(account.config, provider.id, model, originalHeaders);
+      if (account.flagged) {
+        logRequestEnd("account-quarantined");
+        if (attempt < maxRetries) continue;
+        return sendNoAccountsAvailable(`${label} was quarantined`);
+      }
+      const credentialGeneration = getCredentialGeneration(account, provider.id);
       rotator.recordUpstreamAttempt(account);
       const accountRetryKey = account.config.email || label;
       const alreadyApiRetriedAccount = apiRetriedAccounts.has(accountRetryKey);
@@ -1748,6 +1765,7 @@ export async function withRotation<T>(
           provider,
           rotator,
           account,
+          credentialGeneration,
           model,
           modelKey,
           label,
@@ -2310,6 +2328,13 @@ async function handleProxyRequest(
         return;
       }
       if (rotator.getConfig?.().modelAccessShadow === true) logAccessPolicyShadow(account.config, provider.id, body.model, flattenHeaders(req.headers));
+      if (account.flagged) {
+        logRequestEnd("account-quarantined");
+        if (attempt < maxRetries) continue;
+        sendNoAccountsAvailable(`${label} was quarantined`);
+        return;
+      }
+      const credentialGeneration = getCredentialGeneration(account, provider.id);
       rotator.recordUpstreamAttempt(account);
       const accountRetryKey = account.config.email || label;
       const alreadyApiRetriedAccount = apiRetriedAccounts.has(accountRetryKey);
@@ -2374,6 +2399,7 @@ async function handleProxyRequest(
           provider,
           rotator,
           account,
+          credentialGeneration,
           model: body.model,
           modelKey,
           label,
@@ -2677,6 +2703,15 @@ async function handleCodeAssistPassthrough(
       // getActiveAccount performs the normal account lifecycle check, but the
       // explicit provider call is required for dual Google+Ollama accounts.
       await provider.ensureValidToken(account);
+      if (account.flagged || account.disabled || account.invalidProviders?.[DEFAULT_PROVIDER]) {
+        if (attempt < maxRetries) continue;
+        if (clientController.signal.aborted || res.destroyed) return;
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "All Google accounts exhausted or disabled" }));
+        return;
+      }
+      clientController.signal.throwIfAborted();
+      const generation = getCredentialGeneration(account, DEFAULT_PROVIDER);
       rotator.recordUpstreamAttempt(account);
       const forwarded = await provider.forwardCodeAssistRequest(
         account,
@@ -2686,6 +2721,10 @@ async function handleCodeAssistPassthrough(
         clientController.signal,
       );
       const responseBody = await forwarded.response.text();
+      const sanction = parseAntigravityAccountSanction(DEFAULT_PROVIDER, action, forwarded.response.status, responseBody);
+      if (sanction && getCredentialGeneration(account, DEFAULT_PROVIDER) === generation) {
+        await rotator.quarantineAccountAfterForbidden(account, sanction);
+      }
       if (clientController.signal.aborted || res.destroyed) return;
       res.writeHead(forwarded.response.status, {
         "Content-Type": forwarded.response.headers.get("content-type") || "application/json",

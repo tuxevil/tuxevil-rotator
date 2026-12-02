@@ -5,6 +5,7 @@ import {
   type AccountConfig,
   type AccountRuntime,
   type AccountStatus,
+  type AntigravitySanction,
   type AccountTier,
   type Config,
   type HealthScoreBreakdown,
@@ -51,7 +52,7 @@ import { buildAccountAuthWarning } from "./providers/google-antigravity/aicode-e
 import {
   ANTIGRAVITY_QUARANTINE_PREFIX,
   antigravityQuarantineReason,
-  isAntigravityAccountSanction,
+  parseAntigravityAccountSanction,
 } from "./providers/google-antigravity/account-sanction.js";
 import type { RequestBody } from "./proxy.js";
 import { UsagePredictor, type ExhaustionPrediction } from "./providers/ollama/prediction.js";
@@ -824,7 +825,11 @@ export class AccountRotator {
           account.quotaExhaustedAt = saved.quotaExhaustedAt;
           account.disabled = saved.disabled;
           account.flagged = saved.flagged ?? false;
-          if (account.flagged && saved.flagReason) account.lastError = saved.flagReason;
+          if (account.flagged) {
+            const sanction = saved.antigravitySanction;
+            account.antigravitySanction = sanction;
+            account.lastError = sanction ? antigravityQuarantineReason(sanction.operation) : saved.flagReason ?? null;
+          }
           account.allowFreshWindowStartsOverride =
             saved.allowFreshWindowStartsOverride ?? false;
         }
@@ -1010,6 +1015,7 @@ export class AccountRotator {
         disabled: account.disabled,
         flagged: account.flagged,
         flagReason: account.flagged ? account.lastError : null,
+        antigravitySanction: account.flagged ? account.antigravitySanction : undefined,
         allowFreshWindowStartsOverride: account.allowFreshWindowStartsOverride,
       };
     }
@@ -1240,7 +1246,7 @@ export class AccountRotator {
           this.markFlagged(acc, reason, options),
         reportQuotaPollFlag: (acc, statusCode, errorText) =>
           this.reportQuotaPollFlag(acc, statusCode, errorText),
-        quarantineAccountAfterForbidden: (acc, reason) => this.quarantineAccountAfterForbidden(acc, reason),
+        quarantineAccountAfterForbidden: (acc, sanction) => this.quarantineAccountAfterForbidden(acc, sanction),
         markProviderInvalid: (acc, providerId, reason) =>
           this.markProviderInvalid(acc, providerId, reason),
         setProviderCooldown: (acc, providerId, durationMs) =>
@@ -3986,7 +3992,9 @@ export class AccountRotator {
     const account = this.accounts.find((a) => a.config.email === email);
     if (!account) return false;
     account.flagged = true;
-    account.lastError = reason;
+    if (!account.antigravitySanction && !account.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX)) {
+      account.lastError = reason;
+    }
     this.reconcileDynamicCatalog();
     await this.saveState();
     this.log(`${email}: quarantined by operator`, "warn");
@@ -3994,12 +4002,15 @@ export class AccountRotator {
   }
 
   /** Takes one account out of rotation after an explicit ToS sanction. */
-  async quarantineAccountAfterForbidden(account: AccountRuntime, reason: string): Promise<void> {
+  async quarantineAccountAfterForbidden(account: AccountRuntime, sanction: AntigravitySanction): Promise<void> {
+    if (account.antigravitySanction) return;
     account.flagged = true;
-    account.lastError = reason;
+    account.antigravitySanction = sanction;
+    account.lastError = antigravityQuarantineReason(sanction.operation);
     this.reconcileDynamicCatalog();
     this.requestWaiterDrain();
-    this.log(`${account.config.email}: quarantined after 403`, "warn");
+    const { httpStatus, operation, googleStatus, googleReason } = sanction;
+    this.log(`${account.config.email}: quarantined after ${httpStatus} operation=${operation}${googleStatus ? ` googleStatus=${googleStatus}` : ""}${googleReason ? ` googleReason=${googleReason}` : ""}`, "warn");
     await this.flushPendingStateSave();
   }
 
@@ -4010,6 +4021,7 @@ export class AccountRotator {
     account.flagged = false;
     account.consecutiveErrors = 0;
     account.lastError = null;
+    delete account.antigravitySanction;
     this.reconcileDynamicCatalog();
     await this.saveState();
     this.log(`${email}: restored by operator`, "warn");
@@ -4919,6 +4931,7 @@ export class AccountRotator {
         cooldownsByModel: a.cooldownsByModel,
         lastUsed: a.lastUsed,
         lastError: a.lastError,
+        antigravitySanction: a.flagged ? a.antigravitySanction : undefined,
         consecutiveErrors: a.consecutiveErrors,
         hasValidToken: !!(a.accessToken && a.tokenExpires > now),
         invalidProviders: a.invalidProviders,
@@ -5247,7 +5260,8 @@ export class AccountRotator {
         credentials: mergeCredentials(existing.config.credentials, normalizedConfig.credentials),
         tier: normalizedConfig.tier || existing.config.tier || "unknown",
       };
-      const keepQuarantine = existing.flagged && existing.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX);
+      const keepQuarantine = existing.flagged &&
+        (existing.antigravitySanction || existing.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX));
       existing.disabled = false;
       if (!keepQuarantine) {
         existing.flagged = false;
@@ -5861,12 +5875,12 @@ export class AccountRotator {
       }
 
       if (response.status === 401 || response.status === 403) {
-        if (response.status === 403 && isAntigravityAccountSanction(target.providerId, errorText)) {
+        const sanction = parseAntigravityAccountSanction(target.providerId, "kickstart", response.status, errorText);
+        if (sanction) {
           this.kickstartDeniedUntil.delete(denialKey);
-          this.reportQuotaPollFlag(account, 403, errorText, upstreamModel, target.providerId);
-          const reason = antigravityQuarantineReason("kickstart", errorText);
-          await this.quarantineAccountAfterForbidden(account, reason);
-          return { ok: false, status: 403, upstreamModel, error: reason };
+          this.reportQuotaPollFlag(account, sanction.httpStatus, errorText, upstreamModel, target.providerId);
+          await this.quarantineAccountAfterForbidden(account, sanction);
+          return { ok: false, status: sanction.httpStatus, upstreamModel, error: antigravityQuarantineReason(sanction.operation) };
         }
         const failure = describeKickstartAuthFailure(response.status, upstreamModel, errorText);
         if (target.providerId === "openai-codex") {

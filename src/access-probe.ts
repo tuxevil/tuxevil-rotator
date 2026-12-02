@@ -3,7 +3,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { isSettingsRepositoryInitialized } from "./db-store.js";
 import { isRecord } from "./compat/schema-sanitizer.js";
 import type { AccountRotator } from "./rotator.js";
-import { getAccountIdentity } from "./account-identity.js";
+import { getAccountIdentity, getCredentialGeneration } from "./account-identity.js";
+import { parseAntigravityAccountSanction } from "./providers/google-antigravity/account-sanction.js";
 import { readLimitedBody } from "./body-limit.js";
 import { getProviderAdapter, isKnownProvider } from "./providers/registry.js";
 import { listCatalogModels, isProviderModelOff } from "./model-catalog.js";
@@ -40,7 +41,7 @@ export async function serveAccessProbe(req: IncomingMessage, res: ServerResponse
     const providers = account?.config.credentials?.map(c => c.provider) ?? [account?.config.provider ?? "google-antigravity"];
     if (!account || !providers.includes(provider)) { send(400, { error: "Account/provider unavailable", reason: "account-unavailable" }); return; }
     if (!listCatalogModels(rotator).some(m => m.providerId === provider && m.id === model)) { send(400, { error: "Model is not in the provider catalog" }); return; }
-    const unavailable = rotator.isProviderOffForAccount(account, provider) ? "provider-disabled" : isProviderModelOff(rotator, provider, model) ? "model-disabled" : account.inFlightRequests >= (rotator.getConfig().maxConcurrentRequestsPerAccount ?? 5) ? "account-busy" : null;
+    const unavailable = account.invalidProviders?.[provider] ? "credential-unavailable" : rotator.isProviderOffForAccount(account, provider) ? "provider-disabled" : isProviderModelOff(rotator, provider, model) ? "model-disabled" : account.inFlightRequests >= (rotator.getConfig().maxConcurrentRequestsPerAccount ?? 5) ? "account-busy" : null;
     if (unavailable) { send(409, { error: "Probe unavailable", reason: unavailable }); return; }
     const catalog = provider === "google-antigravity" ? antigravityCatalogEvidence(account.config, rotator.getConfig().quotaPollIntervalMs) : undefined;
     const catalogState = catalog ? advertisedModelState(catalog, model) : "unknown";
@@ -61,6 +62,11 @@ export async function serveAccessProbe(req: IncomingMessage, res: ServerResponse
     try {
       await rotator.ensureValidToken(account, provider);
       controller.signal.throwIfAborted();
+      if (account.flagged || account.disabled || account.invalidProviders?.[provider]) {
+        send(409, { error: "Probe unavailable", reason: "account-unavailable" });
+        return;
+      }
+      const generation = getCredentialGeneration(account, provider);
       if (rotator.getConfig().modelAccessShadow === true) logAccessPolicyShadow(account.config, provider, model, {});
       rotator.recordUpstreamAttempt(account);
       const forwarded = await adapter.forwardRequest(account, body, {}, controller.signal, { apiRetry: false });
@@ -71,6 +77,12 @@ export async function serveAccessProbe(req: IncomingMessage, res: ServerResponse
         try { while (true) { const chunk = await reader.read(); if (chunk.done) break; size += chunk.value.byteLength; if (size > 262144) throw new Error("Probe response limit"); detail += decoder.decode(chunk.value, { stream: true }); } detail += decoder.decode(); }
         finally { await reader.cancel().catch(() => {}); }
       }
+      if (getCredentialGeneration(account, provider) !== generation) {
+        send(409, { error: "Account credentials changed during the probe", reason: "account-changed" });
+        return;
+      }
+      const sanction = parseAntigravityAccountSanction(provider, "access-probe", status, detail);
+      if (sanction) await rotator.quarantineAccountAfterForbidden(account, sanction);
       // Do not turn a successful HTTP envelope with missing/failed completion into access success.
       if (forwarded.response.ok && !completedAccessProbe(provider, detail)) status = null;
     } catch { status = null; transport = true; }
