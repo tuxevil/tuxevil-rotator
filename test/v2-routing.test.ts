@@ -1845,6 +1845,10 @@ describe("v2 routing and status", () => {
       "b@example.com",
     ]);
     assert.equal(rotator.accounts[0].quota[0].percentRemaining, 100);
+
+    // Keep this test's daily counters out of the shared persisted state.
+    clearTimeout(rotator.stateSaveTimer);
+    rotator.stateSaveTimer = null;
   });
 
   it("adds jitter and idle backoff to quota polling schedule", () => {
@@ -2084,6 +2088,9 @@ describe("v2 routing and status", () => {
     rotator.saveState = () => {
       saves++;
     };
+    // Earlier tests in this file may have persisted counters for these accounts.
+    rotator.accounts[0].dailyRequestCount = 0;
+    rotator.projectRequests = {};
 
     rotator.recordUpstreamAttempt(rotator.accounts[0]);
     assert.equal(rotator.accounts[0].dailyRequestCount, 1);

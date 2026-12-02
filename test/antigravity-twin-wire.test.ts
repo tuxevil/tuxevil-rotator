@@ -22,6 +22,7 @@ import {
 import {
 	buildContinuationEnvelope,
 	stripContinuationMarker,
+	withAntigravityContinuation,
 } from "../src/providers/google-antigravity/continuation.js";
 import { parseGzipRequestMinBytes } from "../src/providers/google-antigravity/aicode-eligibility.js";
 import { isGoogleKickstartEnabled } from "../src/providers/google-antigravity/kickstart-policy.js";
@@ -287,6 +288,39 @@ describe("CONTINUATION legs", () => {
 			assert.doesNotMatch(text, /tok-A/);
 		} finally {
 			await stop(server);
+		}
+	});
+
+	it("keeps reading when a network chunk ends in the middle of an SSE event", async () => {
+		// Regression: production streams hung until the 600s idle timeout when a
+		// chunk carried only part of an event, because pull() returned without
+		// enqueueing and the stream never asked for more data.
+		const encoder = new TextEncoder();
+		const event = sse({ candidates: [{ content: { parts: [{ text: "split across chunks" }] }, finishReason: "STOP" }] }).replace(/\n/g, "\r\n");
+		const pieces = [event.slice(0, 10), event.slice(10, event.length - 1), event.slice(event.length - 1)];
+		let index = 0;
+		const body = new ReadableStream<Uint8Array>({
+			async pull(controller) {
+				await new Promise((resolve) => setTimeout(resolve, 5));
+				if (index < pieces.length) controller.enqueue(encoder.encode(pieces[index++]));
+				else controller.close();
+			},
+		});
+		const wrapped = withAntigravityContinuation(
+			{ endpoint: "test", response: new Response(body, { headers: { "content-type": "text/event-stream" } }) } as any,
+			{},
+			async () => { throw new Error("no continuation expected"); },
+		);
+		let timer: NodeJS.Timeout | undefined;
+		try {
+			const text = await Promise.race([
+				wrapped.response.text(),
+				new Promise<string>((_, reject) => { timer = setTimeout(() => reject(new Error("stream stalled")), 2000); }),
+			]);
+			assert.match(text, /split across chunks/);
+			assert.equal(text.split("data:").length - 1, 1);
+		} finally {
+			clearTimeout(timer);
 		}
 	});
 });

@@ -90,8 +90,13 @@ export function withAntigravityContinuation(
   let pendingToken: string | null = null;
   let legs = 0;
 
-  const drainEvents = (controller: ReadableStreamDefaultController<Uint8Array>, final: boolean) => {
-    buffer = buffer.replace(/\r\n?/g, "\n");
+  /** Enqueues every complete event; returns how many were enqueued. */
+  const drainEvents = (controller: ReadableStreamDefaultController<Uint8Array>, final: boolean): number => {
+    let enqueued = 0;
+    // A trailing "\r" may be the first half of a CRLF split across chunks.
+    const keepCr = !final && buffer.endsWith("\r");
+    const pending = keepCr ? buffer.slice(0, -1) : buffer;
+    buffer = pending.replace(/\r\n?/g, "\n") + (keepCr ? "\r" : "");
     let boundary = buffer.indexOf("\n\n");
     while (boundary !== -1) {
       const event = buffer.slice(0, boundary);
@@ -99,6 +104,7 @@ export function withAntigravityContinuation(
       const { text, token } = rewriteEvent(event);
       if (token) pendingToken = token;
       controller.enqueue(encoder.encode(`${text}\n\n`));
+      enqueued += 1;
       boundary = buffer.indexOf("\n\n");
     }
     if (final && buffer.length > 0) {
@@ -106,8 +112,10 @@ export function withAntigravityContinuation(
       if (token) pendingToken = token;
       // Terminate the event so a follow-up leg never merges into it.
       controller.enqueue(encoder.encode(`${text}\n\n`));
+      enqueued += 1;
       buffer = "";
     }
+    return enqueued;
   };
 
   const stream = new ReadableStream<Uint8Array>({
@@ -117,8 +125,10 @@ export function withAntigravityContinuation(
           const step = await current.read();
           if (!step.done) {
             buffer += decoder.decode(step.value, { stream: true });
-            drainEvents(controller, false);
-            return;
+            // pull() is not called again until something is enqueued, so keep
+            // reading while the chunk only carried part of an event.
+            if (drainEvents(controller, false) > 0) return;
+            continue;
           }
           buffer += decoder.decode();
           drainEvents(controller, true);
