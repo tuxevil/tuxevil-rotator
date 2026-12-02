@@ -712,6 +712,7 @@ function buildNoReplacementDecision(
 }
 
 function isModelScopedForbidden(errorText: string, providerId: string, model: string): boolean {
+  if (isAntigravityAccountSanction(providerId, errorText)) return false;
   const kind = classifyAccessObservation(403, errorText, false, providerId, model);
   return kind === "entitlement" || kind === "client-restriction";
 }
@@ -730,21 +731,18 @@ async function invalidateProviderAfterForbidden(
   const { action, provider, rotator, account, label, rotateAndRelease, writeLog } = options;
   const errorText = "errorText" in action ? action.errorText : "";
   const accountSanction = parseAntigravityAccountSanction(provider.id, "generation", 403, errorText);
-  const aiPolicyId = accountSanction ? null : parseAntigravityAiPolicyRequired(provider.id, 403, errorText);
-  const validationUrl =
-    accountSanction || aiPolicyId !== null
-      ? null
-      : parseAntigravityValidationRequired(provider.id, 403, errorText);
-  const locationBlock =
-    accountSanction || aiPolicyId !== null || validationUrl !== null
-      ? null
-      : parseAntigravityLocationBlock(provider.id, 403, errorText);
   if (accountSanction) {
-    if (getCredentialGeneration(account, provider.id) !== options.credentialGeneration) {
-      return buildFailureDecision(options, 403, errorText);
+    if (getCredentialGeneration(account, provider.id) === options.credentialGeneration) {
+      await rotator.quarantineAccountAfterForbidden(account, accountSanction);
     }
-    await rotator.quarantineAccountAfterForbidden(account, accountSanction);
-  } else if (aiPolicyId !== null) {
+    return buildFailureDecision(options, 403, errorText);
+  }
+  const aiPolicyId = parseAntigravityAiPolicyRequired(provider.id, 403, errorText);
+  const validationUrl = aiPolicyId === null ? parseAntigravityValidationRequired(provider.id, 403, errorText) : null;
+  const locationBlock = aiPolicyId === null && validationUrl === null
+    ? parseAntigravityLocationBlock(provider.id, 403, errorText)
+    : null;
+  if (aiPolicyId !== null) {
     rotator.markProviderInvalid(account, provider.id, antigravityAiPolicyReason(aiPolicyId));
   } else if (validationUrl !== null) {
     rotator.markProviderInvalid(account, provider.id, antigravityValidationRequiredReason(validationUrl));
@@ -769,11 +767,9 @@ async function invalidateProviderAfterForbidden(
   if (!nextAccount) {
     return buildNoReplacementDecision(
       options,
-      accountSanction
-        ? `no replacement account remained after ${label} was quarantined with 403`
-        : locationBlock !== null
-          ? `no replacement account remained after ${label} ${provider.id} was paused for 403 ${locationBlock}`
-          : `no replacement account remained after ${label} ${provider.id} was invalidated with 403`,
+      locationBlock !== null
+        ? `no replacement account remained after ${label} ${provider.id} was paused for 403 ${locationBlock}`
+        : `no replacement account remained after ${label} ${provider.id} was invalidated with 403`,
     );
   }
   return { kind: "retry" };

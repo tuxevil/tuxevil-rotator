@@ -28,16 +28,19 @@ export function parseAntigravityAccountSanction(
   for (const entry of Array.isArray(parsed) ? parsed : [parsed]) {
     if (!isRecord(entry)) continue;
     const error = "error" in entry ? entry.error : entry;
-    if (!isRecord(error) || typeof error.message !== "string" ||
-        !TOS_SANCTION.test(error.message.trim()) ||
+    if (!isRecord(error) ||
         (error.status !== undefined && error.status !== "PERMISSION_DENIED") ||
         (error.code !== undefined && error.code !== 403)) continue;
-    const reason = Array.isArray(error.details)
-      ? error.details.find((detail: unknown): detail is { reason: string } =>
+    const reasons = Array.isArray(error.details)
+      ? error.details.filter((detail: unknown): detail is { reason: string } =>
           isRecord(detail) && detail["@type"] === "type.googleapis.com/google.rpc.ErrorInfo" &&
           typeof detail.reason === "string" && GOOGLE_CODE.test(detail.reason),
-        )?.reason
-      : undefined;
+        ).map((detail) => detail.reason)
+      : [];
+    const explicitReason = reasons.find((reason) => reason === "TOS_VIOLATION");
+    if (!explicitReason &&
+        (typeof error.message !== "string" || !TOS_SANCTION.test(error.message.trim()))) continue;
+    const reason = explicitReason ?? reasons[0];
     return {
       operation,
       httpStatus,

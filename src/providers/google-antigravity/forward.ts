@@ -33,6 +33,7 @@ import {
   toAntigravityWireEnvelope,
 } from "./twin-payload.js";
 import { withAntigravityContinuation } from "./continuation.js";
+import { getAccountIdentity } from "../../account-identity.js";
 import {
   forwardAicodeRequestOnce,
   resolveAicodeTarget,
@@ -601,6 +602,7 @@ export async function forwardRequest(
   const bodyToForward = applyAntigravityTwinPayload(strippedBody, {
     skipPromptInjection: preservePrompt === true,
     identityPrompt: resolveAntigravityIdentityPrompt(account),
+    sessionScope: getAccountIdentity(account),
   });
   const wireEnvelope = toAntigravityWireEnvelope(bodyToForward);
   const requestBody = JSON.stringify(wireEnvelope);

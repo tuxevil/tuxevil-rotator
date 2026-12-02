@@ -1664,7 +1664,7 @@ describe("v2 routing and status", () => {
     assert.equal(rotator.modelState.get(model).activeAccountIndex, 0);
   });
 
-  it("temporarily falls back from sticky-quota and restores the preferred account", async () => {
+  it("keeps the sticky-quota account through a short cooldown instead of falling back", async () => {
     const config = makeConfig();
     config.routingPolicy = "sticky-quota";
     const rotator = new AccountRotator(config) as any;
@@ -1689,9 +1689,7 @@ describe("v2 routing and status", () => {
     assert.equal(rotator.modelState.get(model).stickyAccountIndex, 0);
     rotator.accounts[0].cooldownsByModel[model] = Date.now() + 60_000;
 
-    const fallback = await rotator.getActiveAccount(model);
-    assert.equal(fallback?.config.email, "b@example.com");
-    rotator.finishRequest(fallback, model);
+    assert.equal(await rotator.tryGetActiveAccount(model), null);
     assert.equal(rotator.modelState.get(model).stickyAccountIndex, 0);
 
     rotator.accounts[0].cooldownsByModel[model] = Date.now() - 1;
@@ -1806,6 +1804,50 @@ describe("v2 routing and status", () => {
     rotator.finishRequest(nextAccount, model);
     assert.equal(rotator.modelState.get(model).activeAccountIndex, 1);
     assert.equal(rotator.modelState.get(model).stickyAccountIndex, 1);
+  });
+
+  it("serves every Antigravity model from one shared sticky-quota account", async () => {
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.rotateOnQuotaDrop = 0;
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    rotator.modelState.clear();
+    rotator.defaultIndex = 1;
+    rotator.ensureValidToken = async () => {};
+    rotator.ensureValidTokenForModel = async () => {};
+    for (const account of rotator.accounts) {
+      account.quota = ["gemini", "claude"].map((modelKey) => ({
+        modelKey, displayName: modelKey, percentRemaining: 100, resetTime: null, timerType: "fresh",
+      }));
+    }
+    rotator.accounts[0].quota[1].percentRemaining = 100;
+    rotator.accounts[1].quota[0].timerType = "7d";
+
+    const served: string[] = [];
+    for (const model of ["gemini", "claude", "gemini", "claude"]) {
+      const account = await rotator.getActiveAccount(model);
+      served.push(account?.config.email);
+      rotator.finishRequest(account, model);
+    }
+    assert.deepEqual(served, ["b@example.com", "b@example.com", "b@example.com", "b@example.com"]);
+
+    // A short cooldown waits for the shared account instead of switching.
+    rotator.accounts[1].cooldownsByModel.gemini = Date.now() + 60_000;
+    assert.equal(await rotator.tryGetActiveAccount("gemini"), null);
+
+    // Once it is spent, the replacement takes over every model.
+    rotator.accounts[1].cooldownsByModel = {};
+    rotator.accounts[1].quota[0].percentRemaining = 0;
+    const next = await rotator.getActiveAccount("gemini");
+    assert.equal(next?.config.email, "a@example.com");
+    rotator.finishRequest(next, "gemini");
+    const claude = await rotator.getActiveAccount("claude");
+    assert.equal(claude?.config.email, "a@example.com");
+    rotator.finishRequest(claude, "claude");
+
+    clearTimeout(rotator.stateSaveTimer);
+    rotator.stateSaveTimer = null;
   });
 
   it("moves sticky-quota to the next account when the daily account cap is reached", async () => {

@@ -1474,42 +1474,61 @@ describe("proxy e2e: 403 non-flagged", () => {
 		assert.equal(tracking.markFlagged, 0);
 	});
 
-	it("quarantines the whole account only on the Antigravity Terms of Service sanction", async () => {
-		const upstream = await listen((req, res) => {
-			res.writeHead(403, { "Content-Type": "application/json" });
-			res.end(JSON.stringify({
-				error: {
-					code: 403,
-					message: "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
-					status: "PERMISSION_DENIED",
-					details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "TOS_VIOLATION" }],
-				},
-			}));
-		});
-		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
-		const tracking = { markFlagged: 0, markError: 0, finishRequest: 0 };
-		const quarantined: AntigravitySanction[] = [];
-		const invalidated: string[] = [];
-		const rotator = makeRotator(makeAccount("tos@example.com"), tracking);
-		Object.assign(rotator as object, {
-			quarantineAccountAfterForbidden: async (_account: AccountRuntime, sanction: AntigravitySanction) => { quarantined.push(sanction); },
-			markProviderInvalid: (_account: AccountRuntime, providerId: string) => { invalidated.push(providerId); },
-		});
-		try {
-			const outcome = await withRotation(rotator, "gemini-3.1-pro", {}, makeBody(), async () => "should-not-reach");
-			assert.equal(outcome.ok, false);
-			assert.equal(quarantined.length, 1, "ToS sanction must quarantine the account");
-			assert.deepEqual(quarantined[0], {
-				operation: "generation",
-				httpStatus: 403,
-				googleStatus: "PERMISSION_DENIED",
-				googleReason: "TOS_VIOLATION",
+	for (const [variant, message] of [
+		["observed message", "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product."],
+		["structured reason", "Permission denied"],
+	]) {
+		it(`returns the Antigravity ToS 403 without rotating (${variant})`, async () => {
+			const attempts: Array<string | undefined> = [];
+			const upstream = await listen((req, res) => {
+				attempts.push(req.headers.authorization);
+				req.resume();
+				res.writeHead(403, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({
+					error: {
+						code: 403,
+						message,
+						status: "PERMISSION_DENIED",
+						details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "TOS_VIOLATION" }],
+					},
+				}));
 			});
-			assert.deepEqual(invalidated, [], "ToS sanction uses account quarantine, not provider invalidation");
-		} finally {
-			await upstream.close();
-		}
-	});
+			endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+			const tracking: RotatorTracking = {};
+			const quarantined: Array<{ email: string; sanction: AntigravitySanction }> = [];
+			const invalidated: string[] = [];
+			const rotator = makeRotator(makeAccount("tos@example.com"), tracking, {
+				accounts: [makeAccount("replacement@example.com")],
+			});
+			Object.assign(rotator as object, {
+				quarantineAccountAfterForbidden: async (account: AccountRuntime, sanction: AntigravitySanction) => {
+					account.flagged = true;
+					quarantined.push({ email: account.config.email, sanction });
+				},
+				markProviderInvalid: (_account: AccountRuntime, providerId: string) => { invalidated.push(providerId); },
+			});
+			try {
+				const outcome = await withRotation(rotator, "gemini-3.1-pro", {}, makeBody(), async () => assert.fail("expected a 403"));
+				assert.equal(outcome.ok, false);
+				if (!outcome.ok) assert.equal(outcome.status, 403);
+				assert.deepEqual(attempts, ["Bearer token-tos@example.com"]);
+				assert.equal(tracking.rotations, 0);
+				assert.equal(tracking.finishRequest, 1);
+				assert.deepEqual(quarantined, [{
+					email: "tos@example.com",
+					sanction: {
+						operation: "generation",
+						httpStatus: 403,
+						googleStatus: "PERMISSION_DENIED",
+						googleReason: "TOS_VIOLATION",
+					},
+				}]);
+				assert.deepEqual(invalidated, []);
+			} finally {
+				await upstream.close();
+			}
+		});
+	}
 });
 
 describe("proxy e2e: ToS sanction outside generation", () => {

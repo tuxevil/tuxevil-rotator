@@ -443,6 +443,8 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
     skipPromptInjection?: boolean;
     /** Identity variant for the target account (`generic-system-prompt`). */
     identityPrompt?: string;
+    /** Binds the conversation sessionId to one account. */
+    sessionScope?: string;
   },
 ): T {
   const out: Record<string, unknown> = { ...payload };
@@ -634,6 +636,9 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
   // caller session id (e.g. a UUID) the same way.
   if (typeof reqClone.sessionId === "string" && !isAntigravitySessionHash(reqClone.sessionId)) {
     reqClone.sessionId = computeAntigravitySessionId(reqClone.sessionId);
+  }
+  if (options?.sessionScope && typeof reqClone.sessionId === "string") {
+    reqClone.sessionId = computeAntigravitySessionId(`${options.sessionScope}\n${reqClone.sessionId}`);
   }
 
   out.request = reqClone;

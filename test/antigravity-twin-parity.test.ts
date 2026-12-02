@@ -4,7 +4,7 @@ import { afterEach, describe, it } from "node:test";
 import { forwardCodeAssistRequest, validateCodeAssistPayload } from "../src/providers/google-antigravity/code-assist.js";
 import { forwardRequest, getBenchmarkSpec } from "../src/providers/google-antigravity/forward.js";
 import { getProviderAdapter } from "../src/providers/registry.js";
-import { resolveAntigravityIdentityPrompt } from "../src/providers/google-antigravity/twin-payload.js";
+import { applyAntigravityTwinPayload, resolveAntigravityIdentityPrompt } from "../src/providers/google-antigravity/twin-payload.js";
 import {
 	computeAntigravityRequestId,
 	computeAntigravitySessionId,
@@ -151,6 +151,12 @@ describe("Antigravity IDE/CLI twin parity", () => {
 		assert.equal(computeAntigravitySessionId("foobar"), "-8821353812377114648");
 		assert.equal(computeAntigravitySessionId("seed-alpha"), computeAntigravitySessionId("seed-alpha"));
 		assert.notEqual(computeAntigravitySessionId("seed-alpha"), computeAntigravitySessionId("seed-beta"));
+		const conversation = { request: { contents: [{ role: "user", parts: [{ text: "hola" }] }], sessionId: "conv-1" } };
+		const sessionFor = (scope: string) =>
+			(applyAntigravityTwinPayload(structuredClone(conversation), { sessionScope: scope }).request as { sessionId: string }).sessionId;
+		assert.equal(sessionFor("account-a"), sessionFor("account-a"));
+		assert.notEqual(sessionFor("account-a"), sessionFor("account-b"));
+		assert.match(sessionFor("account-a"), /^-?\d+$/);
 		assert.match(computeAntigravityRequestId("agent"), /^agent\/[0-9a-f-]{36}$/);
 
 		assert.equal(wrapAntigravityUserRequest("fix build"), "<USER_REQUEST>\nfix build\n</USER_REQUEST>");

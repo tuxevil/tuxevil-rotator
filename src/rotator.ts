@@ -588,6 +588,8 @@ export class AccountRotator {
   private routingDiagnostics: Record<string, RoutingModelDiagnostics> = {};
   private routingWarningLastLoggedAt = new Map<string, number>();
   private static readonly ROUTING_WARNING_DEDUP_MS = 60_000;
+  // sticky-quota waits out shorter cooldowns on the shared account instead of switching.
+  private static readonly SHARED_ACCOUNT_SHORT_COOLDOWN_MS = 10 * 60 * 1000;
   private autoWarmupEnabled = false;
   private readonly kickstartDeniedUntil = new Map<
     string,
@@ -1709,6 +1711,19 @@ export class AccountRotator {
     const policy = this.config.routingPolicy || "timer-first";
     const sequentialOrder = this.isQuotaAwarePolicy(policy);
 
+    if (this.isSharedStickyPool(modelKey)) {
+      const shared = this.accounts[this.defaultIndex];
+      if (
+        shared &&
+        !this.isSharedAccountSpent(shared, modelKey, now) &&
+        this.isProviderEligibleForKey(shared, modelKey) &&
+        (!autoScope || this.evaluateModelAccess(shared.config, autoScope.providerId, autoScope.modelId).eligible)
+      ) {
+        // Never spill onto a second account while the shared one only waits briefly.
+        return this.isAvailableForModel(shared, modelKey, now, autoScope) ? shared : null;
+      }
+    }
+
     const candidateIndices = sequentialOrder
       ? Array.from({ length: this.accounts.length }, (_, offset) =>
           excludeIdx >= 0
@@ -2695,6 +2710,7 @@ export class AccountRotator {
     const policy = this.config.routingPolicy || "timer-first";
 
     if (policy === "sticky-quota") {
+      this.pinSharedStickyAccount(modelKey, now, autoScope);
       const stickyTarget = this.getStickyConcurrencyTarget(modelKey, now, autoScope);
       if (stickyTarget) {
         const stickyRejection = this.getRoutingRejectionForModel(
@@ -2773,12 +2789,64 @@ export class AccountRotator {
     return account;
   }
 
+  private isSharedStickyPool(modelKey: string): boolean {
+    return (
+      (this.config.routingPolicy || "timer-first") === "sticky-quota" &&
+      getProviderIdForPoolKey(modelKey) === DEFAULT_PROVIDER
+    );
+  }
+
+  /** True once the shared account cannot serve this pool until a reset. */
+  private isSharedAccountSpent(account: AccountRuntime | undefined, modelKey: string, now: number): boolean {
+    if (!account || account.disabled || account.flagged || account.invalidProviders?.[DEFAULT_PROVIDER]) return true;
+    if (this.isDailySafetyStopped(account, now)) return true;
+    if (this.getModelQuota(account, modelKey) === 0) return true;
+    const cooldown = Math.max(
+      account.cooldownsByModel["__default__"] ?? 0,
+      this.getAccountModelCooldown(account, modelKey),
+    );
+    return cooldown - now > AccountRotator.SHARED_ACCOUNT_SHORT_COOLDOWN_MS;
+  }
+
+  /** sticky-quota: every Antigravity model pool follows one shared account. */
+  private pinSharedStickyAccount(
+    modelKey: string,
+    now: number,
+    autoScope?: AutoAccountScope,
+  ): void {
+    if (!this.isSharedStickyPool(modelKey)) return;
+    const shared = this.accounts[this.defaultIndex];
+    if (
+      !shared ||
+      this.isSharedAccountSpent(shared, modelKey, now) ||
+      !this.isProviderEligibleForKey(shared, modelKey) ||
+      (autoScope && !this.evaluateModelAccess(shared.config, autoScope.providerId, autoScope.modelId).eligible)
+    ) {
+      return;
+    }
+    const state = this.modelState.get(modelKey);
+    if (
+      state?.activeAccountIndex === this.defaultIndex &&
+      state.stickyAccountIndex === this.defaultIndex
+    ) {
+      return;
+    }
+    this.modelState.set(modelKey, {
+      activeAccountIndex: this.defaultIndex,
+      stickyAccountIndex: this.defaultIndex,
+      quotaAtRotationStart: this.getModelQuota(shared, modelKey),
+      requestsOnActiveAccount: 0,
+    });
+    this.scheduleStateSave();
+  }
+
   private async tryGetActiveAccountWithKey(
     modelKey: string | null,
     now: number,
     providerId?: string,
     autoScope?: AutoAccountScope,
   ): Promise<AccountRuntime | null> {
+    if (modelKey) this.pinSharedStickyAccount(modelKey, now, autoScope);
     const state = modelKey ? this.modelState.get(modelKey) : null;
     const idx = state?.activeAccountIndex ?? this.defaultIndex;
     const current = this.accounts[idx];
@@ -3146,6 +3214,15 @@ export class AccountRotator {
       this.startRequest(account, modelKey, getProviderIdForPoolKey(modelKey));
     }
     const newIdx = this.accounts.indexOf(account);
+    if (forRequest && this.isSharedStickyPool(modelKey) && newIdx !== this.defaultIndex) {
+      // The shared account can no longer serve: the replacement takes over all models.
+      this.log(
+        `[sticky-quota] Shared account moves to ${account.config.label || account.config.email}`,
+        "warn",
+      );
+      this.defaultIndex = newIdx;
+      stickyAccountIndex = newIdx;
+    }
     const quota = this.getModelQuota(account, modelKey);
     const state: ModelRotationState = {
       activeAccountIndex: newIdx,
