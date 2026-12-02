@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 
 process.env.TUXEVIL_ROTATOR_DIR = mkdtempSync(join(tmpdir(), "rotator-models-"));
+// Kickstart cases below exercise the mechanics, so Google kickstarts are opted in.
+process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART = "true";
 
 import { initDb } from "../src/db-store.js";
 import { AccountRotator } from "../src/rotator.js";

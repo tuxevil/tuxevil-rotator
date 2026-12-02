@@ -77,3 +77,30 @@ Valores observados el 2026-11-26 en cuentas personales Pro reautenticadas: `enab
 - `parseGoogleQuotaSummaryResponse` acepta `refreshWindowLabel` (`5h`/`weekly`) además de `window`.
 - Ante `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT` en el shadow, registra cooldown de 1h sin marcar la cuenta.
 - Cobertura en `test/aicode-routing.test.ts` (conversión, SSE, fallback 403, regla de migración, shadow de cuota).
+
+## 4. Paridad de wire con Antigravity.app 2.37.0 (CCPA)
+
+Verificado con REA/Kuna sobre `language_server` 2.37.0 (`sha256 8246e1b2…`).
+
+### Fase 1: Traducción Gemini y envelope (completada)
+- `ccpa.buildToolConfig`: `tool_choice: "auto"` → `VALIDATED` (5) en modelos Gemini y `AUTO` (1) en Claude/OpenAI; `"required"` → `ANY` (2).
+- `ccpa.buildFunctionDeclarations`: Gemini recibe `parametersJsonSchema` (JSON Schema con `required` deduplicado); Claude/OpenAI mantienen `parameters`. Aviso si hay más de 800 herramientas.
+- `ThinkingLevel` de `aiplatform.master`: `minimal`→`MINIMAL`, `xhigh`→`EXTRA_HIGH`, `max`→`MAX`. Con nivel ≥ `EXTRA_HIGH` (5), `ccpahttp.MarshalRequest` usa números de enum (`thinkingLevel` y `functionCallingConfig.mode`).
+- `requestType` limitado a la allowlist de `modelapiccpa.buildGenerateStreamRequest` (fallback `agent`).
+- `request.sessionId` siempre en formato `ccpa.HashSessionID` (FNV-1a int64); `request.serviceAccount` se elimina (`shallowCloneAndStamp`).
+
+### Fase 2: Envelope, alias y 403 de política (completada)
+- Envelope limitado a los 8 campos de `v1internal.GenerateContentRequest`; `enabledCreditTypes: ["GOOGLE_ONE_AI"]` solo con `TUXEVIL_ROTATOR_ANTIGRAVITY_USE_AI_CREDITS=true`.
+- Renombres de `codeassistclient.init` en el wire: `gemini-flash-worker-agy`→`gemini-4-hydrogen-high`, `gemini-pro-orchestrator`→`gemini-4-carbon-high`, `gemini-2.5-pro-windsurf`→`gemini-2.5-pro`, `claude-sonnet-4@20250514`→`claude-sonnet-4`, `claude-sonnet-4-5@20250929`→`claude-sonnet-4-5`.
+- `403` con `ErrorInfo.reason == AI_POLICY_REQUIRED` (`extractAIPolicyRequiredID`, `metadata.pa_id`): invalida solo el proveedor con un motivo que pide aceptar la política; no cuenta como sanción ToS ni como token inválido.
+
+### Fase 3: Sondeo, OAuth, gzip y Kickstart (completada)
+- `loadCodeAssist` envía `cloudaicompanionProject` cuando la cuenta ya tiene proyecto (`fetchLoadCodeAssistResponse`).
+- Refresh y canje OAuth con `User-Agent: Go-http-client/1.1` (cliente `golang.org/x/oauth2`); `getUserEmail` usa `oauth2/v2/userinfo`; se quita `daily-cloudcode-pa.sandbox` del descubrimiento.
+- `gzip-request-min-bytes` se lee de `listExperiments`; con valor > 0 el cuerpo de inferencia se envía con `Content-Encoding: gzip` (hoy Google envía `0`).
+- Kickstart y auto-warmup de Google desactivados salvo `TUXEVIL_ROTATOR_GOOGLE_KICKSTART=true`; el dashboard oculta el botón para pools de Google.
+- `retrieveUserQuotaSummary` sigue en el sondeo: es la única fuente de los porcentajes 5h/semanal que usa `sticky-quota`.
+
+### Fase 4: Continuación de stream (completada)
+- Si un candidato termina con `finishReason: CONTINUATION` y `continuationToken`, se reenvía la petición con `request.continuationToken` (`openCCPAContinuationStream`) y los eventos se unen en la misma respuesta SSE; se quitan el marcador y el token. Máximo 8 tramos.
+- Pendiente operativo: proxy residencial por cada 1–2 cuentas; los prompts y herramientas de otros clientes siguen siendo la diferencia más visible.

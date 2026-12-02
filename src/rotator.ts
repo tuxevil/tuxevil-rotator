@@ -50,6 +50,10 @@ import {
 import { isHostedOAuthConfigured } from "./providers/google-antigravity/oauth.js";
 import { buildAccountAuthWarning } from "./providers/google-antigravity/aicode-eligibility.js";
 import {
+  GOOGLE_KICKSTART_ENV,
+  isGoogleKickstartEnabled,
+} from "./providers/google-antigravity/kickstart-policy.js";
+import {
   ANTIGRAVITY_QUARANTINE_PREFIX,
   antigravityQuarantineReason,
   parseAntigravityAccountSanction,
@@ -5023,6 +5027,7 @@ export class AccountRotator {
       operatorControls: {
         allowFreshWindowStarts: this.allowFreshWindowStarts,
         autoWarmupEnabled: this.autoWarmupEnabled,
+        googleKickstartEnabled: isGoogleKickstartEnabled(),
       },
       security: {
         adminTokenConfigured: !!getConfiguredAdminToken(),
@@ -5673,6 +5678,14 @@ export class AccountRotator {
         error: "provider turned off on the Models page",
       };
     }
+    if (target.providerId === DEFAULT_PROVIDER && !isGoogleKickstartEnabled()) {
+      return {
+        ok: false,
+        status: 409,
+        upstreamModel: target.upstreamModel,
+        error: `Antigravity.app never sends warm-up requests; set ${GOOGLE_KICKSTART_ENV} to opt in`,
+      };
+    }
     if (account.invalidProviders?.[target.providerId]) {
       return {
         ok: false,
@@ -5991,6 +6004,7 @@ export class AccountRotator {
       if (!this.isQuotaIdleForKickstart(q)) return false;
       const target = this.getKickstartTarget(account, q.modelKey);
       if (!target) return false;
+      if (target.providerId === DEFAULT_PROVIDER && !isGoogleKickstartEnabled()) return false;
       if (account.invalidProviders?.[target.providerId]) return false;
       if (this.isProviderOffForAccount(account, target.providerId)) return false;
       return true;

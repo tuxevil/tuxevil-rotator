@@ -830,7 +830,8 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			account.tokenExpires = 0;
 			await googleAdapter.ensureValidToken(account);
 			assert.equal(oauthHeaders.length, 1);
-			assert.equal(oauthHeaders[0]["user-agent"], DEFAULT_ANTIGRAVITY_USER_AGENT);
+			// language_server refreshes through golang.org/x/oauth2 on Go's default client.
+			assert.equal(oauthHeaders[0]["user-agent"], "Go-http-client/1.1");
 		} finally {
 			globalThis.fetch = originalFetch;
 		}

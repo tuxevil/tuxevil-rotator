@@ -539,7 +539,7 @@ function CardQuota({ account, quota, inactive }: { account: DashboardAccount; qu
   const inFlight = (account.inFlightByModel || {})[quota.modelKey] || 0;
   const idle = quota.timerType === "fresh";
   let when: JSX.Element;
-  if (idle && !inactive && inFlight === 0 && isKickstartable(quota)) {
+  if (idle && !inactive && inFlight === 0 && isKickstartable(quota, overview.value?.operatorControls.googleKickstartEnabled === true)) {
     when = (
       <AsyncButton
         size="sm"

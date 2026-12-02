@@ -10,6 +10,11 @@ import { cacheThoughtSignature, thoughtSignatureCache } from "../src/compat/cach
 import { validateMessages } from "../src/providers/google-antigravity/translators.js";
 import { ANTIGRAVITY_IDENTITY_PROMPT } from "../src/types.js";
 
+/** Gemini targets carry parametersJsonSchema; Claude/OpenAI carry parameters. */
+function declaredSchema(decl: any): any {
+	return decl.parametersJsonSchema ?? decl.parameters;
+}
+
 describe("OpenAI Compat Tool Calling", () => {
 	it("converts basic messages without tools to multi-turn format", () => {
 		const req: OpenAIChatCompletionRequest = {
@@ -70,7 +75,8 @@ describe("OpenAI Compat Tool Calling", () => {
 				{
 					name: "get_weather",
 					description: "Get the current weather",
-					parameters: { type: "object", properties: { location: { type: "string" } } }
+					// ccpa.BuildRequest sends raw JSON Schema for Gemini targets.
+					parametersJsonSchema: { type: "object", properties: { location: { type: "string" } } }
 				}
 			]
 		}]);
@@ -103,7 +109,7 @@ describe("OpenAI Compat Tool Calling", () => {
 		const result = openAIToAntigravityBody(req);
 		const request = result.request as any;
 		assert.equal(request.tools[0].functionDeclarations[0].name, "complex_schema");
-		assert.ok(request.tools[0].functionDeclarations[0].parameters);
+		assert.ok(declaredSchema(request.tools[0].functionDeclarations[0]));
 	});
 
 	it("strips propertyNames from OpenAI tool parameters for Gemini", () => {
@@ -134,7 +140,7 @@ describe("OpenAI Compat Tool Calling", () => {
 			],
 		});
 		const request = result.request as any;
-		const parameters = request.tools[0].functionDeclarations[0].parameters;
+		const parameters = declaredSchema(request.tools[0].functionDeclarations[0]);
 		assert.strictEqual(parameters.properties.config.propertyNames, undefined);
 		assert.strictEqual(parameters.properties.config.properties.key.type, "string");
 	});
@@ -162,7 +168,7 @@ describe("OpenAI Compat Tool Calling", () => {
 			],
 		});
 		const request = result.request as any;
-		const parameters = request.tools[0].functionDeclarations[0].parameters;
+		const parameters = declaredSchema(request.tools[0].functionDeclarations[0]);
 
 		assert.strictEqual(parameters.properties.config.propertyNames, undefined);
 		assert.strictEqual(parameters.properties.config.properties.key.type, "string");
@@ -193,7 +199,7 @@ describe("OpenAI Compat Tool Calling", () => {
 		];
 
 		for (const body of bodies) {
-			const properties = (body.request as any).tools[0].functionDeclarations[0].parameters.properties;
+			const properties = declaredSchema((body.request as any).tools[0].functionDeclarations[0]).properties;
 			assert.deepStrictEqual(properties.flag, { type: "boolean" });
 			assert.deepStrictEqual(properties.choice, { type: "boolean" });
 			assert.deepStrictEqual(properties.enabled, { type: "boolean" });
@@ -244,7 +250,7 @@ describe("OpenAI Compat Tool Calling", () => {
 		];
 
 		for (const body of bodies) {
-			const properties = (body.request as any).tools[0].functionDeclarations[0].parameters.properties;
+			const properties = declaredSchema((body.request as any).tools[0].functionDeclarations[0]).properties;
 			assert.deepStrictEqual(properties.flag, { type: "boolean" });
 			assert.deepStrictEqual(properties.inferredFlag, { type: "boolean" });
 			assert.deepStrictEqual(properties.choice, { type: "boolean" });
@@ -295,7 +301,7 @@ describe("OpenAI Compat Tool Calling", () => {
 			messages: [{ role: "user", content: "Inspect this schema" }],
 			tools: [{ type: "function", function: { name: "inspect", parameters: schema } }],
 		});
-		const parameters = (result.request as any).tools[0].functionDeclarations[0].parameters;
+		const parameters = declaredSchema((result.request as any).tools[0].functionDeclarations[0]);
 
 		assert.equal(parameters.deprecated, undefined);
 		assert.equal(parameters["x-google-identifier"], undefined);
@@ -322,7 +328,7 @@ describe("OpenAI Compat Tool Calling", () => {
 				},
 			}],
 		});
-		const parameters = (result.request as any).tools[0].functionDeclarations[0].parameters;
+		const parameters = declaredSchema((result.request as any).tools[0].functionDeclarations[0]);
 
 		assert.equal(parameters.deprecated, undefined);
 		assert.equal(parameters["x-google-identifier"], undefined);
@@ -467,9 +473,21 @@ describe("OpenAI Compat Tool Calling", () => {
 			}
 		};
 
+		// ccpa.buildToolConfig: auto is VALIDATED for Gemini, required forces ANY.
 		testChoice("none", "NONE");
-		testChoice("auto", "AUTO");
-		testChoice("required", "AUTO");
+		testChoice("auto", "VALIDATED");
+		testChoice("required", "ANY");
+
+		const claude = openAIToAntigravityBody({
+			model: "claude-sonnet-4-6",
+			messages: [{ role: "user", content: "Hi" }],
+			tools: [{ type: "function", function: { name: "f", parameters: { type: "object", properties: {} } } }],
+			tool_choice: "auto",
+		});
+		const claudeRequest = claude.request as any;
+		assert.strictEqual(claudeRequest.toolConfig.functionCallingConfig.mode, "AUTO");
+		assert.ok(claudeRequest.tools[0].functionDeclarations[0].parameters);
+		assert.strictEqual(claudeRequest.tools[0].functionDeclarations[0].parametersJsonSchema, undefined);
 		testChoice({ type: "function", function: { name: "get_weather" } }, "ANY", ["get_weather"]);
 	});
 
@@ -600,7 +618,7 @@ data: [DONE]
 
 		const result = openAIToAntigravityBody(req);
 		const request = result.request as any;
-		const valueParam = request.tools[0].functionDeclarations[0].parameters.properties.value;
+		const valueParam = declaredSchema(request.tools[0].functionDeclarations[0]).properties.value;
 		assert.strictEqual(valueParam.type, "string");
 		assert.strictEqual(valueParam.minLength, 3);
 		assert.strictEqual(valueParam.anyOf, undefined);
@@ -633,7 +651,7 @@ data: [DONE]
 
 		const result = openAIToAntigravityBody(req);
 		const request = result.request as any;
-		const nameParam = request.tools[0].functionDeclarations[0].parameters.properties.name;
+		const nameParam = declaredSchema(request.tools[0].functionDeclarations[0]).properties.name;
 		assert.strictEqual(nameParam.type, "string");
 		assert.strictEqual(nameParam.nullable, true);
 		assert.strictEqual(nameParam.anyOf, undefined);
@@ -670,7 +688,7 @@ data: [DONE]
 
 		const result = openAIToAntigravityBody(req);
 		const request = result.request as any;
-		const params = request.tools[0].functionDeclarations[0].parameters;
+		const params = declaredSchema(request.tools[0].functionDeclarations[0]);
 		assert.strictEqual(params.allOf, undefined);
 		assert.deepStrictEqual(params.properties, {
 			a: { type: "string" },
@@ -720,7 +738,7 @@ data: [DONE]
 
 		const result = openAIToAntigravityBody(req);
 		const request = result.request as any;
-		const eventParam = request.tools[0].functionDeclarations[0].parameters.properties.event;
+		const eventParam = declaredSchema(request.tools[0].functionDeclarations[0]).properties.event;
 		assert.strictEqual(eventParam.type, "object");
 		assert.strictEqual(eventParam.anyOf, undefined);
 		// All properties from all variants should be present
@@ -758,11 +776,11 @@ data: [DONE]
 
 		const result = openAIToAntigravityBody(req);
 		const request = result.request as any;
-		const idParam = request.tools[0].functionDeclarations[0].parameters.properties.id;
+		const idParam = declaredSchema(request.tools[0].functionDeclarations[0]).properties.id;
 		assert.strictEqual(idParam.type, "number");
 		assert.strictEqual(idParam.nullable, true);
 
-		const nameParam = request.tools[0].functionDeclarations[0].parameters.properties.name;
+		const nameParam = declaredSchema(request.tools[0].functionDeclarations[0]).properties.name;
 		assert.strictEqual(nameParam.type, "string");
 		assert.strictEqual(nameParam.nullable, undefined);
 	});

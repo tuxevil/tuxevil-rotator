@@ -99,6 +99,34 @@ export function parseUseAicodeMendel(raw: unknown): boolean | null {
   return parseExperimentBoolFlag(raw, USE_AICODE_MENDEL_FLAG);
 }
 
+// codeassistclient.SetGzipRequestMinBytes: inference bodies at or above this
+// size are gzip-encoded; 0 (Google's current value) disables compression.
+export const GZIP_REQUEST_MIN_BYTES_FLAG = "gzip-request-min-bytes";
+export const MAX_GZIP_REQUEST_MIN_BYTES = 128 * 1024 * 1024;
+
+/** Integer value of `gzip-request-min-bytes`, or null when absent/invalid. */
+export function parseGzipRequestMinBytes(raw: unknown): number | null {
+  if (!isRecord(raw)) return null;
+  const flags = Array.isArray(raw.flags)
+    ? raw.flags
+    : Array.isArray(raw.experimentFlags)
+      ? raw.experimentFlags
+      : null;
+  if (!flags) return null;
+  for (const entry of flags) {
+    if (!isRecord(entry) || entry.name !== GZIP_REQUEST_MIN_BYTES_FLAG) continue;
+    const value = entry.intValue ?? entry.stringValue;
+    const parsed = typeof value === "number"
+      ? value
+      : typeof value === "string" && /^\d+$/.test(value.trim())
+        ? Number(value.trim())
+        : NaN;
+    if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+    return Math.min(parsed, MAX_GZIP_REQUEST_MIN_BYTES);
+  }
+  return 0;
+}
+
 export async function refreshAicodeEligibilityIfNeeded(
   account: AccountRuntime,
   headers: Record<string, string>,
@@ -139,14 +167,22 @@ export async function refreshAicodeEligibilityIfNeeded(
   let inferenceTrafficMigration = prev?.inferenceTrafficMigration ?? null;
   let darkLaunchAicodeQuotaStatus = prev?.darkLaunchAicodeQuotaStatus ?? null;
   let genericSystemPrompt = prev?.genericSystemPrompt ?? null;
+  let gzipRequestMinBytes = prev?.gzipRequestMinBytes ?? null;
   const dispatcher = getAccountProxyDispatcher(account, DEFAULT_PROVIDER);
 
   if (personalConsumer === null || now - (prev?.checkedAt ?? 0) >= AICODE_ELIGIBILITY_TTL_MS) {
     try {
+      const knownProject = getProviderProjectId(account.config, DEFAULT_PROVIDER);
       const lcRes = await fetchWithRetry(LOAD_CODE_ASSIST_URL, {
         method: "POST",
         headers,
-        body: JSON.stringify({ metadata: ANTIGRAVITY_CLIENT_METADATA }),
+        // fetchLoadCodeAssistResponse sets cloudaicompanion_project only once
+        // the client knows the account's project.
+        body: JSON.stringify(
+          knownProject
+            ? { cloudaicompanionProject: knownProject, metadata: ANTIGRAVITY_CLIENT_METADATA }
+            : { metadata: ANTIGRAVITY_CLIENT_METADATA },
+        ),
         timeoutMs: 8000,
         retries: 0,
         dispatcher,
@@ -216,6 +252,10 @@ export async function refreshAicodeEligibilityIfNeeded(
         if (genericPrompt !== null) {
           genericSystemPrompt = genericPrompt;
         }
+        const gzipMin = parseGzipRequestMinBytes(raw);
+        if (gzipMin !== null) {
+          gzipRequestMinBytes = gzipMin;
+        }
       }
     } catch {
       // Non-fatal: keep cached/partial value and retry on next cycle.
@@ -231,6 +271,7 @@ export async function refreshAicodeEligibilityIfNeeded(
     inferenceTrafficMigration,
     darkLaunchAicodeQuotaStatus,
     genericSystemPrompt,
+    gzipRequestMinBytes,
     userTierId,
   };
 }

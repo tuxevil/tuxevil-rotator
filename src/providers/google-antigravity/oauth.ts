@@ -3,6 +3,8 @@ import {
 	ANTIGRAVITY_CLIENT_METADATA,
 	CLIENT_ID,
 	CLIENT_SECRET,
+	GOOGLE_USERINFO_URL,
+	OAUTH_TOKEN_USER_AGENT,
 	REQUEST_USER_AGENT,
 	TOKEN_URL,
 } from "../../types.js";
@@ -121,7 +123,7 @@ export async function exchangeAuthorizationCode(code: string, verifier: string):
 		method: "POST",
 		headers: {
 			"Content-Type": "application/x-www-form-urlencoded",
-			"User-Agent": REQUEST_USER_AGENT,
+			"User-Agent": OAUTH_TOKEN_USER_AGENT,
 		},
 		body: new URLSearchParams({
 			client_id: oauth.clientId,
@@ -161,12 +163,12 @@ export interface ProjectDiscoveryResult {
 	endpoint: string;
 }
 
-// Discovery order mirrors what third-party Antigravity proxies observe:
-// production endpoints first, sandbox last.
+// Antigravity.app's hub launches language_server with
+// --cloud_code_endpoint https://daily-cloudcode-pa.googleapis.com, so
+// loadCodeAssist only goes there; cloudcode-pa is the GCP-ToS host.
 const LOAD_CODE_ASSIST_ENDPOINTS = [
 	"https://daily-cloudcode-pa.googleapis.com",
 	"https://cloudcode-pa.googleapis.com",
-	"https://daily-cloudcode-pa.sandbox.googleapis.com",
 ] as const;
 
 const ONBOARD_USER_ENDPOINT =
@@ -307,7 +309,7 @@ export async function discoverProject(accessToken: string): Promise<ProjectDisco
 
 export async function getUserEmail(accessToken: string): Promise<string | undefined> {
 	try {
-		const response = await fetchWithRetry("https://www.googleapis.com/oauth2/v1/userinfo?alt=json", {
+		const response = await fetchWithRetry(GOOGLE_USERINFO_URL, {
 			headers: {
 				Authorization: `Bearer ${accessToken}`,
 				"User-Agent": REQUEST_USER_AGENT,

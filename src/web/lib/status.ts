@@ -194,8 +194,14 @@ export function windowShortLabel(win: Pick<QuotaWindow, "window" | "label">): st
 }
 
 /** Idle pools can be started with a minimal request ("kickstart"). */
-export function isKickstartable(quota: ModelQuota): boolean {
+/** Antigravity pools: every pool not owned by another provider. */
+function isGoogleQuota(quota: ModelQuota): boolean {
+  return !quota.providerId || quota.providerId === "google-antigravity";
+}
+
+export function isKickstartable(quota: ModelQuota, googleKickstartEnabled = false): boolean {
   if (quota.timerType !== "fresh") return false;
+  if (isGoogleQuota(quota) && !googleKickstartEnabled) return false;
   if (quota.providerId === "opencode-zen") return false;
   if (quota.providerId === "ollama" && quota.modelKey !== "session") return false;
   const key = String(quota.modelKey || "");

@@ -43,7 +43,11 @@ import {
 import { refreshAicodeEligibilityIfNeeded } from "./aicode-eligibility.js";
 import { fetchAicodeQuotaStatus } from "./aicode.js";
 import { shouldShadowAicodeQuotaStatus } from "./aicode-forward.js";
-import { parseAntigravityAccountSanction } from "./account-sanction.js";
+import {
+  antigravityAiPolicyReason,
+  parseAntigravityAccountSanction,
+  parseAntigravityAiPolicyRequired,
+} from "./account-sanction.js";
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -853,6 +857,12 @@ export async function fetchProviderQuota(
         const errorText = await response.text();
         if (!isCurrentGeneration()) return;
         if (await quarantineIfSanction("fetchAvailableModels", response.status, errorText) || !isCurrentGeneration()) return;
+        const aiPolicyId = parseAntigravityAiPolicyRequired(DEFAULT_PROVIDER, response.status, errorText);
+        if (aiPolicyId !== null) {
+          ctx.log(`${account.config.email}: AI policy acceptance required before Antigravity serves this account`);
+          ctx.markProviderInvalid?.(account, DEFAULT_PROVIDER, antigravityAiPolicyReason(aiPolicyId));
+          return;
+        }
         ctx.reportQuotaPollFlag(account, response.status, errorText);
         ctx.log(
           `${account.config.email}: quota API returned ${response.status}, invalidating provider credential`,

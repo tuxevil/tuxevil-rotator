@@ -52,6 +52,51 @@ export function isAntigravityAccountSanction(providerId: string, errorText: stri
   return parseAntigravityAccountSanction(providerId, "generation", 403, errorText) !== null;
 }
 
+const POLICY_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+/**
+ * codeassistclient.extractAIPolicyRequiredID: a 403 whose google.rpc.ErrorInfo
+ * reason is AI_POLICY_REQUIRED asks the user to accept an AI policy
+ * (`metadata.pa_id`). It is neither a ToS suspension nor a bad credential.
+ * Returns the policy id ("" when Google omits it), or null otherwise.
+ */
+export function parseAntigravityAiPolicyRequired(
+  providerId: string,
+  httpStatus: number,
+  errorText: string,
+): string | null {
+  if (providerId !== DEFAULT_PROVIDER || httpStatus !== 403) return null;
+  const text = errorText.trim();
+  if (!text.startsWith("{") && !text.startsWith("[")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  for (const entry of Array.isArray(parsed) ? parsed : [parsed]) {
+    if (!isRecord(entry)) continue;
+    const error = "error" in entry ? entry.error : entry;
+    if (!isRecord(error) || !Array.isArray(error.details)) continue;
+    for (const detail of error.details) {
+      if (
+        isRecord(detail) &&
+        detail["@type"] === "type.googleapis.com/google.rpc.ErrorInfo" &&
+        detail.reason === "AI_POLICY_REQUIRED"
+      ) {
+        const metadata = isRecord(detail.metadata) ? detail.metadata : {};
+        const policyId = typeof metadata.pa_id === "string" ? metadata.pa_id.trim() : "";
+        return POLICY_ID.test(policyId) ? policyId : "";
+      }
+    }
+  }
+  return null;
+}
+
+export function antigravityAiPolicyReason(policyId: string): string {
+  return `AI policy acceptance required (403 AI_POLICY_REQUIRED${policyId ? `, policy ${policyId}` : ""}): open Antigravity with this account and accept the policy.`;
+}
+
 export const ANTIGRAVITY_QUARANTINE_PREFIX = "Quarantined after 403 (";
 
 export function antigravityQuarantineReason(operation: AntigravitySanction["operation"]): string {

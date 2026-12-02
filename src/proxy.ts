@@ -49,7 +49,13 @@ import {
   GOOGLE_BENCHMARK_CONSTANTS,
 } from "./providers/google-antigravity/forward.js";
 import { isDynamicallyAvailableAntigravityModel } from "./providers/google-antigravity/catalog.js";
-import { antigravityQuarantineReason, isAntigravityAccountSanction, parseAntigravityAccountSanction } from "./providers/google-antigravity/account-sanction.js";
+import {
+  antigravityAiPolicyReason,
+  antigravityQuarantineReason,
+  isAntigravityAccountSanction,
+  parseAntigravityAccountSanction,
+  parseAntigravityAiPolicyRequired,
+} from "./providers/google-antigravity/account-sanction.js";
 import { dynamicCatalog } from "./providers/google-antigravity/dynamic-catalog.js";
 export { forwardRequest, SseEventAccumulator, extractUsageFromSseEvent };
 
@@ -715,11 +721,14 @@ async function invalidateProviderAfterForbidden(
   const { action, provider, rotator, account, label, rotateAndRelease } = options;
   const errorText = "errorText" in action ? action.errorText : "";
   const accountSanction = parseAntigravityAccountSanction(provider.id, "generation", 403, errorText);
+  const aiPolicyId = accountSanction ? null : parseAntigravityAiPolicyRequired(provider.id, 403, errorText);
   if (accountSanction) {
     if (getCredentialGeneration(account, provider.id) !== options.credentialGeneration) {
       return buildFailureDecision(options, 403, errorText);
     }
     await rotator.quarantineAccountAfterForbidden(account, accountSanction);
+  } else if (aiPolicyId !== null) {
+    rotator.markProviderInvalid(account, provider.id, antigravityAiPolicyReason(aiPolicyId));
   } else {
     rotator.markProviderInvalid(
       account,

@@ -14,8 +14,11 @@ const savedEnv = {
   DATABASE_URL: process.env.DATABASE_URL,
   TUXEVIL_ROTATOR_DATABASE_URL: process.env.TUXEVIL_ROTATOR_DATABASE_URL,
   PI_ROTATOR_DATABASE_URL: process.env.PI_ROTATOR_DATABASE_URL,
+  TUXEVIL_ROTATOR_GOOGLE_KICKSTART: process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART,
 };
 const testDir = mkdtempSync(join(tmpdir(), "tuxevil-v2-routing-"));
+// Kickstart cases here exercise the mechanics, so Google kickstarts are opted in.
+process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART = "true";
 process.env.TUXEVIL_ROTATOR_DIR = testDir;
 process.env.PI_ROTATOR_DIR = testDir;
 delete process.env.DATABASE_URL;

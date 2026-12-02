@@ -1,4 +1,4 @@
-import { afterEach, describe, it } from "node:test";
+import { after, afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +11,13 @@ import { AccountRotator } from "../src/rotator.js";
 describe("dynamic pool kickstart isolation (23c4d02a)", () => {
 	const originalFetch = globalThis.fetch;
 	const dirs: string[] = [];
+	const originalKickstart = process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART;
+	// These cases cover kickstart mechanics, so they run with the opt-in on.
+	process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART = "true";
+	after(() => {
+		if (originalKickstart === undefined) delete process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART;
+		else process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART = originalKickstart;
+	});
 
 	afterEach(async () => {
 		globalThis.fetch = originalFetch;

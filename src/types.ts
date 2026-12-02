@@ -322,6 +322,23 @@ function getActiveModelAliases(): Record<string, string> {
   return modelAliasesOverride ?? DEFAULT_MODEL_ALIASES;
 }
 
+// Antigravity.app 2.37.0 codeassistclient.init: names its own UI uses that
+// Google serves under another model id. The CCPA map is applied before every
+// streamGenerateContent; the orchestrator/worker map backs the synthetic
+// models from synthesizeOrchestratorModels.
+const ANTIGRAVITY_WIRE_MODEL_REWRITES: Record<string, string> = {
+  "gemini-2.5-pro-windsurf": "gemini-2.5-pro",
+  "claude-sonnet-4@20250514": "claude-sonnet-4",
+  "claude-sonnet-4-5@20250929": "claude-sonnet-4-5",
+  "gemini-pro-orchestrator": "gemini-4-carbon-high",
+  "gemini-flash-worker-agy": "gemini-4-hydrogen-high",
+};
+
+/** Upstream model id Antigravity.app puts on the wire for `model`. */
+export function antigravityWireModel(model: string): string {
+  return ANTIGRAVITY_WIRE_MODEL_REWRITES[model.trim().toLowerCase()] ?? model;
+}
+
 /**
  * Translate a model name to its upstream equivalent. Exact-match lookup
  * (case-insensitive). Returns the original model if no alias is configured.
@@ -603,6 +620,8 @@ export interface AccountRuntime {
     darkLaunchAicodeQuotaStatus?: boolean | null;
     /** `generic-system-prompt`: selects the Antigravity identity prompt variant. */
     genericSystemPrompt?: boolean | null;
+    /** `gzip-request-min-bytes`: gzip inference bodies at/above this size; 0 = off. */
+    gzipRequestMinBytes?: number | null;
     userTierId?: string | null;
   };
   /** Cached Google AICode runtime discovery (fetchConfig/fetchLicenses/cooldown). */
@@ -786,6 +805,8 @@ export interface StatusResponse {
   operatorControls: {
     allowFreshWindowStarts: boolean;
     autoWarmupEnabled: boolean;
+    /** Google kickstarts need TUXEVIL_ROTATOR_GOOGLE_KICKSTART=true. */
+    googleKickstartEnabled?: boolean;
   };
   security: {
     adminTokenConfigured: boolean;
@@ -1500,6 +1521,12 @@ export const QUOTA_USER_AGENT =
   DEFAULT_ANTIGRAVITY_USER_AGENT;
 export const REQUEST_USER_AGENT =
   rotatorEnv("REQUEST_USER_AGENT") || QUOTA_USER_AGENT;
+// language_server refreshes tokens through golang.org/x/oauth2 on a plain Go
+// http.Client, which sends Go's default User-Agent to oauth2.googleapis.com.
+export const OAUTH_TOKEN_USER_AGENT =
+  rotatorEnv("OAUTH_TOKEN_USER_AGENT") || "Go-http-client/1.1";
+// codeassistclient.init: USER_INFO_OVERRIDE_URL or the v2 userinfo endpoint.
+export const GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo";
 export function resolveAntigravityProtoPlatform(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,

@@ -36,7 +36,7 @@ import {
   KICKSTART_MODEL_FOR_QUOTA_POOL,
   KICKSTART_FALLBACK_MODELS_FOR_QUOTA_POOL,
   KICKSTART_PRO_MODELS_FOR_QUOTA_POOL,
-  REQUEST_USER_AGENT,
+  OAUTH_TOKEN_USER_AGENT,
   applyModelAlias,
   resolveQuotaModelKey,
 } from "../../types.js";
@@ -76,7 +76,7 @@ async function ensureGoogleToken(account: AccountRuntime): Promise<void> {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": REQUEST_USER_AGENT,
+      "User-Agent": OAUTH_TOKEN_USER_AGENT,
     },
       body: new URLSearchParams({
       client_id: oauth.clientId,

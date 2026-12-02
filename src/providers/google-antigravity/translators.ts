@@ -215,13 +215,39 @@ interface GeminiFunctionDeclaration {
   name: string;
   description?: string;
   parameters?: Record<string, unknown>;
+  parametersJsonSchema?: Record<string, unknown>;
 }
 
 interface GeminiToolConfig {
   functionCallingConfig: {
-    mode: "AUTO" | "NONE" | "ANY";
+    mode: "AUTO" | "NONE" | "ANY" | "VALIDATED";
     allowedFunctionNames?: string[];
   };
+}
+
+// ccpa.BuildRequest rejects more than 800 function declarations for Gemini.
+export const GEMINI_MAX_FUNCTION_DECLARATIONS = 800;
+
+/**
+ * Antigravity's ccpa.BuildRequest sends raw JSON Schema (`parametersJsonSchema`)
+ * for Gemini targets and OpenAPI Schema (`parameters`) for Anthropic/OpenAI.
+ */
+export function usesGeminiToolSchema(model: string): boolean {
+  return getModelFamily(model) === "gemini";
+}
+
+function dedupeRequired(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(dedupeRequired);
+  if (!isRecord(schema)) return schema;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === "required" && Array.isArray(value)) {
+      out.required = [...new Set(value.filter((v) => typeof v === "string"))];
+    } else {
+      out[key] = isRecord(value) || Array.isArray(value) ? dedupeRequired(value) : value;
+    }
+  }
+  return out;
 }
 
 export type ResponsesConversionResult = {
@@ -435,7 +461,9 @@ export function extractParts(
 export function convertOpenAIToolsToGemini(
   tools: OpenAITool[],
   isClaude: boolean = false,
+  model?: string,
 ): { functionDeclarations: GeminiFunctionDeclaration[] }[] {
+  const jsonSchema = !isClaude && model !== undefined && usesGeminiToolSchema(model);
   const decls: GeminiFunctionDeclaration[] = tools
     .filter((t) => t.type === "function" && isNonEmptyString(t.function?.name))
     .map((t) => {
@@ -447,24 +475,47 @@ export function convertOpenAIToolsToGemini(
             unknown
           >)
         : undefined;
+      const schema = sanitized && jsonSchema
+        ? (dedupeRequired(sanitized) as Record<string, unknown>)
+        : sanitized;
       return {
         name: t.function.name,
         ...(t.function.description
           ? { description: t.function.description }
           : {}),
-        ...(sanitized ? { parameters: sanitized } : {}),
+        ...(schema
+          ? jsonSchema
+            ? { parametersJsonSchema: schema }
+            : { parameters: schema }
+          : {}),
       };
     });
+  if (jsonSchema && decls.length > GEMINI_MAX_FUNCTION_DECLARATIONS) {
+    compatLogger.warn(
+      `Gemini request declares ${decls.length} tools; Antigravity.app refuses more than ${GEMINI_MAX_FUNCTION_DECLARATIONS}`,
+    );
+  }
   return decls.length > 0 ? [{ functionDeclarations: decls }] : [];
 }
 
+/**
+ * Mirrors ccpa.buildToolConfig: `auto` is VALIDATED for Gemini targets and
+ * AUTO otherwise; `required` forces a call with ANY.
+ */
 export function convertToolChoiceToGemini(
   toolChoice: unknown,
+  model?: string,
 ): GeminiToolConfig | undefined {
   if (!toolChoice || toolChoice === "none")
     return { functionCallingConfig: { mode: "NONE" } };
-  if (toolChoice === "auto" || toolChoice === "required")
-    return { functionCallingConfig: { mode: "AUTO" } };
+  if (toolChoice === "required")
+    return { functionCallingConfig: { mode: "ANY" } };
+  if (toolChoice === "auto")
+    return {
+      functionCallingConfig: {
+        mode: model !== undefined && usesGeminiToolSchema(model) ? "VALIDATED" : "AUTO",
+      },
+    };
   if (
     isRecord(toolChoice) &&
     toolChoice.type === "function" &&
@@ -988,23 +1039,30 @@ export function isTieredEffortModel(modelId: string): boolean {
 /**
  * Map an OpenAI Chat `reasoning_effort` to a Gemini `thinkingLevel` for
  * tiered models (`gemini-3.7-flash-tiered`) only.
- * Accepts exactly low/medium/high (case-insensitive); anything else returns
- * undefined so the caller falls back to the existing adaptive/fixed-budget
- * semantics and never emits an invalid upstream enum.
+ * Accepts the levels of aiplatform.master ThinkingLevel (minimal, low, medium,
+ * high, xhigh, max; case-insensitive); anything else returns undefined so the
+ * caller falls back to the existing adaptive/fixed-budget semantics and never
+ * emits an invalid upstream enum.
  */
 export function mapTieredReasoningEffortToThinkingLevel(
   effort: unknown,
   modelId: string,
-): "LOW" | "MEDIUM" | "HIGH" | undefined {
+): "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "EXTRA_HIGH" | "MAX" | undefined {
   if (!isTieredEffortModel(modelId)) return undefined;
   if (!isNonEmptyString(effort)) return undefined;
   switch (effort.toLowerCase()) {
+    case "minimal":
+      return "MINIMAL";
     case "low":
       return "LOW";
     case "medium":
       return "MEDIUM";
     case "high":
       return "HIGH";
+    case "xhigh":
+      return "EXTRA_HIGH";
+    case "max":
+      return "MAX";
     default:
       return undefined;
   }
@@ -1372,10 +1430,10 @@ export function openAIToAntigravityBody(
   const inputTools = Array.isArray(input.tools)
     ? (input.tools as OpenAITool[])
     : [];
-  const geminiTools = convertOpenAIToolsToGemini(inputTools, isClaude);
+  const geminiTools = convertOpenAIToolsToGemini(inputTools, isClaude, effortTarget);
   const geminiToolConfig =
     input.tool_choice !== undefined
-      ? convertToolChoiceToGemini(input.tool_choice)
+      ? convertToolChoiceToGemini(input.tool_choice, effortTarget)
       : undefined;
 
   const modelSpec = getModelSpec(effortTarget);

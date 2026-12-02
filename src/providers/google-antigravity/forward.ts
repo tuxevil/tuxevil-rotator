@@ -5,8 +5,10 @@
 import {
   ANTIGRAVITY_ENDPOINTS,
   REQUEST_USER_AGENT,
+  antigravityWireModel,
   applyModelAlias,
 } from "../../types.js";
+import { gzipSync } from "node:zlib";
 import type { AccountRuntime } from "../../types.js";
 import type { RequestBody, ForwardedResponse } from "../../proxy.js";
 import { logger } from "../../logger.js";
@@ -28,7 +30,9 @@ import {
 import {
   applyAntigravityTwinPayload,
   resolveAntigravityIdentityPrompt,
+  toAntigravityWireEnvelope,
 } from "./twin-payload.js";
+import { withAntigravityContinuation } from "./continuation.js";
 import {
   forwardAicodeRequestOnce,
   resolveAicodeTarget,
@@ -400,12 +404,32 @@ class RetryableAntigravityHttpError extends Error {
   }
 }
 
+/**
+ * gziphttp.shouldCompress: Antigravity.app gzips an inference body only when
+ * the account's `gzip-request-min-bytes` flag is positive and the body
+ * reaches it. Google currently sends 0, which keeps bodies uncompressed.
+ */
+export function encodeAntigravityRequestBody(
+  account: AccountRuntime,
+  headers: Record<string, string>,
+  body: string,
+): { headers: Record<string, string>; body: string | Uint8Array } {
+  const minBytes = account.aicodeEligibility?.gzipRequestMinBytes ?? 0;
+  const raw = Buffer.from(body, "utf8");
+  if (minBytes <= 0 || raw.byteLength < minBytes) return { headers, body };
+  return {
+    headers: { ...headers, "Content-Encoding": "gzip" },
+    body: new Uint8Array(gzipSync(raw)),
+  };
+}
+
 async function forwardRequestOnce(
   account: AccountRuntime,
   forwardHeaders: Record<string, string>,
   requestBody: string,
   signal?: AbortSignal,
 ): Promise<ForwardedResponse> {
+  const encoded = encodeAntigravityRequestBody(account, forwardHeaders, requestBody);
   // Try endpoints with cascade only on 404 (missing route), never replaying 401/403
   for (
     let endpointIdx = 0;
@@ -428,8 +452,8 @@ async function forwardRequestOnce(
 
       const response = await fetchWithHeadersTimeout(url, {
         method: "POST",
-        headers: forwardHeaders,
-        body: requestBody,
+        headers: encoded.headers,
+        body: encoded.body,
         signal: requestSignal,
         timeoutMs: ANTIGRAVITY_HEADERS_TIMEOUT_MS,
         dispatcher: getAccountProxyDispatcher(account, "google-antigravity"),
@@ -559,8 +583,9 @@ export async function forwardRequest(
   body.project = getProviderProjectId(account.config, DEFAULT_PROVIDER);
 
   // Map internal display/compat names to Google upstream names (single source
-  // of truth: src/types.ts:applyModelAlias)
-  body.model = applyModelAlias(body.model);
+  // of truth: src/types.ts:applyModelAlias), then the renames Antigravity.app
+  // applies before every streamGenerateContent.
+  body.model = antigravityWireModel(applyModelAlias(body.model));
 
   const {
     displayModel: _displayModel,
@@ -577,7 +602,8 @@ export async function forwardRequest(
     skipPromptInjection: preservePrompt === true,
     identityPrompt: resolveAntigravityIdentityPrompt(account),
   });
-  const requestBody = JSON.stringify(bodyToForward);
+  const wireEnvelope = toAntigravityWireEnvelope(bodyToForward);
+  const requestBody = JSON.stringify(wireEnvelope);
   const forwardHeaders = buildAntigravityWireHeaders(account, originalHeaders);
 
   const executeOnce = async (): Promise<ForwardedResponse> => {
@@ -600,7 +626,10 @@ export async function forwardRequest(
         return result;
       }
     }
-    return forwardRequestOnce(account, forwardHeaders, requestBody, signal);
+    const first = await forwardRequestOnce(account, forwardHeaders, requestBody, signal);
+    return withAntigravityContinuation(first, wireEnvelope, (continuationBody) =>
+      forwardRequestOnce(account, forwardHeaders, JSON.stringify(continuationBody), signal),
+    );
   };
 
   const retrySpec = options?.apiRetry;

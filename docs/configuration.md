@@ -29,6 +29,9 @@ tuxevil-rotator start --config-dir /path/to/config
 | `TUXEVIL_ROTATOR_QUOTA_USER_AGENT` | Override the User-Agent for quota API fetches |
 | `TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION` | Override the Antigravity version in the User-Agent and client metadata (default: `2.37.0`) |
 | `USE_AICODE` | Google AICode endpoint (`aicode.googleapis.com`). Default `auto`: off, and it turns on per account only when Google enables the `enable-inference-traffic-migration` experiment, the same flag Antigravity.app follows. `false`/`off` never uses AICode; `true`/`on` forces it for eligible personal accounts with the `aicode` scope. `TUXEVIL_ROTATOR_USE_AICODE` is accepted as an alias. |
+| `TUXEVIL_ROTATOR_GOOGLE_KICKSTART` | Set to `true` to allow kickstart and auto-warmup requests to Google Antigravity pools. Off by default because Antigravity.app never sends warm-up requests; the dashboard hides the Start window button for Google pools while it is off. Other providers are unaffected. |
+| `TUXEVIL_ROTATOR_ANTIGRAVITY_USE_AI_CREDITS` | Set to `true` to send `enabledCreditTypes: ["GOOGLE_ONE_AI"]`, as Antigravity.app does after the user enables Google One AI credits. Off by default. |
+| `TUXEVIL_ROTATOR_OAUTH_TOKEN_USER_AGENT` | Override the User-Agent for `oauth2.googleapis.com/token` (default: `Go-http-client/1.1`, what Antigravity's language server sends). |
 | `TUXEVIL_ROTATOR_TELEMETRY` | Set to `off`, `false`, or `0` to disable anonymous telemetry |
 | `TUXEVIL_ROTATOR_TELEMETRY_URL` | Custom HTTPS endpoint for telemetry (self-hosted receiver) |
 | `ANTIGRAVITY_CLIENT_ID` | Your Google OAuth client ID (see [OAuth Setup](#oauth-client-credentials)) |

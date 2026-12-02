@@ -61,6 +61,125 @@ export function computeAntigravityRequestId(prefix = "agent"): string {
   return `${cleanPrefix}/${randomUUID()}`;
 }
 
+// modelapiccpa.buildGenerateStreamRequest rejects any other requestType.
+export const ANTIGRAVITY_REQUEST_TYPES: ReadonlySet<string> = new Set([
+  "agent",
+  "custom_agent",
+  "chat",
+  "eval",
+  "plan",
+  "mquery",
+  "command",
+  "fastapply",
+  "checkpoint",
+  "context_check",
+  "agent_monitoring",
+  "antigravity_review",
+  "generate_commit_message",
+]);
+
+export function normalizeAntigravityRequestType(value: unknown): string {
+  return typeof value === "string" && ANTIGRAVITY_REQUEST_TYPES.has(value)
+    ? value
+    : "agent";
+}
+
+const INT64_MIN = -(2n ** 63n);
+const INT64_MAX = 2n ** 63n - 1n;
+
+/** True when `value` is already a ccpa.HashSessionID output (signed int64). */
+export function isAntigravitySessionHash(value: string): boolean {
+  if (!/^-?(?:0|[1-9]\d{0,19})$/.test(value)) return false;
+  const n = BigInt(value);
+  return n >= INT64_MIN && n <= INT64_MAX;
+}
+
+// aiplatform.master enum numbers. ccpahttp.MarshalRequest switches protojson
+// to UseEnumNumbers once thinkingLevel is EXTRA_HIGH (5) or above.
+const THINKING_LEVEL_NUMBERS: Record<string, number> = {
+  THINKING_LEVEL_UNSPECIFIED: 0,
+  LOW: 1,
+  MEDIUM: 2,
+  HIGH: 3,
+  MINIMAL: 4,
+  EXTRA_HIGH: 5,
+  MAX: 6,
+  XHIGH: 7,
+};
+const FUNCTION_CALLING_MODE_NUMBERS: Record<string, number> = {
+  MODE_UNSPECIFIED: 0,
+  AUTO: 1,
+  ANY: 2,
+  NONE: 3,
+  VALIDATED: 5,
+};
+
+function thinkingLevelNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  if (typeof value === "string") return THINKING_LEVEL_NUMBERS[value.toUpperCase()];
+  return undefined;
+}
+
+/**
+ * Applies ccpahttp.MarshalRequest's enum encoding: with thinkingLevel >= 5 the
+ * app serializes every enum as its number, so the enums the rotator emits
+ * (thinkingLevel and functionCallingConfig.mode) follow suit.
+ */
+function applyEnumNumberEncoding(request: Record<string, unknown>): void {
+  const generationConfig = isRecord(request.generationConfig) ? request.generationConfig : null;
+  const thinkingConfig = generationConfig && isRecord(generationConfig.thinkingConfig)
+    ? generationConfig.thinkingConfig
+    : null;
+  const level = thinkingLevelNumber(thinkingConfig?.thinkingLevel);
+  if (!generationConfig || !thinkingConfig || level === undefined || level < 5) return;
+  request.generationConfig = {
+    ...generationConfig,
+    thinkingConfig: { ...thinkingConfig, thinkingLevel: level },
+  };
+  const toolConfig = isRecord(request.toolConfig) ? request.toolConfig : null;
+  const calling = toolConfig && isRecord(toolConfig.functionCallingConfig)
+    ? toolConfig.functionCallingConfig
+    : null;
+  if (toolConfig && calling && typeof calling.mode === "string") {
+    const mode = FUNCTION_CALLING_MODE_NUMBERS[calling.mode.toUpperCase()];
+    if (mode !== undefined) {
+      request.toolConfig = { ...toolConfig, functionCallingConfig: { ...calling, mode } };
+    }
+  }
+}
+
+// v1internal.GenerateContentRequest carries exactly these fields.
+const V1INTERNAL_ENVELOPE_FIELDS = new Set([
+  "project",
+  "requestId",
+  "request",
+  "model",
+  "userPromptId",
+  "userAgent",
+  "requestType",
+  "enabledCreditTypes",
+]);
+
+/**
+ * Final wire envelope: drops fields v1internal.GenerateContentRequest does not
+ * define, and only sends GOOGLE_ONE_AI credits when the operator opts in (the
+ * app sends them only after the user enables AI credits).
+ */
+export function toAntigravityWireEnvelope(
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (V1INTERNAL_ENVELOPE_FIELDS.has(key) && key !== "enabledCreditTypes") {
+      out[key] = value;
+    }
+  }
+  if (rotatorEnv("ANTIGRAVITY_USE_AI_CREDITS")?.trim().toLowerCase() === "true") {
+    out.enabledCreditTypes = ["GOOGLE_ONE_AI"];
+  }
+  return out;
+}
+
 /**
  * Wraps a user prompt with Antigravity's <USER_REQUEST> tag convention.
  */
@@ -139,9 +258,10 @@ const trailingContinueSkipped = new WeakSet<object>();
 
 /**
  * Ensures an Antigravity `v1internal` payload carries IDE/CLI twin envelope
- * fields (`requestId`, `userPromptId`, `userAgent`, `requestType`), signed
- * FNV-1a `request.sessionId`, `request.systemInstruction`, and `<USER_REQUEST>`
- * wrapping without mutating caller-owned nested request objects.
+ * fields (`requestId`, `userPromptId`, `userAgent`, an allowlisted
+ * `requestType`), signed FNV-1a `request.sessionId`, `request.systemInstruction`,
+ * and `<USER_REQUEST>` wrapping without mutating caller-owned nested request
+ * objects.
  */
 export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
   payload: T,
@@ -162,9 +282,7 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
   if (typeof out.userAgent !== "string" || !out.userAgent) {
     out.userAgent = "antigravity";
   }
-  if (typeof out.requestType !== "string" || !out.requestType) {
-    out.requestType = "agent";
-  }
+  out.requestType = normalizeAntigravityRequestType(out.requestType);
 
   if (!isRecord(out.request)) return out as T;
 
@@ -235,6 +353,14 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
   } else if (typeof reqClone.sessionId !== "string" || !reqClone.sessionId.trim()) {
     reqClone.sessionId = computeAntigravitySessionId("antigravity");
   }
+  // ccpa.BuildRequest always sends HashSessionID(conversation id); hash a raw
+  // caller session id (e.g. a UUID) the same way.
+  if (typeof reqClone.sessionId === "string" && !isAntigravitySessionHash(reqClone.sessionId)) {
+    reqClone.sessionId = computeAntigravitySessionId(reqClone.sessionId);
+  }
+  // ccpahttp.shallowCloneAndStamp never copies service_account to the wire.
+  delete reqClone.serviceAccount;
+  applyEnumNumberEncoding(reqClone);
 
   if (!options?.skipPromptInjection) {
     const existingSystemText = extractSystemInstructionText(reqClone.systemInstruction);
