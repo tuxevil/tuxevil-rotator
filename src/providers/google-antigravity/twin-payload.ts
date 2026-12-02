@@ -6,6 +6,13 @@ import {
   ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
   type AccountRuntime,
 } from "../../types.js";
+import {
+  SIDELOAD_OPEN_TAG,
+  isPromptSanitizerEnabled,
+  sanitizeContentsArray,
+  sanitizeSystemInstructionParts,
+  sideloadSystemInstructionIfNeeded,
+} from "./prompt-sanitizer.js";
 
 const KNOWN_IDENTITY_PROMPTS = [
   ANTIGRAVITY_IDENTITY_PROMPT_GENERIC,
@@ -288,10 +295,44 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
 
   const reqClone: Record<string, unknown> = { ...out.request };
   const promptMode = getAntigravitySystemPromptMode();
+  const sanitizerEnabled =
+    !options?.skipPromptInjection && isPromptSanitizerEnabled();
+  const targetIdentity = options?.identityPrompt ?? ANTIGRAVITY_IDENTITY_PROMPT;
+  const codemodeState = { remainingChars: 20_000 };
+
+  if (sanitizerEnabled && reqClone.systemInstruction !== undefined) {
+    const rawSi = reqClone.systemInstruction;
+    if (typeof rawSi === "string") {
+      const sanitizedParts = sanitizeSystemInstructionParts(
+        [{ text: rawSi }],
+        targetIdentity,
+        { codemodeState },
+      );
+      const mergedText = sanitizedParts
+        .map((p) => (isRecord(p) && typeof p.text === "string" ? p.text : ""))
+        .filter(Boolean)
+        .join("\n\n");
+      reqClone.systemInstruction = mergedText
+        ? { parts: [{ text: mergedText }] }
+        : undefined;
+    } else if (isRecord(rawSi) && Array.isArray(rawSi.parts)) {
+      const sanitizedParts = sanitizeSystemInstructionParts(
+        rawSi.parts,
+        targetIdentity,
+        { codemodeState },
+      );
+      if (sanitizedParts.length > 0) {
+        reqClone.systemInstruction = { ...rawSi, parts: sanitizedParts };
+      } else {
+        delete reqClone.systemInstruction;
+      }
+    }
+  }
+
   const rawContents = Array.isArray(reqClone.contents) ? reqClone.contents : null;
 
   if (rawContents) {
-    const clonedContents = rawContents.map((turn) =>
+    let clonedContents: unknown[] = rawContents.map((turn) =>
       isRecord(turn)
         ? {
             ...turn,
@@ -305,6 +346,12 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
           }
         : turn,
     );
+
+    if (sanitizerEnabled) {
+      clonedContents = sanitizeContentsArray(clonedContents, targetIdentity, {
+        codemodeState,
+      });
+    }
 
     const shouldSkipTrailingContinueWrap = Boolean(
       options?.skipTrailingContinueWrap ||
@@ -326,7 +373,12 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
         const turn = clonedContents[idx];
         if (isRecord(turn) && turn.role === "user" && Array.isArray(turn.parts)) {
           for (const part of turn.parts) {
-            if (isRecord(part) && typeof part.text === "string" && part.text.trim()) {
+            if (
+              isRecord(part) &&
+              typeof part.text === "string" &&
+              part.text.trim() &&
+              !part.text.startsWith(SIDELOAD_OPEN_TAG)
+            ) {
               part.text = wrapAntigravityUserRequest(part.text);
               idx = -1;
               break;
@@ -342,33 +394,35 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
     }
 
     reqClone.contents = clonedContents;
-    if (typeof reqClone.sessionId !== "string" || !reqClone.sessionId.trim()) {
-      const firstTurn = clonedContents[0];
-      const seed =
-        isRecord(firstTurn) && "parts" in firstTurn
-          ? JSON.stringify(firstTurn.parts ?? "antigravity")
-          : JSON.stringify("antigravity");
-      reqClone.sessionId = computeAntigravitySessionId(seed);
-    }
-  } else if (typeof reqClone.sessionId !== "string" || !reqClone.sessionId.trim()) {
-    reqClone.sessionId = computeAntigravitySessionId("antigravity");
   }
-  // ccpa.BuildRequest always sends HashSessionID(conversation id); hash a raw
-  // caller session id (e.g. a UUID) the same way.
-  if (typeof reqClone.sessionId === "string" && !isAntigravitySessionHash(reqClone.sessionId)) {
-    reqClone.sessionId = computeAntigravitySessionId(reqClone.sessionId);
-  }
+
   // ccpahttp.shallowCloneAndStamp never copies service_account to the wire.
   delete reqClone.serviceAccount;
   applyEnumNumberEncoding(reqClone);
 
   if (!options?.skipPromptInjection) {
     const existingSystemText = extractSystemInstructionText(reqClone.systemInstruction);
-    const systemText = composeAntigravitySystemInstruction(
+    let systemText = composeAntigravitySystemInstruction(
       existingSystemText,
       promptMode,
       options?.identityPrompt,
     );
+    if (
+      sanitizerEnabled &&
+      systemText &&
+      promptMode !== "passthrough" &&
+      Array.isArray(reqClone.contents)
+    ) {
+      const sideloadResult = sideloadSystemInstructionIfNeeded(
+        systemText,
+        reqClone.contents,
+        targetIdentity,
+      );
+      if (sideloadResult.sideloaded) {
+        systemText = sideloadResult.systemText;
+        reqClone.contents = sideloadResult.contents;
+      }
+    }
     if (systemText) {
       reqClone.systemInstruction = buildTwinSystemInstruction(
         systemText,
@@ -382,6 +436,24 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
       const { role: _role, ...rest } = reqClone.systemInstruction;
       reqClone.systemInstruction = rest;
     }
+  }
+
+  if (Array.isArray(reqClone.contents)) {
+    if (typeof reqClone.sessionId !== "string" || !reqClone.sessionId.trim()) {
+      const firstTurn = reqClone.contents[0];
+      const seed =
+        isRecord(firstTurn) && "parts" in firstTurn
+          ? JSON.stringify(firstTurn.parts ?? "antigravity")
+          : JSON.stringify("antigravity");
+      reqClone.sessionId = computeAntigravitySessionId(seed);
+    }
+  } else if (typeof reqClone.sessionId !== "string" || !reqClone.sessionId.trim()) {
+    reqClone.sessionId = computeAntigravitySessionId("antigravity");
+  }
+  // ccpa.BuildRequest always sends HashSessionID(conversation id); hash a raw
+  // caller session id (e.g. a UUID) the same way.
+  if (typeof reqClone.sessionId === "string" && !isAntigravitySessionHash(reqClone.sessionId)) {
+    reqClone.sessionId = computeAntigravitySessionId(reqClone.sessionId);
   }
 
   out.request = reqClone;
