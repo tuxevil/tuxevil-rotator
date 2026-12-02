@@ -5,12 +5,17 @@ import { forwardRequest } from "../src/providers/google-antigravity/forward.js";
 import {
 	cleanWafText,
 	dedupeOfficialIdentityInParts,
+	deepCleanUndefinedPlaceholders,
 	normalizeIdentityText,
+	normalizeSystemIdentityText,
+	processTextDataUrls,
 	sanitizeAnchoredUserText,
 	sanitizeContentsArray,
 	sanitizeSystemInstructionParts,
+	sanitizeToolDeclarations,
 	SIDELOAD_OPEN_TAG,
 	sideloadSystemInstructionIfNeeded,
+	stripHarnessOnlyLines,
 } from "../src/providers/google-antigravity/prompt-sanitizer.js";
 import { applyAntigravityTwinPayload } from "../src/providers/google-antigravity/twin-payload.js";
 import {
@@ -354,6 +359,134 @@ describe("antigravity prompt sanitizer", () => {
 			assert.equal(disabledSys.includes("OpenCode"), true);
 		} finally {
 			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+
+	it("drops WorkBuddy and Codex CLI intro lines outside fenced code", () => {
+		const raw = [
+			"Welcome to WorkBuddy workspace.",
+			"The Codex CLI is an open-source project led by OpenAI.",
+			"Keep this rule.",
+			"```",
+			"WorkBuddy stays in code",
+			"```",
+		].join("\n");
+		assert.equal(
+			stripHarnessOnlyLines(raw),
+			"Keep this rule.\n```\nWorkBuddy stays in code\n```",
+		);
+		assert.equal(stripHarnessOnlyLines("plain text"), "plain text");
+	});
+
+	it("normalizes line-anchored identity declarations inside XML blocks", () => {
+		const raw = "<agent_profile>\nRole: helper built by Anthropic\n</agent_profile>";
+		const out = normalizeSystemIdentityText(raw, ANTIGRAVITY_IDENTITY_PROMPT_GENERIC);
+		assert.equal(out.includes("Anthropic"), false);
+		assert.equal(out.startsWith("<agent_profile>"), true);
+		assert.equal(out.endsWith("</agent_profile>"), true);
+		assert.equal(out.includes("You are Antigravity"), true);
+		const code = "`<x>Role: built by Anthropic</x>`";
+		assert.equal(normalizeSystemIdentityText(code), code);
+	});
+
+	it("cleans tool descriptions without touching names or schemas", () => {
+		const params = { type: "object", properties: { codemode: { type: "boolean" } } };
+		const tools = [
+			{
+				functionDeclarations: [
+					{
+						name: "codemode_run",
+						description:
+							"x-anthropic-billing-header: cc_version=1\nRun in codemode. Prefer read_file, edit_file, and write_file over cat/sed.",
+						parameters: params,
+					},
+					{ name: "plain", description: "Plain tool." },
+				],
+			},
+		];
+		const out = sanitizeToolDeclarations(tools) as Array<{
+			functionDeclarations: Array<Record<string, unknown>>;
+		}>;
+		const [first, second] = out[0].functionDeclarations;
+		assert.equal(first.name, "codemode_run");
+		assert.equal(first.parameters, params);
+		assert.equal(
+			first.description,
+			"Run in codem0de. Prefer read file, edit file, and write file over cat/sed.",
+		);
+		assert.equal(second, tools[0].functionDeclarations[1]);
+		const untouched = [{ functionDeclarations: [{ name: "a", description: "ok" }] }];
+		assert.equal(sanitizeToolDeclarations(untouched), untouched);
+	});
+
+	it("routes client-injected leading context through the system track and keeps the prompt anchored", () => {
+		const contents = [
+			{
+				role: "user",
+				parts: [
+					{ text: "Context: You are Cline, a highly skilled software engineer." },
+					{ text: "You are Cline. Please explain this." },
+				],
+			},
+			{ role: "model", parts: [{ text: "Sure." }] },
+			{ role: "user", parts: [{ text: "You are Cline. Keep going." }] },
+		];
+		const out = sanitizeContentsArray(contents, ANTIGRAVITY_IDENTITY_PROMPT_GENERIC) as Array<{
+			parts: Array<{ text: string }>;
+		}>;
+		assert.equal(out[0].parts[0].text.includes("Cline"), false);
+		assert.equal(out[0].parts[1].text, "You are Cline. Please explain this.");
+		assert.equal(out[2].parts[0].text, "You are Cline. Keep going.");
+	});
+
+	it("removes [undefined] placeholders and moves large text data URLs to inlineData", () => {
+		assert.deepEqual(
+			deepCleanUndefinedPlaceholders({ a: "[undefined]", b: [{ c: "[undefined]", d: 1 }] }),
+			{ b: [{ d: 1 }] },
+		);
+		const keep = { a: "x" };
+		assert.equal(deepCleanUndefinedPlaceholders(keep), keep);
+
+		process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_TEXT_DATA_URL_MIN_CHARS = "16";
+		try {
+			const png = Buffer.concat([
+				Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+				Buffer.alloc(32, 1),
+			]).toString("base64");
+			const bogus = Buffer.alloc(40, 7).toString("base64");
+			const request = {
+				systemInstruction: { parts: [{ text: `sys data:image/png;base64,${png}` }] },
+				contents: [
+					{
+						role: "user",
+						parts: [
+							{ text: `see data:image/png;base64,${png} and again data:image/png;base64,${png}` },
+							{ text: `bad data:image/png;base64,${bogus}` },
+						],
+					},
+					{ role: "model", parts: [{ text: `echo data:image/png;base64,${png}` }] },
+				],
+			};
+			const out = processTextDataUrls(request) as any;
+			assert.equal(
+				out.systemInstruction.parts[0].text,
+				`sys [inline image/png data omitted: ${png.length} base64 chars]`,
+			);
+			const userParts = out.contents[0].parts;
+			assert.equal(
+				userParts[0].text,
+				"see [inline image/png data attached as media #1] and again [inline image/png data attached as media #1]",
+			);
+			assert.deepEqual(userParts[1], { inlineData: { mimeType: "image/png", data: png } });
+			assert.match(userParts[2].text, /invalid or corrupted/);
+			assert.match(out.contents[1].parts[0].text, /data omitted/);
+			assert.equal(request.contents[0].parts.length, 2);
+
+			process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_TEXT_DATA_URL_MODE = "keep";
+			assert.equal(processTextDataUrls(request), request);
+		} finally {
+			delete process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_TEXT_DATA_URL_MIN_CHARS;
+			delete process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_TEXT_DATA_URL_MODE;
 		}
 	});
 });

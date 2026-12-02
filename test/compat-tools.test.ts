@@ -400,7 +400,8 @@ describe("OpenAI Compat Tool Calling", () => {
 			assert.deepStrictEqual(contents, [
 				{ role: "user", parts: [{ text: "<USER_REQUEST>\nCheck weather\n</USER_REQUEST>" }] },
 				{ role: "model", parts: [{ thoughtSignature: "SG_GEMINI_TEST", functionCall: { id: callId, name: "get_weather", args: { location: "NYC" } } }] },
-				{ role: "user", parts: [{ functionResponse: { id: callId, name: "get_weather", response: { output: "{\"temp\":72}" } } }] },
+				// ccpa.processToolMessages: tool results use role "model" for non-Anthropic targets.
+				{ role: "model", parts: [{ functionResponse: { id: callId, name: "get_weather", response: { output: "{\"temp\":72}" } } }] },
 			]);
 		} finally {
 			thoughtSignatureCache.delete(callId);

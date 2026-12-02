@@ -207,6 +207,23 @@ const RE_STRUCTURED_PREFIX_ONLY =
 const RE_ANCHOR_TAG =
   /<(\/?)((?:system|identity)(?:[-_.][a-z0-9_.-]*|[0-9]+)?)(?:\s[^<>]*)?>/gi;
 
+// System-track line deletions (whole line, case-insensitive, never across `\n`).
+const RE_WORKBUDDY_LINE = /[^\n]*workbuddy[^\n]*/gi;
+const RE_CODEX_CLI_INTRO_LINE =
+  /[^\n]*the codex cli is an open[^\n]*source project[^\n]*/gi;
+
+// Same-name XML-style block; inner text is normalized with its own line anchors.
+const RE_XML_BLOCK = /(<([A-Za-z][\w-]*)(?:\s[^<>]*)?>)([\s\S]*?)(<\/\2>)/g;
+
+const RE_TEXT_DATA_URL_HEADER =
+  /data:([a-z]+\\{0,3}\/[a-z0-9.+-]+)(?:;[a-z0-9.+_-]+(?:=[a-z0-9.+_-]+)?)*;base64,/gi;
+const RE_BASE64_PAYLOAD_CHAR = /[A-Za-z0-9+/=\\_-]/;
+const DEFAULT_TEXT_DATA_URL_MIN_CHARS = 8192;
+const MAX_TEXT_DATA_URL_ATTACHMENTS = 16;
+const MAX_TEXT_DATA_URL_ATTACHED_CHARS = 15 * 1024 * 1024;
+const UNDEFINED_PLACEHOLDER = "[undefined]";
+const UNDEFINED_CLEAN_MAX_DEPTH = 10;
+
 const RE_MALFORMED_PUNCTUATION = /\.\s*,\s*/g;
 const RE_MULTI_NEWLINE = /\n{3,}/g;
 const RE_FULL_OFFICIAL_IDENTITY = new RegExp(
@@ -236,6 +253,25 @@ export function isPromptSanitizerEnabled(): boolean {
 
 export function isIdentityNormalizationEnabled(): boolean {
   return !isEnvDisabled("ANTIGRAVITY_NORMALIZE_IDENTITY");
+}
+
+export function isToolDescriptionSanitizerEnabled(): boolean {
+  return !isEnvDisabled("ANTIGRAVITY_SANITIZE_TOOL_DESCRIPTIONS");
+}
+
+type TextDataUrlMode = "attach" | "omit";
+
+function textDataUrlPolicy(): { mode: TextDataUrlMode; minChars: number } | null {
+  const raw = (rotatorEnv("ANTIGRAVITY_TEXT_DATA_URL_MODE") || "").trim().toLowerCase();
+  if (raw === "keep" || raw === "off" || raw === "0" || raw === "false") return null;
+  const mode: TextDataUrlMode = raw === "omit" || raw === "strip" ? "omit" : "attach";
+  const parsedMin = Number.parseInt(
+    (rotatorEnv("ANTIGRAVITY_TEXT_DATA_URL_MIN_CHARS") || "").trim(),
+    10,
+  );
+  const minChars =
+    Number.isFinite(parsedMin) && parsedMin > 0 ? parsedMin : DEFAULT_TEXT_DATA_URL_MIN_CHARS;
+  return { mode, minChars };
 }
 
 export function getAntigravitySystemSideloadMode(): AntigravitySystemSideloadMode {
@@ -529,6 +565,328 @@ export function normalizeIdentityText(
   return restoreCode(current, placeholders, markerPrefix);
 }
 
+function hasIdentityMarker(text: string): boolean {
+  const lower = text.toLowerCase();
+  return IDENTITY_FAST_MARKERS.some((marker) => lower.includes(marker));
+}
+
+/**
+ * Drops whole lines that only third-party harness prompts carry (WorkBuddy
+ * branding, the Codex CLI open-source intro). Fenced code is preserved.
+ */
+export function stripHarnessOnlyLines(text: string): string {
+  const lower = text.toLowerCase();
+  if (!lower.includes("workbuddy") && !lower.includes("the codex cli is an open")) {
+    return text;
+  }
+  const { protectedText, placeholders, markerPrefix } = protectCode(
+    text,
+    RE_FENCED_CODE_BLOCKS,
+  );
+  const stripped = protectedText
+    .replace(RE_WORKBUDDY_LINE, "")
+    .replace(RE_CODEX_CLI_INTRO_LINE, "");
+  if (stripped === protectedText) return text;
+  return restoreCode(stripped, placeholders, markerPrefix)
+    .replace(RE_MULTI_NEWLINE, "\n\n")
+    .trim();
+}
+
+/**
+ * System-track identity normalization: the whole text first, then the inner
+ * text of every same-name XML-style block so line-anchored declarations such
+ * as `<role>Role: ... built by ...</role>` are also normalized.
+ */
+export function normalizeSystemIdentityText(
+  text: string,
+  targetIdentity: string = ANTIGRAVITY_IDENTITY_PROMPT,
+): string {
+  if (!hasIdentityMarker(text)) return text;
+  const pass1 = normalizeIdentityText(text, targetIdentity);
+  if (!pass1.includes("</")) return pass1;
+
+  const { protectedText, placeholders, markerPrefix } = protectCode(
+    pass1,
+    RE_ALL_CODE_BLOCKS,
+  );
+  const pass2 = protectedText.replace(
+    RE_XML_BLOCK,
+    (full, open: string, _name: string, inner: string, close: string) => {
+      if (!hasIdentityMarker(inner)) return full;
+      const normalized = normalizeIdentityText(inner, targetIdentity);
+      return normalized === inner ? full : `${open}${normalized}${close}`;
+    },
+  );
+  return restoreCode(pass2, placeholders, markerPrefix);
+}
+
+function sanitizeSystemTrackText(
+  text: string,
+  targetIdentity: string,
+  codemodeState: { remainingChars: number },
+  normalizeIdentity: boolean,
+): string {
+  const cleaned = stripHarnessOnlyLines(cleanWafText(text, codemodeState));
+  return normalizeIdentity
+    ? normalizeSystemIdentityText(cleaned, targetIdentity)
+    : cleaned;
+}
+
+/**
+ * Cleans `tools[].functionDeclarations[].description` with the header track
+ * plus harness-only line removal. Names and parameter schemas stay untouched.
+ * Returns the original array when nothing changed.
+ */
+export function sanitizeToolDeclarations(tools: unknown[]): unknown[] {
+  const codemodeState = { remainingChars: PI_CODEMODE_SCAN_MAX_CHARS };
+  let changed = false;
+  const out = tools.map((tool) => {
+    if (!isRecord(tool) || !Array.isArray(tool.functionDeclarations)) return tool;
+    let toolChanged = false;
+    const declarations = tool.functionDeclarations.map((decl) => {
+      if (!isRecord(decl) || typeof decl.description !== "string") return decl;
+      const cleaned = stripHarnessOnlyLines(
+        cleanWafText(decl.description, codemodeState),
+      );
+      if (cleaned === decl.description) return decl;
+      toolChanged = true;
+      if (!cleaned) {
+        const { description: _description, ...rest } = decl;
+        return rest;
+      }
+      return { ...decl, description: cleaned };
+    });
+    if (!toolChanged) return tool;
+    changed = true;
+    return { ...tool, functionDeclarations: declarations };
+  });
+  return changed ? out : tools;
+}
+
+/**
+ * Removes object keys whose value is the literal `"[undefined]"` placeholder
+ * some clients serialize for missing fields. Returns a copy only when needed.
+ */
+export function deepCleanUndefinedPlaceholders<T>(value: T, depth = 0): T {
+  if (depth > UNDEFINED_CLEAN_MAX_DEPTH) return value;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const cleaned = deepCleanUndefinedPlaceholders(item, depth + 1);
+      if (cleaned !== item) changed = true;
+      return cleaned;
+    });
+    return (changed ? next : value) as T;
+  }
+  if (!isRecord(value)) return value;
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (child === UNDEFINED_PLACEHOLDER) {
+      changed = true;
+      continue;
+    }
+    const cleaned = deepCleanUndefinedPlaceholders(child, depth + 1);
+    if (cleaned !== child) changed = true;
+    next[key] = cleaned;
+  }
+  return (changed ? next : value) as T;
+}
+
+/**
+ * Replaces every inline `data:<mime>;base64,<payload>` URL whose payload has
+ * at least `minChars` characters. JSON-escaped backslashes inside the URL are
+ * removed before `replace` sees the mime and payload. Returns null when nothing
+ * matched.
+ */
+function rewriteTextDataUrls(
+  text: string,
+  minChars: number,
+  replace: (mime: string, payload: string) => string,
+): string | null {
+  if (text.length < minChars || !text.includes("base64,")) return null;
+  let out = "";
+  let last = 0;
+  let changed = false;
+  RE_TEXT_DATA_URL_HEADER.lastIndex = 0;
+  for (const m of text.matchAll(RE_TEXT_DATA_URL_HEADER)) {
+    const start = m.index ?? 0;
+    if (start < last) continue;
+    const payloadStart = start + m[0].length;
+    let end = payloadStart;
+    while (end < text.length && RE_BASE64_PAYLOAD_CHAR.test(text[end])) end++;
+    // A trailing backslash belongs to the surrounding JSON escape (`\"`).
+    while (end > payloadStart && text[end - 1] === "\\") end--;
+    if (end - payloadStart < minChars) continue;
+    const mime = m[1].replace(/\\/g, "");
+    const payload = text.slice(payloadStart, end).replace(/\\/g, "");
+    out += text.slice(last, start) + replace(mime, payload);
+    last = end;
+    changed = true;
+  }
+  if (!changed) return null;
+  return out + text.slice(last);
+}
+
+function omittedDataUrlPlaceholder(mime: string, payloadLength: number, reason = ""): string {
+  return `[inline ${mime} data omitted${reason}: ${payloadLength} base64 chars]`;
+}
+
+export function collapseTextDataUrls(text: string, minChars: number): string | null {
+  return rewriteTextDataUrls(text, minChars, (mime, payload) =>
+    omittedDataUrlPlaceholder(mime, payload.length),
+  );
+}
+
+function collapseDataUrlsInValue(value: unknown, minChars: number): unknown {
+  if (typeof value === "string") {
+    return collapseTextDataUrls(value, minChars) ?? value;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const collapsed = collapseDataUrlsInValue(item, minChars);
+      if (collapsed !== item) changed = true;
+      return collapsed;
+    });
+    return changed ? next : value;
+  }
+  if (isRecord(value)) {
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value)) {
+      const collapsed = collapseDataUrlsInValue(child, minChars);
+      if (collapsed !== child) changed = true;
+      next[key] = collapsed;
+    }
+    return changed ? next : value;
+  }
+  return value;
+}
+
+function isAttachableMime(mime: string): boolean {
+  const lower = mime.toLowerCase();
+  return (
+    lower.startsWith("image/") ||
+    lower.startsWith("audio/") ||
+    lower.startsWith("video/") ||
+    lower === "application/pdf"
+  );
+}
+
+function hasExpectedMagic(mime: string, bytes: Buffer): boolean {
+  const lower = mime.toLowerCase();
+  if (lower.startsWith("audio/") || lower.startsWith("video/")) return bytes.length > 0;
+  if (bytes.length < 8) return false;
+  if (lower === "application/pdf") return bytes.subarray(0, 4).toString("latin1") === "%PDF";
+  const isPng = bytes[0] === 0x89 && bytes.subarray(1, 4).toString("latin1") === "PNG";
+  const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  const isGif = bytes.subarray(0, 4).toString("latin1") === "GIF8";
+  const isWebp =
+    bytes.subarray(0, 4).toString("latin1") === "RIFF" &&
+    bytes.subarray(8, 12).toString("latin1") === "WEBP";
+  return isPng || isJpeg || isGif || isWebp;
+}
+
+function collapsePartDataUrls(part: unknown, minChars: number): unknown {
+  if (!isRecord(part) || isThoughtPart(part)) return part;
+  let next: Record<string, unknown> = part;
+  if (typeof part.text === "string") {
+    const collapsed = collapseTextDataUrls(part.text, minChars);
+    if (collapsed !== null) next = { ...next, text: collapsed };
+  }
+  for (const key of ["functionResponse", "function_response"]) {
+    if (key in part) {
+      const collapsed = collapseDataUrlsInValue(part[key], minChars);
+      if (collapsed !== part[key]) next = { ...next, [key]: collapsed };
+    }
+  }
+  return next;
+}
+
+/**
+ * Handles base64 data URLs serialized inside text (for example a screenshot in
+ * a pasted transcript), which the upstream bills as plain text tokens. In user
+ * turns, a valid image/audio/video/PDF payload is attached once as a following
+ * `inlineData` part; everything else (systemInstruction, model turns,
+ * functionResponse, invalid or over-limit media, `omit` mode) collapses to a
+ * length placeholder. Thought parts and existing `inlineData` stay untouched.
+ */
+export function processTextDataUrls(
+  request: Record<string, unknown>,
+): Record<string, unknown> {
+  const policy = textDataUrlPolicy();
+  if (!policy) return request;
+  const { mode, minChars } = policy;
+  let out = request;
+
+  const si = request.systemInstruction;
+  if (isRecord(si) && Array.isArray(si.parts)) {
+    let changed = false;
+    const parts = si.parts.map((part) => {
+      const collapsed = collapsePartDataUrls(part, minChars);
+      if (collapsed !== part) changed = true;
+      return collapsed;
+    });
+    if (changed) out = { ...out, systemInstruction: { ...si, parts } };
+  }
+
+  if (!Array.isArray(request.contents)) return out;
+  const attached: string[] = [];
+  let attachedChars = 0;
+  let contentsChanged = false;
+  const contents = request.contents.map((turn) => {
+    if (!isRecord(turn) || !Array.isArray(turn.parts)) return turn;
+    const isUser = turn.role === "user";
+    let turnChanged = false;
+    const rebuilt: unknown[] = [];
+    for (const part of turn.parts) {
+      if (
+        !isUser ||
+        mode === "omit" ||
+        !isRecord(part) ||
+        isThoughtPart(part) ||
+        typeof part.text !== "string"
+      ) {
+        const collapsed = collapsePartDataUrls(part, minChars);
+        if (collapsed !== part) turnChanged = true;
+        rebuilt.push(collapsed);
+        continue;
+      }
+      const media: unknown[] = [];
+      const rewritten = rewriteTextDataUrls(part.text, minChars, (mime, payload) => {
+        const seen = attached.indexOf(payload);
+        if (seen !== -1) return `[inline ${mime} data attached as media #${seen + 1}]`;
+        if (!isAttachableMime(mime)) return omittedDataUrlPlaceholder(mime, payload.length);
+        if (
+          attached.length >= MAX_TEXT_DATA_URL_ATTACHMENTS ||
+          attachedChars + payload.length > MAX_TEXT_DATA_URL_ATTACHED_CHARS
+        ) {
+          return omittedDataUrlPlaceholder(mime, payload.length, " (attachment limit reached)");
+        }
+        const bytes = Buffer.from(payload, "base64");
+        if (!hasExpectedMagic(mime, bytes)) {
+          return omittedDataUrlPlaceholder(mime, payload.length, " (invalid or corrupted)");
+        }
+        attached.push(payload);
+        attachedChars += payload.length;
+        media.push({ inlineData: { mimeType: mime, data: payload } });
+        return `[inline ${mime} data attached as media #${attached.length}]`;
+      });
+      if (rewritten === null) {
+        rebuilt.push(part);
+        continue;
+      }
+      turnChanged = true;
+      rebuilt.push({ ...part, text: rewritten }, ...media);
+    }
+    if (!turnChanged) return turn;
+    contentsChanged = true;
+    return { ...turn, parts: rebuilt };
+  });
+  return contentsChanged ? { ...out, contents } : out;
+}
+
 /**
  * Normalizes only content inside closed `<system*>` / `<identity*>` tags
  * while applying header/WAF cleaning everywhere else.
@@ -740,10 +1098,12 @@ export function sanitizeSystemInstructionParts(
     if (isBillingMetadataText(part.text)) {
       continue;
     }
-    let text = cleanWafText(part.text, codemodeState);
-    if (normalizeIdentity) {
-      text = normalizeIdentityText(text, targetIdentity);
-    }
+    const text = sanitizeSystemTrackText(
+      part.text,
+      targetIdentity,
+      codemodeState,
+      normalizeIdentity,
+    );
     if (text.trim()) {
       cleaned.push({ ...part, text });
     }
@@ -770,44 +1130,107 @@ export function sanitizeContentsArray(
   const normalizeIdentity =
     options?.normalizeIdentity ?? isIdentityNormalizationEnabled();
 
-  const firstModelIdx = contents.findIndex(
+  // Billing parts are dropped first so the injection boundary indices below
+  // refer to the parts that are actually sent.
+  const withoutBilling = contents.map((turn) => {
+    if (!isRecord(turn) || !Array.isArray(turn.parts)) return turn;
+    const parts = turn.parts.filter(
+      (part) =>
+        !isRecord(part) ||
+        isThoughtPart(part) ||
+        typeof part.text !== "string" ||
+        !isBillingMetadataText(part.text),
+    );
+    return parts.length === turn.parts.length || parts.length === 0
+      ? turn
+      : { ...turn, parts };
+  });
+
+  const firstModelIdx = withoutBilling.findIndex(
     (turn) => isRecord(turn) && (turn.role === "model" || turn.role === "assistant"),
   );
-  const preModelLimit = firstModelIdx === -1 ? contents.length : firstModelIdx;
+  const preModelLimit = firstModelIdx === -1 ? withoutBilling.length : firstModelIdx;
+  const boundary = leadingInjectionBoundary(withoutBilling.slice(0, preModelLimit));
 
-  return contents.map((turn, turnIdx) => {
+  return withoutBilling.map((turn, turnIdx) => {
     if (!isRecord(turn) || !Array.isArray(turn.parts)) return turn;
 
     const isPreModelUser = turnIdx < preModelLimit && turn.role === "user";
     const nextParts: unknown[] = [];
 
-    for (const part of turn.parts) {
+    turn.parts.forEach((part, partIdx) => {
       if (!isRecord(part) || isThoughtPart(part) || typeof part.text !== "string") {
         nextParts.push(part);
-        continue;
+        return;
       }
-      if (isBillingMetadataText(part.text)) {
-        continue;
+      if (isBillingMetadataText(part.text)) return;
+
+      let text: string;
+      const scope = isPreModelUser ? boundaryScope(boundary, turnIdx, partIdx) : "content";
+      if (scope === "system") {
+        text = sanitizeSystemTrackText(
+          part.text,
+          targetIdentity,
+          codemodeState,
+          normalizeIdentity,
+        );
+      } else if (scope === "anchored") {
+        text = sanitizeAnchoredUserText(
+          part.text,
+          targetIdentity,
+          codemodeState,
+          normalizeIdentity,
+        );
+      } else {
+        text = cleanWafText(part.text, codemodeState);
       }
-      const text = isPreModelUser
-        ? sanitizeAnchoredUserText(
-            part.text,
-            targetIdentity,
-            codemodeState,
-            normalizeIdentity,
-          )
-        : cleanWafText(part.text, codemodeState);
 
       if (text.trim()) {
         nextParts.push({ ...part, text });
       }
-    }
+    });
 
     return {
       ...turn,
       parts: nextParts.length > 0 ? nextParts : turn.parts,
     };
   });
+}
+
+type InjectionBoundary = { turn: number; part: number | null };
+
+/**
+ * Locates the user's actual prompt inside the turns before the first model
+ * turn: the last text part of the last user turn that has one. Everything in
+ * front of it is client-injected context (rules files, reminders) and gets the
+ * system track. The scan never crosses the first model turn, so the opening
+ * prompt keeps the same treatment on every later turn (stable cache prefix).
+ */
+function leadingInjectionBoundary(leading: unknown[]): InjectionBoundary {
+  for (let ti = leading.length - 1; ti >= 0; ti--) {
+    const turn = leading[ti];
+    if (!isRecord(turn) || turn.role !== "user" || !Array.isArray(turn.parts)) continue;
+    for (let pi = turn.parts.length - 1; pi >= 0; pi--) {
+      const part = turn.parts[pi];
+      if (isRecord(part) && typeof part.text === "string") return { turn: ti, part: pi };
+    }
+  }
+  let fallback = 0;
+  leading.forEach((turn, ti) => {
+    if (isRecord(turn) && turn.role === "user") fallback = ti;
+  });
+  return { turn: fallback, part: null };
+}
+
+function boundaryScope(
+  boundary: InjectionBoundary,
+  turnIdx: number,
+  partIdx: number,
+): "system" | "anchored" | "content" {
+  if (turnIdx < boundary.turn) return "system";
+  if (turnIdx !== boundary.turn || boundary.part === null) return "content";
+  if (partIdx < boundary.part) return "system";
+  return partIdx === boundary.part ? "anchored" : "content";
 }
 
 /**

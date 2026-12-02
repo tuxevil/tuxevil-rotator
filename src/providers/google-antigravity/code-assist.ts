@@ -53,13 +53,40 @@ export function validateCodeAssistPayload(
 		}
 	}
 	if (action === "countTokens") {
-		if (typeof object.model !== "string" || object.model.trim() === "") {
-			throw new Error("Code Assist countTokens requires model");
-		}
-		if (!("request" in object)) {
+		if (!isRecord(object.request)) {
 			throw new Error("Code Assist countTokens requires request");
 		}
+		if (!countTokensModel(object)) {
+			throw new Error("Code Assist countTokens requires model");
+		}
 	}
+}
+
+function nonEmptyString(value: unknown): string {
+	return typeof value === "string" ? value.trim() : "";
+}
+
+/** Model from `request.model`, else the legacy top-level `model`. */
+function countTokensModel(body: Record<string, unknown>): string {
+	const inner = isRecord(body.request) ? body.request : {};
+	return nonEmptyString(inner.model) || nonEmptyString(body.model);
+}
+
+/**
+ * v1internal.CountTokensRequest (Antigravity 2.37.0 descriptor) has a single
+ * field, `request` (aiplatform CountTokensRequest: model, contents, ...).
+ * Top-level `model`/`project` are folded in or dropped; the model name uses the
+ * `models/<id>` form Gemini Code Assist clients send.
+ */
+function buildCountTokensBody(body: Record<string, unknown>): Record<string, unknown> {
+	const inner = body.request as Record<string, unknown>;
+	const model = countTokensModel(body);
+	return {
+		request: {
+			...inner,
+			model: model.includes("/") ? model : `models/${model}`,
+		},
+	};
 }
 
 function normalizeClientMetadata(raw: unknown): Record<string, unknown> {
@@ -108,10 +135,11 @@ function buildUpstreamBody(
 		normalizedBody.metadata = normalizeClientMetadata(normalizedBody.metadata);
 	} else if (action === "loadCodeAssist") {
 		normalizedBody.metadata = normalizeClientMetadata(normalizedBody.metadata);
+	} else if (action === "countTokens") {
+		return buildCountTokensBody(normalizedBody);
 	}
 	const projectScoped = new Set([
 		"fetchAvailableModels",
-		"countTokens",
 		"retrieveUserQuota",
 		"retrieveUserQuotaSummary",
 	]);

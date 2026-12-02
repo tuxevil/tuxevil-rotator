@@ -1394,6 +1394,75 @@ describe("proxy e2e: 403 non-flagged", () => {
 		assert.equal(tracking.finishRequest, 1, "403 should release the account once");
 	});
 
+	it("marks VALIDATION_REQUIRED as account verification without quarantine", async () => {
+		const reasons: string[] = [];
+		const upstream = await listen((req, res) => {
+			res.writeHead(403, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({
+				error: {
+					code: 403,
+					status: "PERMISSION_DENIED",
+					message: "Verify your account to continue.",
+					details: [{
+						"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+						reason: "VALIDATION_REQUIRED",
+						metadata: { validation_url: "https://accounts.google.com/signin/continue?x=1" },
+					}],
+				},
+			}));
+		});
+		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+		const tracking = { markFlagged: 0, markError: 0, finishRequest: 0 };
+		const rotator = makeRotator(makeAccount("verify@example.com"), tracking);
+		(rotator as unknown as {
+			markProviderInvalid: (account: AccountRuntime, providerId: string, reason: string) => void;
+		}).markProviderInvalid = (_account, _providerId, reason) => { reasons.push(reason); };
+		try {
+			const outcome = await withRotation(rotator, "gemini-3.1-pro", {}, makeBody(), async () => "should-not-reach");
+			assert.equal(outcome.ok, false);
+			assert.equal(reasons.length, 1);
+			assert.match(reasons[0], /VALIDATION_REQUIRED/);
+			assert.match(reasons[0], /https:\/\/accounts\.google\.com\/signin\/continue\?x=1/);
+			assert.equal(tracking.markFlagged, 0, "verification is not a ToS sanction");
+		} finally {
+			await upstream.close();
+		}
+	});
+
+	it("pauses the provider on a location 403 without invalidating the credential", async () => {
+		const upstream = await listen((req, res) => {
+			res.writeHead(403, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({
+				error: {
+					code: 403,
+					status: "PERMISSION_DENIED",
+					message: "User location is not supported for the API use.",
+					details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "LOCATION_NOT_ELIGIBLE" }],
+				},
+			}));
+		});
+		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+		const tracking = { markFlagged: 0, markError: 0, finishRequest: 0 };
+		const invalidated: string[] = [];
+		const cooldowns: Array<{ providerId: string; durationMs: number }> = [];
+		const rotator = makeRotator(makeAccount("geo@example.com"), tracking);
+		Object.assign(rotator as object, {
+			markProviderInvalid: (_account: AccountRuntime, providerId: string) => { invalidated.push(providerId); },
+			setProviderCooldown: (_account: AccountRuntime, providerId: string, durationMs: number) => {
+				cooldowns.push({ providerId, durationMs });
+			},
+		});
+		try {
+			const outcome = await withRotation(rotator, "gemini-3.1-pro", {}, makeBody(), async () => "should-not-reach");
+			assert.equal(outcome.ok, false);
+			assert.deepEqual(invalidated, [], "a region block must not burn the credential");
+			assert.deepEqual(cooldowns, [{ providerId: "google-antigravity", durationMs: 30 * 60 * 1000 }]);
+			assert.equal(tracking.markFlagged, 0);
+		} finally {
+			await upstream.close();
+		}
+	});
+
 	it("does not invalidate anything on a model-scoped entitlement 403", async () => {
 		const { outcome, invalidated, tracking } = await run403(
 			{ error: { code: "MODEL_NOT_SUPPORTED_FOR_PLAN", message: "Model not available for this plan" } },

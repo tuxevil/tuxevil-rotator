@@ -438,6 +438,42 @@ describe("Antigravity IDE/CLI twin parity", () => {
 		}
 	});
 
+	it("sends countTokens as the single-field v1internal envelope { request }", async () => {
+		const { server, url, captures } = await startCaptureServer(() => ({
+			status: 200,
+			body: JSON.stringify({ totalTokens: 3 }),
+		}));
+		endpointOverrides.splice(0, endpointOverrides.length, url);
+
+		try {
+			assert.throws(() => validateCodeAssistPayload("countTokens", { model: "gemini-3-flash" }));
+			assert.throws(() => validateCodeAssistPayload("countTokens", { request: {} }));
+			assert.doesNotThrow(() =>
+				validateCodeAssistPayload("countTokens", { request: { model: "models/gemini-3-flash" } }),
+			);
+
+			const contents = [{ role: "user", parts: [{ text: "hi" }] }];
+			await forwardCodeAssistRequest(createTwinAccount(), "countTokens", {
+				model: "gemini-3-flash",
+				project: "caller-project",
+				request: { contents },
+			}, {});
+			await forwardCodeAssistRequest(createTwinAccount(), "countTokens", {
+				request: { model: "models/gemini-3-flash", contents },
+			}, {});
+
+			for (const capture of captures) {
+				assert.equal(capture.url, "/v1internal:countTokens");
+				assert.deepEqual(JSON.parse(capture.body), {
+					request: { model: "models/gemini-3-flash", contents },
+				});
+			}
+			assert.equal(captures.length, 2);
+		} finally {
+			await stopServer(server);
+		}
+	});
+
 	it("matches Antigravity retry config constants, backoff curves, and continuation jitter", () => {
 		assert.equal(ANTIGRAVITY_HEADERS_TIMEOUT_MS, 600_000);
 		assert.equal(DEFAULT_HEADERS_TIMEOUT_MS, 120_000);

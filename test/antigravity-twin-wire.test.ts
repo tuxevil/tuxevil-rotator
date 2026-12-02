@@ -16,8 +16,11 @@ import {
 } from "../src/providers/google-antigravity/twin-payload.js";
 import {
 	antigravityAiPolicyReason,
+	antigravityValidationRequiredReason,
 	parseAntigravityAccountSanction,
 	parseAntigravityAiPolicyRequired,
+	parseAntigravityLocationBlock,
+	parseAntigravityValidationRequired,
 } from "../src/providers/google-antigravity/account-sanction.js";
 import {
 	buildContinuationEnvelope,
@@ -207,6 +210,38 @@ describe("403 AI_POLICY_REQUIRED", () => {
 		const other = JSON.stringify({ error: { code: 403, details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" }] } });
 		assert.equal(parseAntigravityAiPolicyRequired("google-antigravity", 403, other), null);
 		assert.equal(parseAntigravityAiPolicyRequired("google-antigravity", 403, "not json"), null);
+	});
+});
+
+describe("403 VALIDATION_REQUIRED and location blocks", () => {
+	const errorInfo = (reason: string, metadata?: Record<string, unknown>) => JSON.stringify({
+		error: {
+			code: 403,
+			status: "PERMISSION_DENIED",
+			message: "denied",
+			details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason, ...(metadata ? { metadata } : {}) }],
+		},
+	});
+
+	it("extracts an https validation_url and keeps it apart from ToS sanctions", () => {
+		const body = errorInfo("VALIDATION_REQUIRED", { validation_url: "https://accounts.google.com/v?a=1" });
+		assert.equal(parseAntigravityValidationRequired("google-antigravity", 403, body), "https://accounts.google.com/v?a=1");
+		assert.equal(parseAntigravityValidationRequired("google-antigravity", 403, `Forbidden (403): ${body}`), "https://accounts.google.com/v?a=1");
+		assert.equal(parseAntigravityAccountSanction("google-antigravity", "generation", 403, body), null);
+		assert.equal(parseAntigravityValidationRequired("google-antigravity", 403, errorInfo("VALIDATION_REQUIRED", { validation_url: "javascript:alert(1)" })), "");
+		assert.equal(parseAntigravityValidationRequired("google-antigravity", 401, body), null);
+		assert.equal(parseAntigravityValidationRequired("ollama", 403, body), null);
+		assert.equal(parseAntigravityValidationRequired("google-antigravity", 403, errorInfo("AI_POLICY_REQUIRED")), null);
+		assert.match(antigravityValidationRequiredReason(""), /complete verification\.$/);
+	});
+
+	it("recognizes LOCATION_NOT_ELIGIBLE, UNSUPPORTED_LOCATION and location messages", () => {
+		assert.equal(parseAntigravityLocationBlock("google-antigravity", 403, errorInfo("LOCATION_NOT_ELIGIBLE")), "LOCATION_NOT_ELIGIBLE");
+		assert.equal(parseAntigravityLocationBlock("google-antigravity", 403, errorInfo("UNSUPPORTED_LOCATION")), "UNSUPPORTED_LOCATION");
+		assert.equal(parseAntigravityLocationBlock("google-antigravity", 403, "User location is not supported for the API use."), "LOCATION_NOT_SUPPORTED");
+		assert.equal(parseAntigravityLocationBlock("google-antigravity", 403, errorInfo("VALIDATION_REQUIRED")), null);
+		assert.equal(parseAntigravityLocationBlock("google-antigravity", 403, "This service has been disabled in this account for violation of Terms of Service."), null);
+		assert.equal(parseAntigravityLocationBlock("google-antigravity", 429, errorInfo("LOCATION_NOT_ELIGIBLE")), null);
 	});
 });
 

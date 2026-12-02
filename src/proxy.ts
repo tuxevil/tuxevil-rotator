@@ -50,11 +50,15 @@ import {
 } from "./providers/google-antigravity/forward.js";
 import { isDynamicallyAvailableAntigravityModel } from "./providers/google-antigravity/catalog.js";
 import {
+  ANTIGRAVITY_LOCATION_BLOCK_COOLDOWN_MS,
   antigravityAiPolicyReason,
   antigravityQuarantineReason,
+  antigravityValidationRequiredReason,
   isAntigravityAccountSanction,
   parseAntigravityAccountSanction,
   parseAntigravityAiPolicyRequired,
+  parseAntigravityLocationBlock,
+  parseAntigravityValidationRequired,
 } from "./providers/google-antigravity/account-sanction.js";
 import { dynamicCatalog } from "./providers/google-antigravity/dynamic-catalog.js";
 export { forwardRequest, SseEventAccumulator, extractUsageFromSseEvent };
@@ -517,7 +521,12 @@ export async function classifyUpstreamResponse(
 
   if (response.status === 403) {
     const errorText = await response.text().catch(() => "");
-    if (isModelScopedForbidden(errorText, providerId, model)) {
+    if (
+      isModelScopedForbidden(errorText, providerId, model) ||
+      parseAntigravityValidationRequired(providerId, 403, errorText) !== null ||
+      parseAntigravityLocationBlock(providerId, 403, errorText) !== null
+    ) {
+      // Verification and egress-region 403s are not account flags.
       return { kind: "forbidden", errorText, endpoint };
     }
     const lower = errorText.toLowerCase();
@@ -718,10 +727,18 @@ async function invalidateProviderAfterForbidden(
   options: UpstreamActionHandlerOptions,
   cause: "flagged" | "forbidden",
 ): Promise<UpstreamActionDecision> {
-  const { action, provider, rotator, account, label, rotateAndRelease } = options;
+  const { action, provider, rotator, account, label, rotateAndRelease, writeLog } = options;
   const errorText = "errorText" in action ? action.errorText : "";
   const accountSanction = parseAntigravityAccountSanction(provider.id, "generation", 403, errorText);
   const aiPolicyId = accountSanction ? null : parseAntigravityAiPolicyRequired(provider.id, 403, errorText);
+  const validationUrl =
+    accountSanction || aiPolicyId !== null
+      ? null
+      : parseAntigravityValidationRequired(provider.id, 403, errorText);
+  const locationBlock =
+    accountSanction || aiPolicyId !== null || validationUrl !== null
+      ? null
+      : parseAntigravityLocationBlock(provider.id, 403, errorText);
   if (accountSanction) {
     if (getCredentialGeneration(account, provider.id) !== options.credentialGeneration) {
       return buildFailureDecision(options, 403, errorText);
@@ -729,6 +746,15 @@ async function invalidateProviderAfterForbidden(
     await rotator.quarantineAccountAfterForbidden(account, accountSanction);
   } else if (aiPolicyId !== null) {
     rotator.markProviderInvalid(account, provider.id, antigravityAiPolicyReason(aiPolicyId));
+  } else if (validationUrl !== null) {
+    rotator.markProviderInvalid(account, provider.id, antigravityValidationRequiredReason(validationUrl));
+  } else if (locationBlock !== null) {
+    // Egress-region block: keep the credential and pause only this provider.
+    rotator.setProviderCooldown(account, provider.id, ANTIGRAVITY_LOCATION_BLOCK_COOLDOWN_MS);
+    writeLog(
+      `[${label}] 403 ${locationBlock}: egress location rejected; ${provider.id} paused ${ANTIGRAVITY_LOCATION_BLOCK_COOLDOWN_MS / 60_000}m without invalidating the credential`,
+      "warn",
+    );
   } else {
     rotator.markProviderInvalid(
       account,
@@ -745,7 +771,9 @@ async function invalidateProviderAfterForbidden(
       options,
       accountSanction
         ? `no replacement account remained after ${label} was quarantined with 403`
-        : `no replacement account remained after ${label} ${provider.id} was invalidated with 403`,
+        : locationBlock !== null
+          ? `no replacement account remained after ${label} ${provider.id} was paused for 403 ${locationBlock}`
+          : `no replacement account remained after ${label} ${provider.id} was invalidated with 403`,
     );
   }
   return { kind: "retry" };
@@ -2645,10 +2673,20 @@ async function handleCodeAssistPassthrough(
     return;
   }
 
-  const targetModel =
-    typeof (body as Record<string, unknown>).model === "string"
-      ? ((body as Record<string, unknown>).model as string).trim()
-      : "";
+  const bodyRecord = body as Record<string, unknown>;
+  const innerRequest = bodyRecord.request;
+  const innerModel =
+    typeof innerRequest === "object" && innerRequest !== null && !Array.isArray(innerRequest)
+      ? (innerRequest as Record<string, unknown>).model
+      : undefined;
+  const rawTargetModel =
+    typeof bodyRecord.model === "string" && bodyRecord.model.trim()
+      ? bodyRecord.model
+      : typeof innerModel === "string"
+        ? innerModel
+        : "";
+  // countTokens carries the model as `models/<id>` inside `request`.
+  const targetModel = rawTargetModel.trim().replace(/^models\//, "");
   if (
     targetModel &&
     initialAuth.key?.models &&

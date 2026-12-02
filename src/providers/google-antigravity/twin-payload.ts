@@ -8,9 +8,13 @@ import {
 } from "../../types.js";
 import {
   SIDELOAD_OPEN_TAG,
+  deepCleanUndefinedPlaceholders,
   isPromptSanitizerEnabled,
+  isToolDescriptionSanitizerEnabled,
+  processTextDataUrls,
   sanitizeContentsArray,
   sanitizeSystemInstructionParts,
+  sanitizeToolDeclarations,
   sideloadSystemInstructionIfNeeded,
 } from "./prompt-sanitizer.js";
 
@@ -264,6 +268,168 @@ function buildTwinSystemInstruction(
 const trailingContinueSkipped = new WeakSet<object>();
 
 /**
+ * model_config.InferAPIProviderFromModelName (Antigravity 2.37.0): after the
+ * last "/", names containing "claude" or starting with fable-/opus-/sonnet-/
+ * haiku-, or paths with "anthropic/", resolve to the Anthropic provider.
+ */
+export function isAnthropicWireModel(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  const tail = lower.slice(lower.lastIndexOf("/") + 1);
+  return (
+    tail.includes("claude") ||
+    /^(?:fable|opus|sonnet|haiku)-/.test(tail) ||
+    lower.startsWith("anthropic/") ||
+    lower.includes("/anthropic/")
+  );
+}
+
+const SYNTHETIC_REMINDER_MARKERS = [
+  "<system-reminder>",
+  "<system-instruction>",
+  "<environment_details>",
+];
+
+function hasFunctionResponse(part: unknown): boolean {
+  return isRecord(part) && ("functionResponse" in part || "function_response" in part);
+}
+
+function isMediaOnlyPart(part: unknown): boolean {
+  return (
+    isRecord(part) &&
+    ("inlineData" in part || "inline_data" in part) &&
+    !("text" in part) &&
+    !("functionCall" in part) &&
+    !hasFunctionResponse(part)
+  );
+}
+
+function isSyntheticReminderPart(part: unknown): part is { text: string } {
+  return (
+    isRecord(part) &&
+    typeof part.text === "string" &&
+    SYNTHETIC_REMINDER_MARKERS.some((marker) => (part.text as string).includes(marker))
+  );
+}
+
+function appendToFunctionResponseOutput(part: Record<string, unknown>, extra: string): Record<string, unknown> {
+  const key = "functionResponse" in part ? "functionResponse" : "function_response";
+  const fr = isRecord(part[key]) ? part[key] : {};
+  const response = isRecord(fr.response) ? { ...fr.response } : {};
+  if (typeof response.output === "string") {
+    response.output = `${response.output}\n\n${extra}`;
+  } else if ("output" in response) {
+    response.system_reminder = extra;
+  } else {
+    response.output = extra;
+  }
+  return { ...part, [key]: { ...fr, response } };
+}
+
+/**
+ * ccpa.processToolMessages (Antigravity 2.37.0) emits each tool-result batch
+ * as its own Content whose role is "user" for Anthropic models and "model"
+ * for every other provider. Rewrites history so every turn carrying a
+ * functionResponse uses the target model's role; mixed turns are split so
+ * plain text keeps its own role. For "model" targets, client reminder text
+ * riding along with the results is folded into the last response output so
+ * the tool chain does not end on a stray user turn. Never creates a leading
+ * "model" turn. Returns the input array when nothing changes.
+ */
+export function normalizeFunctionResponseRoles(contents: unknown[], model: string): unknown[] {
+  const targetRole = isAnthropicWireModel(model) ? "user" : "model";
+  const out: unknown[] = [];
+  let changed = false;
+
+  for (const turn of contents) {
+    if (!isRecord(turn) || !Array.isArray(turn.parts) || !turn.parts.some(hasFunctionResponse)) {
+      out.push(turn);
+      continue;
+    }
+    const role = typeof turn.role === "string" ? turn.role : "user";
+    let parts: unknown[] = turn.parts;
+
+    if (targetRole === "model" && parts.some(isSyntheticReminderPart)) {
+      const reminders = parts.filter(isSyntheticReminderPart).map((p) => p.text);
+      parts = parts.filter((p) => !isSyntheticReminderPart(p));
+      let lastFr = -1;
+      parts.forEach((p, i) => {
+        if (hasFunctionResponse(p)) lastFr = i;
+      });
+      parts = parts.slice();
+      parts[lastFr] = appendToFunctionResponseOutput(
+        parts[lastFr] as Record<string, unknown>,
+        reminders.join("\n\n"),
+      );
+      changed = true;
+    }
+
+    const segments: Array<{ isResponse: boolean; parts: unknown[] }> = [];
+    for (const part of parts) {
+      const last = segments.at(-1);
+      const isResponse = hasFunctionResponse(part) || (isMediaOnlyPart(part) && (last?.isResponse ?? false));
+      if (last && last.isResponse === isResponse) last.parts.push(part);
+      else segments.push({ isResponse, parts: [part] });
+    }
+
+    // A leading tool-result turn keeps its role: requests never start on "model".
+    const responseRole = targetRole === "model" && out.length === 0 ? role : targetRole;
+    if (segments.length === 1 || responseRole === role) {
+      const nextRole = segments.length === 1 ? responseRole : role;
+      if (nextRole === role && parts === turn.parts) {
+        out.push(turn);
+      } else {
+        out.push({ ...turn, role: nextRole, parts });
+        changed = true;
+      }
+      continue;
+    }
+
+    changed = true;
+    for (const segment of segments) {
+      out.push({ role: segment.isResponse ? responseRole : role, parts: segment.parts });
+    }
+  }
+
+  return changed ? out : contents;
+}
+
+function isNativeToolRoleAlignmentEnabled(): boolean {
+  const raw = rotatorEnv("ANTIGRAVITY_NATIVE_TOOL_ROLES")?.trim().toLowerCase();
+  return !(raw === "off" || raw === "0" || raw === "false" || raw === "no");
+}
+
+const THOUGHT_SIGNATURE_SENTINEL = "skip_thought_signature_validator";
+
+/**
+ * ccpa.BuildRequest only emits the skip_thought_signature_validator sentinel
+ * when model_config.IsGeminiTarget holds; Anthropic requests never carry it.
+ */
+function stripThoughtSignatureSentinel(contents: unknown[]): unknown[] {
+  let changed = false;
+  const out = contents.map((turn) => {
+    if (!isRecord(turn) || !Array.isArray(turn.parts)) return turn;
+    let turnChanged = false;
+    const parts = turn.parts.map((part) => {
+      if (!isRecord(part)) return part;
+      const key =
+        part.thoughtSignature === THOUGHT_SIGNATURE_SENTINEL
+          ? "thoughtSignature"
+          : part.thought_signature === THOUGHT_SIGNATURE_SENTINEL
+            ? "thought_signature"
+            : null;
+      if (!key) return part;
+      turnChanged = true;
+      const { [key]: _sentinel, ...rest } = part;
+      return rest;
+    });
+    if (!turnChanged) return turn;
+    changed = true;
+    return { ...turn, parts };
+  });
+  return changed ? out : contents;
+}
+
+/**
  * Ensures an Antigravity `v1internal` payload carries IDE/CLI twin envelope
  * fields (`requestId`, `userPromptId`, `userAgent`, an allowlisted
  * `requestType`), signed FNV-1a `request.sessionId`, `request.systemInstruction`,
@@ -293,10 +459,16 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
 
   if (!isRecord(out.request)) return out as T;
 
-  const reqClone: Record<string, unknown> = { ...out.request };
   const promptMode = getAntigravitySystemPromptMode();
   const sanitizerEnabled =
     !options?.skipPromptInjection && isPromptSanitizerEnabled();
+  let reqClone: Record<string, unknown> = { ...out.request };
+  if (sanitizerEnabled) {
+    reqClone = processTextDataUrls(deepCleanUndefinedPlaceholders(reqClone));
+    if (Array.isArray(reqClone.tools) && isToolDescriptionSanitizerEnabled()) {
+      reqClone.tools = sanitizeToolDeclarations(reqClone.tools);
+    }
+  }
   const targetIdentity = options?.identityPrompt ?? ANTIGRAVITY_IDENTITY_PROMPT;
   const codemodeState = { remainingChars: 20_000 };
 
@@ -351,6 +523,14 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
       clonedContents = sanitizeContentsArray(clonedContents, targetIdentity, {
         codemodeState,
       });
+    }
+
+    const wireModel = typeof out.model === "string" ? out.model : "";
+    if (wireModel && isNativeToolRoleAlignmentEnabled()) {
+      clonedContents = normalizeFunctionResponseRoles(clonedContents, wireModel);
+      if (isAnthropicWireModel(wireModel)) {
+        clonedContents = stripThoughtSignatureSentinel(clonedContents);
+      }
     }
 
     const shouldSkipTrailingContinueWrap = Boolean(
