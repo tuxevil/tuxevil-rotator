@@ -1485,9 +1485,9 @@ export const TAGS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const ANTIGRAVITY_VERSION =
   rotatorEnv("ANTIGRAVITY_VERSION") ||
   process.env.PI_AI_ANTIGRAVITY_VERSION ||
-  "2.35.2";
+  "2.37.0";
 export const ANTIGRAVITY_BUILD_CL =
-  rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1029311855";
+  rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1033035865";
 const ANTIGRAVITY_OS_TYPE =
   process.platform === "win32" ? "windows" : process.platform;
 const ANTIGRAVITY_ARCH =

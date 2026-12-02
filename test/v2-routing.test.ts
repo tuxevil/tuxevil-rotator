@@ -375,11 +375,19 @@ describe("v2 routing and status", () => {
 
   it("kickstarts the Gemini pool through the shared Gemini 3 upstream model", async () => {
     const originalFetch = globalThis.fetch;
-    let requestBody: { model?: string } | undefined;
+    let requestBody:
+      | {
+          model?: string;
+          request?: {
+            contents?: Array<{ parts?: Array<{ text?: string }> }>;
+            generationConfig?: Record<string, unknown>;
+          };
+        }
+      | undefined;
     globalThis.fetch = (async (input, init) => {
       const url = String(input);
       if (url.includes("streamGenerateContent")) {
-        requestBody = JSON.parse(String(init?.body)) as { model?: string };
+        requestBody = JSON.parse(String(init?.body)) as typeof requestBody;
         return new Response("", { status: 200 });
       }
       if (url.includes("fetchAvailableModels")) {
@@ -402,6 +410,11 @@ describe("v2 routing and status", () => {
       assert.equal(result.ok, true);
       assert.equal(result.upstreamModel, "gemini-3.8-flash-tiered");
       assert.equal(requestBody?.model, "gemini-3.8-flash-tiered");
+      assert.equal(
+        requestBody?.request?.contents?.[0]?.parts?.[0]?.text,
+        "<USER_REQUEST>\nHola\n</USER_REQUEST>",
+      );
+      assert.equal(requestBody?.request?.generationConfig, undefined);
     } finally {
       globalThis.fetch = originalFetch;
     }

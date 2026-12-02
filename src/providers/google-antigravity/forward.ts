@@ -358,19 +358,20 @@ export function buildAntigravityWireHeaders(
     "User-Agent": REQUEST_USER_AGENT,
   };
   let requestReason = "";
-  let userProjectHeader = "";
   for (const [key, value] of Object.entries(originalHeaders)) {
     const lower = key.toLowerCase();
     if (lower === "x-goog-request-reason" && typeof value === "string" && value.trim()) {
       requestReason = value.trim();
-    } else if (lower === "x-goog-user-project" && typeof value === "string" && value.trim()) {
-      userProjectHeader = value.trim();
     }
   }
   requestReason ||= process.env.GOOG_REQUEST_REASON?.trim() || "";
-  // Never default to the account projectId: Google-managed Antigravity projects
-  // lack the Cloud Code Private API for billing and answer 403 PERMISSION_DENIED.
-  userProjectHeader ||= process.env.GOOG_USER_PROJECT?.trim() || "";
+  // Never default to the account projectId or forward caller X-Goog-User-Project:
+  // Antigravity.app only sends X-Goog-User-Project when AICODE_DEV_PROJECT is set,
+  // and Google-managed Antigravity projects answer 403 PERMISSION_DENIED.
+  const userProjectHeader =
+    process.env.AICODE_DEV_PROJECT?.trim() ||
+    process.env.GOOG_USER_PROJECT?.trim() ||
+    "";
   if (requestReason) {
     headers["X-Goog-Request-Reason"] = requestReason;
   }

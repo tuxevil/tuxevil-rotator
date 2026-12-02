@@ -122,10 +122,10 @@ afterEach(() => {
 describe("Antigravity IDE/CLI twin parity", () => {
 	it("matches User-Agent, version, and ProtoJSON platform metadata", () => {
 		if (!process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION && !process.env.ANTIGRAVITY_VERSION && !process.env.PI_AI_ANTIGRAVITY_VERSION) {
-			assert.equal(ANTIGRAVITY_VERSION, "2.35.2");
+			assert.equal(ANTIGRAVITY_VERSION, "2.37.0");
 		}
 		if (!process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_BUILD_CL && !process.env.ANTIGRAVITY_BUILD_CL) {
-			assert.equal(ANTIGRAVITY_BUILD_CL, "1029311855");
+			assert.equal(ANTIGRAVITY_BUILD_CL, "1033035865");
 		}
 		assert.match(
 			DEFAULT_ANTIGRAVITY_USER_AGENT,
@@ -353,7 +353,7 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			assert.equal(headers["content-type"], "application/json");
 			assert.equal(headers["user-agent"], DEFAULT_ANTIGRAVITY_USER_AGENT);
 			assert.equal(headers["x-goog-request-reason"], "code_assist_agent");
-			assert.equal(headers["x-goog-user-project"], "billing-proj");
+			assert.equal(headers["x-goog-user-project"], undefined);
 			assert.equal(headers["x-goog-api-client"], undefined);
 			assert.equal(headers["client-metadata"], undefined);
 			assert.equal(headers["anthropic-beta"], undefined);
@@ -800,13 +800,16 @@ describe("Antigravity IDE/CLI twin parity", () => {
 				sessionId?: string;
 				systemInstruction?: { role?: string; parts?: Array<{ text?: string }> };
 				contents?: Array<{ role?: string; parts?: Array<{ text?: string }> }>;
+				generationConfig?: Record<string, unknown>;
 			};
 			assert.match(String(kickReq.sessionId), /^-?\d+$/);
 			assert.equal("role" in (kickReq.systemInstruction ?? {}), false);
 			assert.deepEqual(kickReq.systemInstruction, {
 				parts: [{ text: ANTIGRAVITY_IDENTITY_PROMPT }],
 			});
-			assert.equal(kickReq.contents?.[0]?.parts?.[0]?.text, "<USER_REQUEST>\n.\n</USER_REQUEST>");
+			assert.equal(kickReq.contents?.[0]?.parts?.[0]?.text, "<USER_REQUEST>\nHola\n</USER_REQUEST>");
+			assert.equal(kickReq.generationConfig, undefined);
+			assert.equal(res.response.bodyUsed, true);
 		} finally {
 			await stopServer(server);
 		}
@@ -881,6 +884,26 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			assert.equal(primaryHits, 2);
 			assert.equal(backupHits, 0);
 			assert.equal(primaryHeaders[1]["x-goog-user-project"], undefined);
+
+			const prevDevProject = process.env.AICODE_DEV_PROJECT;
+			process.env.AICODE_DEV_PROJECT = "dev-billing-proj";
+			try {
+				await forwardRequest(
+					account,
+					{
+						project: "ignored",
+						model: "gemini-3-flash",
+						request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+					},
+					{ "x-goog-user-project": "caller-should-not-win" },
+					undefined,
+					{ apiRetry: false },
+				);
+				assert.equal(primaryHeaders[2]["x-goog-user-project"], "dev-billing-proj");
+			} finally {
+				if (prevDevProject === undefined) delete process.env.AICODE_DEV_PROJECT;
+				else process.env.AICODE_DEV_PROJECT = prevDevProject;
+			}
 		} finally {
 			await stopServer(primary.server);
 			await stopServer(backup.server);

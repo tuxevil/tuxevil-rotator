@@ -5805,8 +5805,7 @@ export class AccountRotator {
           project: this.getProjectIdForModel(account, poolKey),
           model: upstreamModel,
           request: {
-            contents: [{ role: "user", parts: [{ text: "." }] }],
-            generationConfig: { maxOutputTokens: 1 },
+            contents: [{ role: "user", parts: [{ text: "Hola" }] }],
           },
         });
 

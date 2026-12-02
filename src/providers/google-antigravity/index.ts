@@ -188,20 +188,29 @@ export const googleAntigravityAdapter: ProviderAdapter = {
     model: string,
     signal?: AbortSignal,
   ) {
-    return forwardRequest(
+    const forwarded = await forwardRequest(
       account,
       {
         project: getProviderProjectId(account.config, DEFAULT_PROVIDER),
         model,
         request: {
-          contents: [{ role: "user", parts: [{ text: "." }] }],
-          generationConfig: { maxOutputTokens: 1 },
+          contents: [{ role: "user", parts: [{ text: "Hola" }] }],
         },
       },
       {},
       signal,
       { apiRetry: false },
     );
+    if (forwarded.response.ok && forwarded.response.body) {
+      // Drain the short greeting stream so Google sees a completed conversation
+      // rather than an immediate client abort; ignore post-200 read aborts.
+      try {
+        await forwarded.response.arrayBuffer();
+      } catch {
+        // Response headers already succeeded (200); keep the kickstart successful.
+      }
+    }
+    return forwarded;
   },
 
   getKickstartModelForPool(quotaModelKey: string): string | undefined {

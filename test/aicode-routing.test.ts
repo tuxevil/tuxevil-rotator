@@ -307,7 +307,7 @@ describe("AICode Phase 2 & Phase 3 routing", () => {
             generationConfig: { maxOutputTokens: 32 },
           },
         },
-        {},
+        { "x-goog-user-project": "caller-billing-proj" },
         undefined,
         { apiRetry: false },
       );

@@ -1,8 +1,8 @@
 # Plan de soporte para `aicode.googleapis.com` (`google.gca.aicode.v1main`)
 
-Documento técnico basado en ingeniería inversa de `/Applications/Antigravity.app` v2.34.0 y v2.35.2 (`Contents/Resources/bin/language_server`, Go 1.28; 2.35.2 = CL `1029311855`) y pruebas contra las APIs reales de Google.
+Documento técnico basado en ingeniería inversa de `/Applications/Antigravity.app` v2.34.0, v2.35.2 y v2.37.0 (`Contents/Resources/bin/language_server`, Go 1.28; 2.35.2 = CL `1029311855`, 2.37.0 = CL `1033035865`) y pruebas contra las APIs reales de Google.
 
-## 1. Hallazgos del cliente oficial (`Antigravity.app` 2.34.0 / 2.35.2)
+## 1. Hallazgos del cliente oficial (`Antigravity.app` 2.34.0–2.37.0)
 
 Aunque el binario incluye descriptores `.proto` de servicios gRPC (`google.gca.aicode.v1main.PredictionService` y `ManagementService`), `CodeAssistClient` consume AICode por **HTTP JSON + SSE (`protojson`)**, igual que `daily-cloudcode-pa.googleapis.com`:
 

@@ -65,7 +65,7 @@ export function parseLoadCodeAssistPersonalConsumer(raw: unknown): {
 }
 
 export const USE_AICODE_MENDEL_FLAG = "use-aicode-mendel";
-// Antigravity.app (2.34.0–2.35.2) only routes generation to AICode when this
+// Antigravity.app (2.34.0–2.37.0) only routes generation to AICode when this
 // Mendel flag feeds SetUseAICodePredictionFlow; use-aicode-mendel only moves
 // ListExperiments to fetchConfig.
 export const INFERENCE_TRAFFIC_MIGRATION_FLAG = "enable-inference-traffic-migration";
