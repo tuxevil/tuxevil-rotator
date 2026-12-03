@@ -18,7 +18,6 @@ import {
   type TokenBucket,
   type TokenUsageData,
   type TokenUsageTiered,
-  MODEL_TIER_ACCESS,
   getModelPricing,
   QUOTA_USER_AGENT,
   ANTIGRAVITY_ENDPOINTS,
@@ -5068,11 +5067,6 @@ export class AccountRotator {
       ollamaModels: this.getOllamaModels(),
       codexModels: this.getCodexModels(),
       modelCatalogRevision: getModelCatalogRevision(this),
-      modelTierAccess: this.accounts.some((a) =>
-        hasCredential(a.config, "ollama"),
-      )
-        ? MODEL_TIER_ACCESS
-        : undefined,
       predictions: this.getPredictionSummary(),
     };
   }

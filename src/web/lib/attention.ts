@@ -287,26 +287,6 @@ export function buildAttention(
     });
   }
 
-  const freeTier = accounts.filter((a) => a.tier === "free" || a.tier === "unknown");
-  if (freeTier.length > 0 && overview.modelTierAccess) {
-    const entries = Object.entries(overview.modelTierAccess);
-    items.push({
-      id: "free-tier-models",
-      severity: "info",
-      title: "Free-tier model access",
-      detail: `${freeTier.length} account${freeTier.length === 1 ? " is" : "s are"} on the free tier (or not set). Only the models marked available answer on that tier; the rest return 403 "requires a subscription".`,
-      chips: [
-        ...entries
-          .filter(([, access]) => access === "free")
-          .map(([model]) => ({ label: model, tone: "ok" as const })),
-        ...entries
-          .filter(([, access]) => access !== "free")
-          .map(([model]) => ({ label: model, tone: "bad" as const })),
-      ],
-      actions: [],
-    });
-  }
-
   return items.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
 }
 
