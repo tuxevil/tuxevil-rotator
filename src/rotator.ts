@@ -286,6 +286,9 @@ function describeKickstartAuthFailure(status: number, upstreamModel: string, bod
   };
 }
 
+// Rank 3 in getTierRank (ultra 0, pro 1, plus 2, free 3); sticky-quota prefers it.
+const FREE_TIER_RANK = 3;
+
 export class AccountRotator {
   private accounts: AccountRuntime[] = [];
   // Per-model active account tracking
@@ -1729,6 +1732,7 @@ export class AccountRotator {
       }
     }
 
+    let sequentialFallback: AccountRuntime | null = null;
     const candidateIndices = sequentialOrder
       ? Array.from({ length: this.accounts.length }, (_, offset) =>
           excludeIdx >= 0
@@ -1765,7 +1769,13 @@ export class AccountRotator {
         tokenSnapshot.tokens < 1
       )
         continue;
-      if (sequentialOrder) return account;
+      if (sequentialOrder) {
+        // Free accounts first: the first available Free account wins; Pro/Plus
+        // are used only when no Free account can serve the pool.
+        if (this.getTierRank(account) === FREE_TIER_RANK) return account;
+        if (!sequentialFallback) sequentialFallback = account;
+        continue;
+      }
       const metrics = {
         priority,
         quota,
@@ -1791,6 +1801,7 @@ export class AccountRotator {
       }
     }
 
+    if (sequentialOrder) return sequentialFallback;
     return best;
   }
 
@@ -3689,7 +3700,7 @@ export class AccountRotator {
     if (tier === "ultra") return 0;
     if (tier === "pro") return 1;
     if (tier === "plus") return 2;
-    if (tier === "free") return 3;
+    if (tier === "free") return FREE_TIER_RANK;
     return 4;
   }
 

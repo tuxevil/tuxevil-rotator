@@ -1797,13 +1797,14 @@ describe("v2 routing and status", () => {
     assert.equal(rotator.modelState.get(model).activeAccountIndex, 0);
     assert.equal(rotator.modelState.get(model).stickyAccountIndex, 0);
 
-    // Only once A reaches 0% does sticky-quota advance sequentially to B (not C).
+    // Only once A reaches 0% does sticky-quota move the pin, and Free accounts go
+    // first: C (free) takes over before B (ultra) even though B comes earlier.
     rotator.accounts[0].quota[0].percentRemaining = 0;
     const nextAccount = await rotator.getActiveAccount(model);
-    assert.equal(nextAccount?.config.email, "b@example.com");
+    assert.equal(nextAccount?.config.email, "c@example.com");
     rotator.finishRequest(nextAccount, model);
-    assert.equal(rotator.modelState.get(model).activeAccountIndex, 1);
-    assert.equal(rotator.modelState.get(model).stickyAccountIndex, 1);
+    assert.equal(rotator.modelState.get(model).activeAccountIndex, 2);
+    assert.equal(rotator.modelState.get(model).stickyAccountIndex, 2);
   });
 
   it("serves every Antigravity model from one shared sticky-quota account", async () => {
