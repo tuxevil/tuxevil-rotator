@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## [4.6.2] - 2026-12-03
+
+### Fixed
+
+- **Pruned retired models & suppressed non-actionable dashboard alerts**: Automatically prune retired unowned models from `modelState` and `routingDiagnostics`, skip expired cooldowns/breakers when building diagnostics, and suppress `No account can serve <model>` critical attention alerts for retired models or providers intentionally turned off on the Models page (while keeping real operational outages visible).
+
+### Removed
+
+- **Obsolete Ollama free-tier attention banner**: Removed the `Free-tier model access` info banner from Overview attention and stopped emitting `modelTierAccess` from `getStatus()`, updating the static `MODEL_TIER_ACCESS` catalog entries to `"subscription"` now that Ollama Cloud no longer offers a free tier.
+
 ## [4.6.1] - 2026-12-03
 
 ### Fixed
