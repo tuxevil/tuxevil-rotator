@@ -2,6 +2,10 @@ import type { ServerResponse } from "node:http";
 
 // Matches Antigravity ccpahttp.New default stream idle timeout (600s).
 export const STREAM_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+// Rotator safety net: the Antigravity upstream must produce its first byte
+// within this window. Without it a stalled request can hold an account's
+// in-flight slot for the full 600s idle timeout (observed 300s+ stalls).
+export const FIRST_EVENT_TIMEOUT_MS = 90 * 1000;
 export const STREAM_BACKPRESSURE_TIMEOUT_MS = 30 * 1000;
 
 export class StreamIdleTimeoutError extends Error {
@@ -9,6 +13,26 @@ export class StreamIdleTimeoutError extends Error {
     super(`upstream stream idle timeout after ${Math.round(timeoutMs / 1000)}s`);
     this.name = "StreamIdleTimeoutError";
   }
+}
+
+/**
+ * Timeout for the next stream event. Before the first byte a shorter
+ * first-event timeout bounds a stalled upstream; afterwards the full idle
+ * timeout applies between events.
+ */
+export function resolveStreamTimeoutMs(
+  firstByteSeen: boolean,
+  firstEventTimeoutMs?: number,
+  idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
+): number {
+  if (
+    !firstByteSeen &&
+    firstEventTimeoutMs !== undefined &&
+    firstEventTimeoutMs > 0
+  ) {
+    return Math.min(firstEventTimeoutMs, idleTimeoutMs);
+  }
+  return idleTimeoutMs;
 }
 
 /** Resettable guard used to release upstream streams that stop producing data. */
