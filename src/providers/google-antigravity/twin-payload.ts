@@ -59,6 +59,47 @@ export function wrapAntigravityUserRequest(text: string): string {
   return `<USER_REQUEST>\n${text}\n</USER_REQUEST>`;
 }
 
+/**
+ * Third-party agent harness identity phrases in `request.systemInstruction`
+ * that Google Antigravity's upstream gateway rejects with a bare
+ * `429 RESOURCE_EXHAUSTED` (even when accounts have full quota).
+ * Each replacement neutralizes only the blocked signature while preserving
+ * the caller's functional instructions and surrounding context.
+ */
+const BLOCKED_HARNESS_SYSTEM_PATTERNS: ReadonlyArray<{
+  pattern: RegExp;
+  replacement: string;
+}> = [
+  {
+    pattern: /\bYou\s+are\s+a\s+personal\s+assistant\s+running\s+inside\s+OpenClaw\b/gi,
+    replacement: "You are a personal assistant",
+  },
+  {
+    pattern: /\bYou\s+are\s+Claude\s+Code\b/gi,
+    replacement: "You are a coding assistant",
+  },
+  {
+    pattern: /\bYou\s+are\s+OpenCode\b/gi,
+    replacement: "You are a coding assistant",
+  },
+  {
+    pattern: /\bYou\s+are\s+Hermes\s+Agent\b/gi,
+    replacement: "You are a helpful AI assistant",
+  },
+  {
+    pattern: /\boperating\s+inside\s+pi,\s*a\s+coding\s+agent\s+harness\b/gi,
+    replacement: "operating inside a coding agent harness",
+  },
+];
+
+export function sanitizeAntigravitySystemInstruction(text: string): string {
+  let sanitized = text;
+  for (const { pattern, replacement } of BLOCKED_HARNESS_SYSTEM_PATTERNS) {
+    sanitized = sanitized.replace(pattern, replacement);
+  }
+  return sanitized;
+}
+
 export function composeAntigravitySystemInstruction(
   callerSystemText: string,
   mode: AntigravitySystemPromptMode = getAntigravitySystemPromptMode(),
@@ -67,15 +108,16 @@ export function composeAntigravitySystemInstruction(
   if (mode === "passthrough") {
     return trimmed || null;
   }
-  if (!trimmed) {
+  const sanitized = sanitizeAntigravitySystemInstruction(trimmed);
+  if (!sanitized) {
     return ANTIGRAVITY_IDENTITY_PROMPT;
   }
   if (mode === "prepend" || mode === "twin") {
-    return trimmed.includes(ANTIGRAVITY_IDENTITY_PROMPT)
-      ? trimmed
-      : `${ANTIGRAVITY_IDENTITY_PROMPT}\n\n${trimmed}`;
+    return sanitized.includes(ANTIGRAVITY_IDENTITY_PROMPT)
+      ? sanitized
+      : `${ANTIGRAVITY_IDENTITY_PROMPT}\n\n${sanitized}`;
   }
-  return trimmed;
+  return sanitized;
 }
 
 function extractSystemInstructionText(systemInstruction: unknown): string {

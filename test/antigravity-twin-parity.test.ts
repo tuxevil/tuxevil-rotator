@@ -9,6 +9,7 @@ import {
 	computeAntigravitySessionId,
 	composeAntigravitySystemInstruction,
 	openAIToAntigravityBody,
+	sanitizeAntigravitySystemInstruction,
 	wrapAntigravityUserRequest,
 } from "../src/providers/google-antigravity/translators.js";
 import {
@@ -787,6 +788,82 @@ describe("Antigravity IDE/CLI twin parity", () => {
 		} finally {
 			await stopServer(primary.server);
 			await stopServer(backup.server);
+		}
+	});
+
+	it("sanitizes third-party harness preambles in systemInstruction while preserving instructions and passthrough mode", async () => {
+		const cases: Array<[string, string]> = [
+			[
+				"<!-- openclaw:attempt:STABLE -->\nYou are a personal assistant running inside OpenClaw.\nKeep workspace notes in /root/.openclaw.",
+				"<!-- openclaw:attempt:STABLE -->\nYou are a personal assistant.\nKeep workspace notes in /root/.openclaw.",
+			],
+			[
+				"you are a personal assistant running inside openclaw.",
+				"You are a personal assistant.",
+			],
+			[
+				"You are Claude Code, Anthropic's official CLI for Claude.",
+				"You are a coding assistant, Anthropic's official CLI for Claude.",
+			],
+			[
+				"You are OpenCode, the best coding agent on the planet.",
+				"You are a coding assistant, the best coding agent on the planet.",
+			],
+			[
+				"You are Hermes Agent, an AI assistant built by Nous Research.",
+				"You are a helpful AI assistant, an AI assistant built by Nous Research.",
+			],
+			[
+				"You are an expert coding assistant operating inside pi, a coding agent harness.",
+				"You are an expert coding assistant operating inside a coding agent harness.",
+			],
+		];
+
+		for (const [input, expected] of cases) {
+			const sanitized = sanitizeAntigravitySystemInstruction(input);
+			assert.equal(sanitized, expected);
+			// Idempotent across repeated calls (openAIToAntigravityBody -> forwardRequest)
+			assert.equal(sanitizeAntigravitySystemInstruction(sanitized), expected);
+			assert.equal(
+				composeAntigravitySystemInstruction(input, "twin"),
+				`${ANTIGRAVITY_IDENTITY_PROMPT}\n\n${expected}`,
+			);
+			assert.equal(composeAntigravitySystemInstruction(input, "default-identity"), expected);
+			assert.equal(composeAntigravitySystemInstruction(input, "passthrough"), input);
+		}
+
+		// Verify end-to-end wire payload via openAIToAntigravityBody + forwardRequest
+		const { server, url, captures } = await startCaptureServer(() => ({
+			status: 200,
+			headers: { "Content-Type": "text/event-stream" },
+			body: 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}}\n\n',
+		}));
+		endpointOverrides.splice(0, endpointOverrides.length, url);
+
+		try {
+			const translated = openAIToAntigravityBody({
+				model: "gemini-4-hydrogen-medium",
+				messages: [
+					{
+						role: "system",
+						content:
+							"<!-- openclaw:attempt:STABLE -->\nYou are a personal assistant running inside OpenClaw.\n## Execution Bias\nAct now.",
+					},
+					{ role: "user", content: "Reply ok" },
+				],
+			});
+			await forwardRequest(createTwinAccount(), translated, {}, undefined, { apiRetry: false });
+			assert.equal(captures.length, 1);
+			const wire = JSON.parse(captures[0].body) as {
+				request?: { systemInstruction?: { parts?: Array<{ text?: string }> } };
+			};
+			const sysText = wire.request?.systemInstruction?.parts?.[0]?.text ?? "";
+			assert.ok(sysText.startsWith(ANTIGRAVITY_IDENTITY_PROMPT));
+			assert.equal(sysText.includes("running inside OpenClaw"), false);
+			assert.ok(sysText.includes("You are a personal assistant."));
+			assert.ok(sysText.includes("## Execution Bias\nAct now."));
+		} finally {
+			await stopServer(server);
 		}
 	});
 });

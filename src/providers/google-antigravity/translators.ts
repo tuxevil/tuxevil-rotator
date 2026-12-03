@@ -9,6 +9,7 @@ import {
   computeAntigravityRequestId,
   computeAntigravitySessionId,
   getAntigravitySystemPromptMode,
+  sanitizeAntigravitySystemInstruction,
   wrapAntigravityUserRequest,
   type AntigravitySystemPromptMode,
 } from "./twin-payload.js";
@@ -1506,6 +1507,7 @@ export {
   computeAntigravityRequestId,
   computeAntigravitySessionId,
   getAntigravitySystemPromptMode,
+  sanitizeAntigravitySystemInstruction,
   wrapAntigravityUserRequest,
   type AntigravitySystemPromptMode,
 };
