@@ -28,6 +28,7 @@ const { buildModelCatalogResponse } = await import("../src/dashboard.js");
 const { buildOverview } = await import("../src/dashboard-live.js");
 const { dynamicCatalog } = await import("../src/providers/google-antigravity/dynamic-catalog.js");
 const { buildModelRows, canServeProvider, filterModelRows, summarizeProviders } = await import("../src/web/lib/models.js");
+const { buildAttention } = await import("../src/web/lib/attention.js");
 const { buildPools } = await import("../src/web/lib/pools.js");
 const { getAccountIdentity } = await import("../src/account-identity.js");
 
@@ -397,6 +398,59 @@ describe("provider health from the real catalog and routing snapshot", () => {
       assert.deepEqual(rotator.getAutoRoutingCandidateStatus("new-ollama-model", "ollama"), candidate);
       assert.deepEqual(runtime.quota.map(q => q.percentRemaining), [80, 50]);
     }
+  });
+
+  it("prunes retired unowned models from modelState/routingDiagnostics and suppresses turned-off provider alerts", () => {
+    const rotator = makeRotator([mixedAccount], {
+      disabledProviders: ["ollama"],
+    });
+    const [runtime] = runtimeAccounts(rotator);
+    const accountId = getAccountIdentity(runtime);
+    runtime.quota = [
+      quota("gemini", "google-antigravity", 80),
+      quota("session", "ollama", 100),
+      quota("monthly", "ollama", 100),
+    ];
+
+    // Simulate a previously advertised model that Google later retired from every account's catalog.
+    dynamicCatalog.updateFromEndpointResponse(
+      {
+        models: {
+          "claude-opus-4-6-thinking": { displayName: "Claude Opus 4.6", quotaInfo: { remainingFraction: 1 } },
+          "gemini-4-hydrogen-medium": { displayName: "Gemini 4 Hydrogen", quotaInfo: { remainingFraction: 1 } },
+        },
+      },
+      accountId,
+    );
+    const modelState = (rotator as unknown as {
+      modelState: Map<string, { activeAccountIndex: number; quotaAtRotationStart: number; requestsOnActiveAccount: number }>;
+    }).modelState;
+    modelState.set("claude-opus-4-6-thinking", { activeAccountIndex: 0, quotaAtRotationStart: 100, requestsOnActiveAccount: 0 });
+    modelState.set("gemini-4-hydrogen-medium", { activeAccountIndex: 0, quotaAtRotationStart: 80, requestsOnActiveAccount: 0 });
+
+    // Next catalog refresh removes claude-opus-4-6-thinking from the account; it also had an expired cooldown.
+    dynamicCatalog.updateFromEndpointResponse(
+      {
+        models: {
+          "gemini-4-hydrogen-medium": { displayName: "Gemini 4 Hydrogen", quotaInfo: { remainingFraction: 1 } },
+        },
+      },
+      accountId,
+    );
+    runtime.cooldownsByModel["claude-opus-4-6-thinking"] = Date.now() - 60_000;
+
+    const now = Date.now();
+    const status = rotator.getStatus();
+    assert.equal(modelState.has("claude-opus-4-6-thinking"), false, "retired unowned model must be pruned from modelState");
+    assert.equal(status.routingDiagnostics["claude-opus-4-6-thinking"], undefined, "retired unowned model must not appear in routingDiagnostics");
+    assert.ok(status.routingDiagnostics["gemini-4-hydrogen-medium"], "owned model must remain in routingDiagnostics");
+    assert.equal(status.routingDiagnostics.session.selectedEmail, null, "turned-off Ollama session pool must have no selected account");
+    assert.equal(status.routingDiagnostics.monthly.selectedEmail, null, "turned-off Ollama monthly pool must have no selected account");
+
+    const overview = buildOverview(status, now, { database: false });
+    const attention = buildAttention(overview, now);
+    const unroutableIds = attention.filter((item) => item.id.startsWith("unroutable:")).map((item) => item.id);
+    assert.deepEqual(unroutableIds, []);
   });
 
 });
