@@ -249,7 +249,9 @@ import {
 } from "./audio-transcription.js";
 import { applyConfigDefaults } from "./account-store.js";
 import {
+  BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS,
   classifyRateLimitReason,
+  hasQuotaResetSignal,
   hasTransientBackendOverloadMarker,
   isAntigravityRetryableError,
   isModelCapacityExhaustedError,
@@ -434,6 +436,13 @@ export type UpstreamAction =
       kind: "rate-limited";
       cooldownMs: number;
       providerResourceExhausted: boolean;
+      /**
+       * A bare `RESOURCE_EXHAUSTED` with no reset information: a transient
+       * per-minute rate limit rather than a real quota exhaustion. The account
+       * still gets a (short) cooldown and rotates, but its real quota display
+       * must not be zeroed.
+       */
+      transientRateLimit?: boolean;
       errorText: string;
       endpoint: string;
     }
@@ -484,19 +493,28 @@ export async function classifyUpstreamResponse(
     }
     const rateLimitReason = classifyRateLimitReason(errorText, response.status);
     const providerResourceExhausted = rateLimitReason === "quota-exhausted";
-    const cooldownMs = providerResourceExhausted
-      ? providerId === DEFAULT_PROVIDER || providerId === "openai-codex"
-        ? parseRetryAfterMs(
-            errorText,
-            response.headers,
-            RESOURCE_EXHAUSTED_FALLBACK_MS,
-          )
-        : RESOURCE_EXHAUSTED_FALLBACK_MS
-      : capCooldown(parseRetryAfterMs(errorText, response.headers));
+    // A bare `RESOURCE_EXHAUSTED` (no reset delay/timestamp, no hard quota
+    // marker) is a transient per-minute limit, not an exhausted account quota.
+    // Applying the 30-minute fallback to it drains the whole pool.
+    const transientRateLimit =
+      providerResourceExhausted &&
+      !hasQuotaResetSignal(errorText, response.headers);
+    const cooldownMs = transientRateLimit
+      ? BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS
+      : providerResourceExhausted
+        ? providerId === DEFAULT_PROVIDER || providerId === "openai-codex"
+          ? parseRetryAfterMs(
+              errorText,
+              response.headers,
+              RESOURCE_EXHAUSTED_FALLBACK_MS,
+            )
+          : RESOURCE_EXHAUSTED_FALLBACK_MS
+        : capCooldown(parseRetryAfterMs(errorText, response.headers));
     return {
       kind: "rate-limited",
       cooldownMs,
       providerResourceExhausted,
+      transientRateLimit,
       errorText,
       endpoint,
     };
@@ -793,6 +811,7 @@ async function handleUpstreamAccountAction(
       model,
       action.cooldownMs,
       action.errorText.slice(0, 300),
+      { zeroQuotaDisplay: !action.transientRateLimit },
     );
     rotator.recordProvider429(
       account,

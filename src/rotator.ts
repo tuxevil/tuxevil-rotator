@@ -3759,6 +3759,7 @@ export class AccountRotator {
     model: string | undefined,
     cooldownMs: number,
     errorText?: string,
+    options?: { zeroQuotaDisplay?: boolean },
   ): void {
     const now = Date.now();
     const modelKey = model
@@ -3770,9 +3771,14 @@ export class AccountRotator {
     account.cooldownsByModel[modelKey] = now + cooldownMs;
     account.quotaExhaustedAt = now;
 
+    // A transient rate limit still cools the account down, but it must not
+    // overwrite the real quota reading: the pool is not exhausted, the request
+    // was merely throttled. Keep the dashboard honest.
+    const zeroQuotaDisplay = options?.zeroQuotaDisplay ?? true;
+
     // Keep the dashboard aligned with provider truth. The quota endpoint can
     // report an untouched 100% pool while generation has already exhausted it.
-    if (modelKey !== "__default__" && cooldownMs > 0) {
+    if (modelKey !== "__default__" && cooldownMs > 0 && zeroQuotaDisplay) {
       const quota = account.quota.find(
         (candidate) =>
           candidate.modelKey === modelKey &&
