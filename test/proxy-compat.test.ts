@@ -27,6 +27,7 @@ import type { AccountRotator } from "../src/rotator.js";
 import { logger } from "../src/logger.js";
 import { OPENCODE_ZEN_RESPONSES_URL } from "../src/providers/opencode-zen/catalog.js";
 import { setAntigravityModelsForTest } from "./fixtures/antigravity-catalog.js";
+import { BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS } from "../src/rate-limit-parser.js";
 
 type Capture = {
 	url: string;
@@ -394,7 +395,29 @@ describe("classifyUpstreamResponse", () => {
 		assert.equal(action.kind, "rate-limited");
 		if (action.kind === "rate-limited") {
 			assert.equal(action.providerResourceExhausted, true);
+			assert.equal(action.transientRateLimit, false);
 			assert.equal(action.cooldownMs, 1_800_000);
+		}
+	});
+
+	it("uses a short cooldown for a bare RESOURCE_EXHAUSTED without reset info", async () => {
+		const action = await classifyUpstreamResponse(
+			response(
+				429,
+				`{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`,
+			),
+			"https://api.example.com",
+			fakeAccount,
+			"gemini-4-hydrogen-medium",
+			fakeModelKey,
+			"google-antigravity",
+		);
+		assert.equal(action.kind, "rate-limited");
+		if (action.kind === "rate-limited") {
+			assert.equal(action.providerResourceExhausted, true);
+			assert.equal(action.transientRateLimit, true);
+			assert.equal(action.cooldownMs, BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS);
+			assert.ok(action.cooldownMs < 1_800_000);
 		}
 	});
 

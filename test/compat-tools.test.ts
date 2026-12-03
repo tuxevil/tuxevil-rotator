@@ -6,7 +6,11 @@ import {
 	parseAntigravitySse,
 	type OpenAIChatCompletionRequest,
 } from "../src/compat.js";
-import { cacheThoughtSignature, thoughtSignatureCache } from "../src/compat/cache.js";
+import {
+	cacheThoughtSignature,
+	getCachedThoughtSignature,
+	thoughtSignatureCache,
+} from "../src/compat/cache.js";
 import { validateMessages } from "../src/providers/google-antigravity/translators.js";
 import { ANTIGRAVITY_IDENTITY_PROMPT } from "../src/types.js";
 
@@ -620,6 +624,118 @@ data: [DONE]
 		} finally {
 			thoughtSignatureCache.delete(callId);
 		}
+	});
+
+	it("matches cached thoughtSignature when clients strip or rewrite underscores in tool_call_id", () => {
+		const emittedId = "call_mx7tllug_0";
+		const sanitizedId = "callmx7tllug0";
+		const hyphenatedId = "call-mx7tllug-0";
+		cacheThoughtSignature(emittedId, "SG_OPENCLAW_SIGNATURE");
+		try {
+			for (const clientId of [sanitizedId, hyphenatedId]) {
+				const result = openAIToAntigravityBody({
+					model: "gemini-4-hydrogen-medium",
+					messages: [
+						{ role: "user", content: "Read the script" },
+						{
+							role: "assistant",
+							content: null,
+							tool_calls: [
+								{
+									id: clientId,
+									type: "function",
+									function: { name: "read", arguments: '{"path":"GUION-v1.md"}' },
+								},
+							],
+						},
+						{
+							role: "tool",
+							tool_call_id: clientId,
+							content: "line 1\n".repeat(300) + "FINAL_MARKER_LINE_229",
+						},
+					],
+				});
+				const serialized = JSON.stringify((result.request as any).contents);
+				assert.ok(
+					serialized.includes(`"thoughtSignature":"SG_OPENCLAW_SIGNATURE"`),
+					`sanitized id ${clientId} must recover cached thoughtSignature`,
+				);
+				assert.ok(
+					serialized.includes(`"functionResponse":{"id":"${clientId}","name":"read"`),
+					`sanitized id ${clientId} must stay on native functionResponse path`,
+				);
+				assert.ok(
+					serialized.includes("FINAL_MARKER_LINE_229"),
+					"full tool output must be preserved",
+				);
+				assert.ok(
+					!serialized.includes("Context: The assistant used tools"),
+					"must not fall back to text summary when normalized signature hits cache",
+				);
+			}
+		} finally {
+			thoughtSignatureCache.delete(emittedId);
+		}
+		assert.strictEqual(
+			getCachedThoughtSignature(sanitizedId),
+			undefined,
+			"deleting original cache key must invalidate normalized alias lookup",
+		);
+	});
+
+	it("preserves full tool output, tool names/args, and tool images in missing-signature fallback", () => {
+		const callId = "call_uncached_long_output_0";
+		thoughtSignatureCache.delete(callId);
+		const longDocument = `${"A".repeat(1200)}\nMIDDLE_SECTION\n${"B".repeat(17000)}\nEND_OF_GUION_LINE_229`;
+		const pngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK9sAAAAASUVORK5CYII=";
+		const result = openAIToAntigravityBody({
+			model: "gemini-4-hydrogen-medium",
+			messages: [
+				{ role: "user", content: "Read GUION-v1.md and check the screenshot" },
+				{
+					role: "assistant",
+					content: "Checking the file now.",
+					tool_calls: [
+						{
+							id: callId,
+							type: "function",
+							function: { name: "read", arguments: '{"path":"GUION-v1.md"}' },
+						},
+					],
+				},
+				{
+					role: "tool",
+					tool_call_id: callId,
+					content: [
+						{ type: "text", text: longDocument },
+						{ type: "image_url", image_url: { url: pngDataUrl } },
+					] as any,
+				},
+			],
+		});
+		const contents = (result.request as any).contents;
+		const summaryPart = contents
+			.flatMap((content: any) => content.parts)
+			.find((part: any) => typeof part?.text === "string" && part.text.includes("Context: The assistant used tools"));
+		assert.ok(summaryPart, "fallback summary text part must exist");
+		assert.ok(summaryPart.text.includes("Context: The assistant used tools (read)"));
+		assert.ok(
+			summaryPart.text.includes('read({"path":"GUION-v1.md"})'),
+			"fallback must include resolved tool name and arguments instead of anonymous tool:",
+		);
+		assert.ok(
+			summaryPart.text.includes("END_OF_GUION_LINE_229"),
+			"fallback must not truncate tool results to 500 characters",
+		);
+		const serialized = JSON.stringify(contents);
+		assert.ok(
+			serialized.includes("Checking the file now."),
+			"fallback must preserve assistant text preceding the tool call",
+		);
+		assert.ok(
+			serialized.includes('"mimeType":"image/png"'),
+			"fallback must preserve tool result inlineData images",
+		);
 	});
 
 	it("collapses anyOf/oneOf/allOf to first variant for Claude model schemas", () => {

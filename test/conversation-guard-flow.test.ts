@@ -197,6 +197,22 @@ describe("conversation guard in withRotation", () => {
 		assert.equal(outcome.ok, true, "a new fingerprint has no link and is admitted");
 	});
 
+	it("keeps the conversation on its account on MODEL_CAPACITY_EXHAUSTED", async () => {
+		setAntigravityModelsForTest(["gemini-4-neon-high"]);
+		await upstream(
+			503,
+			JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: "No capacity available for model", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "MODEL_CAPACITY_EXHAUSTED" }] } }),
+		);
+		const { rotator, calls, links, serveAccount } = makeRotator([makeAccount("a@example.com"), makeAccount("b@example.com")]);
+		serveAccount(0);
+
+		const outcome = await run(rotator, "fp-capacity");
+
+		assert.equal(outcome.ok, false);
+		assert.equal(calls.rotateToNext, 0, "capacity errors must not replay the history on another account");
+		assert.equal(links["fp-capacity"], "a@example.com");
+	});
+
 	it("keeps the old path for requests without a fingerprint", async () => {
 		setAntigravityModelsForTest(["gemini-4-neon-high"]);
 		await upstream(429, RESOURCE_EXHAUSTED_BODY);

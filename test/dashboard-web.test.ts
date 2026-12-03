@@ -351,6 +351,104 @@ describe("attention items", () => {
     assert.deepEqual(item.actions, [{ kind: "open-account", email: "a@x.dev" }]);
     assert.equal(actionableCount(items), 1);
   });
+
+  it("suppresses unroutable alerts for turned-off providers and retired unowned models while keeping real outages", () => {
+    const diagAccount = (
+      email: string,
+      rejectedReason: DashboardOverview["routingDiagnostics"][string]["accounts"][number]["rejectedReason"],
+      rejectedDetail: string | null,
+    ) => ({
+      email,
+      label: email,
+      status: "ready" as const,
+      score: null,
+      timerPriority: null,
+      quota: null,
+      tier: "pro" as const,
+      healthScore: 100,
+      healthBreakdown: { score: 100, quotaComponent: 100, errorPenalty: 0, cooldownPenalty: 0, availabilityPenalty: 0 },
+      distance: null,
+      tokenBucket: { enabled: true, tokens: 10, capacity: 10, nextRefillAt: null },
+      rejectedReason,
+      rejectedDetail,
+    });
+
+    const items = buildAttention(
+      overview({
+        accounts: [account("a@x.dev"), account("b@x.dev")],
+        routingDiagnostics: {
+          session: {
+            modelKey: "session",
+            policy: "tier-first",
+            selectedEmail: null,
+            reason: "No routable account is available for this model. 1 account: Ollama Cloud is turned off on the Models page; 1 account: account has no ollama credential for this provider pool.",
+            availableCandidates: 0,
+            rejectedCandidates: 2,
+            accounts: [
+              diagAccount("a@x.dev", "provider-ineligible", "Ollama Cloud is turned off on the Models page"),
+              diagAccount("b@x.dev", "provider-ineligible", "account has no ollama credential for this provider pool"),
+            ],
+          },
+          monthly: {
+            modelKey: "monthly",
+            policy: "tier-first",
+            selectedEmail: null,
+            reason: "No routable account is available for this model. 1 account: Ollama Cloud is turned off for this account; 1 account: account has no ollama credential for this provider pool.",
+            availableCandidates: 0,
+            rejectedCandidates: 2,
+            accounts: [
+              diagAccount("a@x.dev", "provider-ineligible", "Ollama Cloud is turned off for this account"),
+              diagAccount("b@x.dev", "provider-ineligible", "account has no ollama credential for this provider pool"),
+            ],
+          },
+          "claude-opus-4-6-thinking": {
+            modelKey: "claude-opus-4-6-thinking",
+            policy: "tier-first",
+            selectedEmail: null,
+            reason: "No routable account is available for this model. 2 accounts: account does not own this provider model.",
+            availableCandidates: 0,
+            rejectedCandidates: 2,
+            accounts: [
+              diagAccount("a@x.dev", "provider-ineligible", "account does not own this provider model"),
+              diagAccount("b@x.dev", "provider-ineligible", "account does not own this provider model"),
+            ],
+          },
+          gemini: {
+            modelKey: "gemini",
+            policy: "tier-first",
+            selectedEmail: null,
+            reason: "No routable account is available for this model. 2 accounts: quota is 0%.",
+            availableCandidates: 0,
+            rejectedCandidates: 2,
+            accounts: [
+              diagAccount("a@x.dev", "quota-zero", "quota is 0%"),
+              diagAccount("b@x.dev", "quota-zero", "quota is 0%"),
+            ],
+          },
+          "openai-codex": {
+            modelKey: "openai-codex",
+            policy: "tier-first",
+            selectedEmail: null,
+            reason: "No routable account is available for this model. 1 account: openai-codex credential is invalid; re-authentication required; 1 account: account has no openai-codex credential for this provider pool.",
+            availableCandidates: 0,
+            rejectedCandidates: 2,
+            accounts: [
+              diagAccount("a@x.dev", "provider-ineligible", "openai-codex credential is invalid; re-authentication required"),
+              diagAccount("b@x.dev", "provider-ineligible", "account has no openai-codex credential for this provider pool"),
+            ],
+          },
+        },
+      }),
+      NOW,
+    );
+
+    const ids = items.map((i) => i.id);
+    assert.ok(!ids.includes("unroutable:session"), "globally turned-off provider pool must not alert");
+    assert.ok(!ids.includes("unroutable:monthly"), "per-account turned-off provider pool must not alert");
+    assert.ok(!ids.includes("unroutable:claude-opus-4-6-thinking"), "retired unowned model must not alert");
+    assert.ok(ids.includes("unroutable:gemini"), "quota-zero outage must still alert");
+    assert.ok(ids.includes("unroutable:openai-codex"), "invalid credential outage must still alert");
+  });
 });
 
 describe("token chart math", () => {

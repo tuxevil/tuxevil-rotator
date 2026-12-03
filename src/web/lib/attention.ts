@@ -1,6 +1,6 @@
 // Operator action items, each with the action that resolves it.
 
-import type { DashboardOverview } from "../../dashboard-types.js";
+import type { DashboardOverview, DashboardRoutingDiagnostics } from "../../dashboard-types.js";
 import { errorHint, type Tone } from "./status.js";
 
 export type AttentionAction =
@@ -46,6 +46,65 @@ export const SEVERITY_TONE: Record<AttentionSeverity, Tone> = {
 
 function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function isProviderTurnedOffGlobally(detail: string | null | undefined): boolean {
+  return typeof detail === "string" && detail.endsWith(" is turned off on the Models page");
+}
+
+function isProviderTurnedOffForAccount(detail: string | null | undefined): boolean {
+  return typeof detail === "string" && detail.endsWith(" is turned off for this account");
+}
+
+function isRetiredUnownedDetail(detail: string | null | undefined): boolean {
+  return detail === "account does not own this provider model";
+}
+
+function isMissingProviderCredentialDetail(detail: string | null | undefined): boolean {
+  return typeof detail === "string" && /^account has no .+ credential for this provider pool$/.test(detail);
+}
+
+/**
+ * Suppress "No account can serve <model>" noise when a pool/model is unavailable
+ * solely because the operator turned off its provider or no account owns a retired
+ * provider model. Real operational failures (quota exhaustion, cooldowns, invalid
+ * credentials, daily stops, etc.) continue to surface as critical alerts.
+ */
+function isNonActionableUnroutable(diag: DashboardRoutingDiagnostics): boolean {
+  const entries = diag.accounts ?? [];
+  if (entries.length === 0) return false;
+
+  if (
+    entries.some(
+      (entry) =>
+        entry.rejectedReason === "provider-ineligible" &&
+        isProviderTurnedOffGlobally(entry.rejectedDetail),
+    )
+  ) {
+    return true;
+  }
+
+  let sawIntentionalOrRetired = false;
+  for (const entry of entries) {
+    if (entry.rejectedReason === "disabled" || entry.rejectedReason === "flagged") {
+      continue;
+    }
+    if (entry.rejectedReason !== "provider-ineligible") {
+      return false;
+    }
+    if (
+      isProviderTurnedOffForAccount(entry.rejectedDetail) ||
+      isRetiredUnownedDetail(entry.rejectedDetail)
+    ) {
+      sawIntentionalOrRetired = true;
+      continue;
+    }
+    if (isMissingProviderCredentialDetail(entry.rejectedDetail)) {
+      continue;
+    }
+    return false;
+  }
+  return sawIntentionalOrRetired;
 }
 
 export function buildAttention(
@@ -116,7 +175,14 @@ export function buildAttention(
 
   // A pause already explains why nothing routes; per-model items would be noise.
   for (const [model, diag] of Object.entries(paused ? {} : routingDiagnostics)) {
-    if (diag.selectedEmail || breakerModels.has(model) || model === "__default__") continue;
+    if (
+      diag.selectedEmail ||
+      breakerModels.has(model) ||
+      model === "__default__" ||
+      isNonActionableUnroutable(diag)
+    ) {
+      continue;
+    }
     items.push({
       id: `unroutable:${model}`,
       severity: "critical",

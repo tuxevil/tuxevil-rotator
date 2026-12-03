@@ -1,6 +1,14 @@
 export type RateLimitReason = "rate-limit" | "quota-exhausted" | "model-capacity" | "server-error" | "unknown";
 
 export const RESOURCE_EXHAUSTED_FALLBACK_MS = 30 * 60 * 1000;
+/**
+ * Cooldown for a bare upstream `RESOURCE_EXHAUSTED` that carries no reset
+ * information. Such a 429 is normally a transient per-minute rate limit (or a
+ * request that is too large for the model's per-minute budget), not an account
+ * quota exhaustion. Using the 30-minute fallback would knock healthy accounts
+ * out of rotation and drain the whole pool.
+ */
+export const BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS = 60_000;
 // Matches Antigravity utils.classifyGenAIAPIErrorWithMode & classifyRateLimitExceededRetry (240s)
 // and model_api/common/continuation.canResumeOnError (60s).
 export const MAX_ANTIGRAVITY_RETRY_DELAY_MS = 240_000;
@@ -114,6 +122,38 @@ export function isHardQuotaExhaustedMessage(errorText: string): boolean {
 		lower.includes("daily") ||
 		lower.includes("billing account") ||
 		lower.includes("individual quota reached")
+	);
+}
+
+/**
+ * True when an upstream error carries evidence of a real account quota
+ * exhaustion: a parseable reset delay/timestamp, a hard quota marker, or a
+ * non-retryable quota reason. A bare `RESOURCE_EXHAUSTED` without any of these
+ * is a transient rate limit and must not receive the 30-minute fallback.
+ */
+export function hasQuotaResetSignal(
+	errorText: string,
+	headers: Headers = new Headers(),
+): boolean {
+	if (extractRetryDelayMs(errorText, headers) !== null) return true;
+	if (isHardQuotaExhaustedMessage(errorText)) return true;
+	const parsed = parseErrorJsonDetails(errorText);
+	if (
+		parsed.reasons.some((reason) =>
+			ANTIGRAVITY_NON_RETRYABLE_REASONS.has(reason.toUpperCase()),
+		)
+	) {
+		return true;
+	}
+	const lower = errorText.toLowerCase();
+	return (
+		lower.includes("quota_exhausted") ||
+		lower.includes("quota exceeded") ||
+		lower.includes("quotaresetdelay") ||
+		lower.includes("quotaresettimestamp") ||
+		lower.includes("daily limit") ||
+		lower.includes("usage_limit_reached") ||
+		lower.includes("usage limit reached")
 	);
 }
 

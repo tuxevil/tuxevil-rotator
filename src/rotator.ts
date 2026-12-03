@@ -3901,6 +3901,7 @@ export class AccountRotator {
     model: string | undefined,
     cooldownMs: number,
     errorText?: string,
+    options?: { zeroQuotaDisplay?: boolean },
   ): void {
     const now = Date.now();
     const modelKey = model
@@ -3912,9 +3913,14 @@ export class AccountRotator {
     account.cooldownsByModel[modelKey] = now + cooldownMs;
     account.quotaExhaustedAt = now;
 
+    // A transient rate limit still cools the account down, but it must not
+    // overwrite the real quota reading: the pool is not exhausted, the request
+    // was merely throttled. Keep the dashboard honest.
+    const zeroQuotaDisplay = options?.zeroQuotaDisplay ?? true;
+
     // Keep the dashboard aligned with provider truth. The quota endpoint can
     // report an untouched 100% pool while generation has already exhausted it.
-    if (modelKey !== "__default__" && cooldownMs > 0) {
+    if (modelKey !== "__default__" && cooldownMs > 0 && zeroQuotaDisplay) {
       const quota = account.quota.find(
         (candidate) =>
           candidate.modelKey === modelKey &&
@@ -5009,6 +5015,30 @@ export class AccountRotator {
     return Math.max(1000, Math.min(...retryTimes) - now);
   }
 
+  private isRetiredUnownedModel(modelKey: string, now: number): boolean {
+    if (this.accounts.length === 0) return false;
+    if (!dynamicCatalog.hasOwnershipForModel(modelKey)) return false;
+    if (
+      this.accounts.some((account) =>
+        dynamicCatalog.hasModelForAccount(getAccountIdentity(account), modelKey),
+      )
+    ) {
+      return false;
+    }
+    if ((this.modelBreakers[modelKey] ?? 0) > now) return false;
+    for (const [key, until] of Object.entries(this.projectModelBreakers)) {
+      if (until > now && key.split("::")[1] === modelKey) return false;
+    }
+    for (const account of this.accounts) {
+      if ((account.cooldownsByModel[modelKey] ?? 0) > now) return false;
+      if ((account.inFlightByModel[modelKey] ?? 0) > 0) return false;
+      if (account.quota.some((quota) => quota.modelKey === modelKey)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   getStatus(): StatusResponse {
     const now = Date.now();
     this.refreshHealthScores();
@@ -5081,16 +5111,32 @@ export class AccountRotator {
 
     const routingHealth = this.getRoutingHealth(now, accounts);
     const knownModels = new Set<string>();
-    for (const model of this.modelState.keys()) knownModels.add(model);
-    for (const model of Object.keys(this.modelBreakers)) knownModels.add(model);
-    for (const key of Object.keys(this.projectModelBreakers)) {
+    let prunedStaleModelState = false;
+    for (const model of [...this.modelState.keys()]) {
+      if (this.isRetiredUnownedModel(model, now)) {
+        this.modelState.delete(model);
+        prunedStaleModelState = true;
+        continue;
+      }
+      knownModels.add(model);
+    }
+    if (prunedStaleModelState) {
+      this.scheduleStateSave();
+    }
+    for (const [model, until] of Object.entries(this.modelBreakers)) {
+      if (until > now) knownModels.add(model);
+    }
+    for (const [key, until] of Object.entries(this.projectModelBreakers)) {
+      if (until <= now) continue;
       const model = key.split("::")[1];
       if (model) knownModels.add(model);
     }
     for (const account of this.accounts) {
       for (const quota of account.quota) knownModels.add(quota.modelKey);
-      for (const cooldownModel of Object.keys(account.cooldownsByModel)) {
-        if (cooldownModel !== "__default__") knownModels.add(cooldownModel);
+      for (const [cooldownModel, until] of Object.entries(account.cooldownsByModel)) {
+        if (cooldownModel !== "__default__" && until > now) {
+          knownModels.add(cooldownModel);
+        }
       }
     }
     const routingDiagnostics: Record<string, RoutingModelDiagnostics> = {};

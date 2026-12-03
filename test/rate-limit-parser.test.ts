@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { classifyRateLimitReason, parseRetryAfterMs } from "../src/rate-limit-parser.js";
+import {
+	classifyRateLimitReason,
+	hasQuotaResetSignal,
+	parseRetryAfterMs,
+} from "../src/rate-limit-parser.js";
 
 describe("rate limit parser", () => {
 	it("parses retry-after header in seconds", () => {
@@ -55,6 +59,34 @@ describe("rate limit parser", () => {
 				429,
 			),
 			"quota-exhausted",
+		);
+	});
+
+	it("treats a bare RESOURCE_EXHAUSTED as a transient rate limit", () => {
+		const bare =
+			'{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}';
+		assert.equal(hasQuotaResetSignal(bare, new Headers()), false);
+	});
+
+	it("treats a RESOURCE_EXHAUSTED with reset or hard quota info as quota exhaustion", () => {
+		assert.equal(
+			hasQuotaResetSignal(
+				'{"error":{"status":"RESOURCE_EXHAUSTED","message":"quota exceeded. Resets in 1h20m14s"}}',
+				new Headers(),
+			),
+			true,
+		);
+		assert.equal(
+			hasQuotaResetSignal('{"error":{"status":"RESOURCE_EXHAUSTED","message":"quota exceeded"}}', new Headers()),
+			true,
+		);
+		assert.equal(
+			hasQuotaResetSignal('{"error":{"status":"RESOURCE_EXHAUSTED","message":"daily limit reached"}}', new Headers()),
+			true,
+		);
+		assert.equal(
+			hasQuotaResetSignal("", new Headers({ "retry-after": "7" })),
+			true,
 		);
 	});
 

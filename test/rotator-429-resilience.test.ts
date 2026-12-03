@@ -209,6 +209,35 @@ describe("429 RESOURCE_EXHAUSTED resilience and in-flight lifecycle", () => {
     rotator.stopQuotaPolling();
   });
 
+  it("keeps the real quota display for a transient rate-limit cooldown", () => {
+    const account = makeAccount("transient-rate@example.com", "transient-project", "gemini", 87);
+    const rotator = new AccountRotator({
+      proxyPort: 51229,
+      rotateOnQuotaDrop: 20,
+      routingPolicy: "timer-first",
+      quotaPollIntervalMs: 300000,
+      requestsPerRotation: 5,
+      accounts: [account.config],
+    });
+    rotator.stopQuotaPolling();
+    (rotator as any).accounts = [account];
+
+    const before = Date.now();
+    rotator.markExhausted(
+      account,
+      "gemini-4-hydrogen-medium",
+      60_000,
+      "RESOURCE_EXHAUSTED",
+      { zeroQuotaDisplay: false },
+    );
+
+    assert.ok((account.cooldownsByModel.gemini ?? 0) >= before + 60_000);
+    const quota = account.quota.find((candidate) => candidate.modelKey === "gemini");
+    assert.equal(quota?.percentRemaining, 87);
+    assert.equal(quota?.timerType, "fresh");
+    rotator.stopQuotaPolling();
+  });
+
   it("publishes a Codex 429 as zero quota and keeps its provider cooldown", () => {
     const account = makeAccount("codex-quota@example.com", "codex-project", "openai-codex", 42);
     account.config = {

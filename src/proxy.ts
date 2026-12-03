@@ -262,7 +262,9 @@ import {
 } from "./audio-transcription.js";
 import { applyConfigDefaults } from "./account-store.js";
 import {
+  BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS,
   classifyRateLimitReason,
+  hasQuotaResetSignal,
   hasTransientBackendOverloadMarker,
   isAntigravityRetryableError,
   isModelCapacityExhaustedError,
@@ -272,7 +274,7 @@ import {
 import { authenticateVirtualKey, sendAuthErrorResponse } from "./key-auth.js";
 import { logSpend } from "./spend-logger.js";
 import { hashKey } from "./virtual-keys.js";
-import { STREAM_BACKPRESSURE_TIMEOUT_MS, STREAM_IDLE_TIMEOUT_MS, startSseKeepalive } from "./stream-guards.js";
+import { FIRST_EVENT_TIMEOUT_MS, resolveStreamTimeoutMs, STREAM_BACKPRESSURE_TIMEOUT_MS, STREAM_IDLE_TIMEOUT_MS, startSseKeepalive } from "./stream-guards.js";
 
 const proxyLogger = logger.child("proxy");
 const GENERIC_UPSTREAM_ERROR = "Upstream request failed";
@@ -447,6 +449,13 @@ export type UpstreamAction =
       kind: "rate-limited";
       cooldownMs: number;
       providerResourceExhausted: boolean;
+      /**
+       * A bare `RESOURCE_EXHAUSTED` with no reset information: a transient
+       * per-minute rate limit rather than a real quota exhaustion. The account
+       * still gets a (short) cooldown and rotates, but its real quota display
+       * must not be zeroed.
+       */
+      transientRateLimit?: boolean;
       errorText: string;
       endpoint: string;
     }
@@ -488,28 +497,36 @@ export async function classifyUpstreamResponse(
     const errorText = await response.text().catch(() => "");
     if (providerId === DEFAULT_PROVIDER && isModelCapacityExhaustedError(errorText)) {
       return {
-        kind: "non-retryable-error",
+        kind: "rotate-on-5xx",
         httpStatus: response.status,
         errorText,
         endpoint,
-        reason: "MODEL_CAPACITY_EXHAUSTED",
       };
     }
     const rateLimitReason = classifyRateLimitReason(errorText, response.status);
     const providerResourceExhausted = rateLimitReason === "quota-exhausted";
-    const cooldownMs = providerResourceExhausted
-      ? providerId === DEFAULT_PROVIDER || providerId === "openai-codex"
-        ? parseRetryAfterMs(
-            errorText,
-            response.headers,
-            RESOURCE_EXHAUSTED_FALLBACK_MS,
-          )
-        : RESOURCE_EXHAUSTED_FALLBACK_MS
-      : capCooldown(parseRetryAfterMs(errorText, response.headers));
+    // A bare `RESOURCE_EXHAUSTED` (no reset delay/timestamp, no hard quota
+    // marker) is a transient per-minute limit, not an exhausted account quota.
+    // Applying the 30-minute fallback to it drains the whole pool.
+    const transientRateLimit =
+      providerResourceExhausted &&
+      !hasQuotaResetSignal(errorText, response.headers);
+    const cooldownMs = transientRateLimit
+      ? BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS
+      : providerResourceExhausted
+        ? providerId === DEFAULT_PROVIDER || providerId === "openai-codex"
+          ? parseRetryAfterMs(
+              errorText,
+              response.headers,
+              RESOURCE_EXHAUSTED_FALLBACK_MS,
+            )
+          : RESOURCE_EXHAUSTED_FALLBACK_MS
+        : capCooldown(parseRetryAfterMs(errorText, response.headers));
     return {
       kind: "rate-limited",
       cooldownMs,
       providerResourceExhausted,
+      transientRateLimit,
       errorText,
       endpoint,
     };
@@ -561,13 +578,15 @@ export async function classifyUpstreamResponse(
 
   if (response.status === 503) {
     const errorText = await response.text().catch(() => "");
+    // MODEL_CAPACITY_EXHAUSTED is a transient model-wide capacity spike, not a
+    // permanent account error. Rotating accounts lets the next attempt land on
+    // capacity that has recovered instead of failing the client immediately.
     if (providerId === DEFAULT_PROVIDER && isModelCapacityExhaustedError(errorText)) {
       return {
-        kind: "non-retryable-error",
+        kind: "rotate-on-5xx",
         httpStatus: 503,
         errorText,
         endpoint,
-        reason: "MODEL_CAPACITY_EXHAUSTED",
       };
     }
     return { kind: "server-error-503", errorText, endpoint };
@@ -578,11 +597,10 @@ export async function classifyUpstreamResponse(
     if (providerId === DEFAULT_PROVIDER) {
       if (isModelCapacityExhaustedError(errorText)) {
         return {
-          kind: "non-retryable-error",
+          kind: "rotate-on-5xx",
           httpStatus: response.status,
           errorText,
           endpoint,
-          reason: "MODEL_CAPACITY_EXHAUSTED",
         };
       }
       if (response.status === 500 && !hasTransientBackendOverloadMarker(errorText)) {
@@ -823,6 +841,7 @@ async function handleUpstreamAccountAction(
       model,
       action.cooldownMs,
       action.errorText.slice(0, 300),
+      { zeroQuotaDisplay: !action.transientRateLimit },
     );
     rotator.recordProvider429(
       account,
@@ -1030,10 +1049,24 @@ async function handleUpstreamAccountAction(
   );
   recordFailureAttempt?.(action.httpStatus);
   logRequestEnd(action.httpStatus, `endpoint=${action.endpoint}`);
-  rotator.markError(
-    account,
-    `${action.httpStatus}: ${action.errorText.slice(0, 200)}`,
-  );
+  // MODEL_CAPACITY_EXHAUSTED is model-wide, not an account fault: marking the
+  // error would disable healthy accounts after 5 consecutive capacity spikes.
+  const modelCapacityExhausted = isModelCapacityExhaustedError(action.errorText);
+  if (!modelCapacityExhausted) {
+    rotator.markError(
+      account,
+      `${action.httpStatus}: ${action.errorText.slice(0, 200)}`,
+    );
+  }
+  if (modelCapacityExhausted && options.conversationFingerprint) {
+    // Conversation guard: never replay the same history on another account.
+    rotator.linkConversation(options.conversationFingerprint, account.config.email);
+    writeLog(
+      `[${label}] MODEL_CAPACITY_EXHAUSTED: conversation kept on ${label}; not rotating`,
+      "warn",
+    );
+    return buildFailureDecision(options, action.httpStatus, action.errorText);
+  }
   if (!options.canRetry) {
     return buildFailureDecision(options, action.httpStatus, action.errorText);
   }
@@ -1102,6 +1135,7 @@ async function streamResponseBody(
   responseHeaders: Record<string, string>,
   accumulator: StreamAccumulator = new SseEventAccumulator(),
   keepaliveIntervalMs?: number,
+  firstEventTimeoutMs?: number,
 ): Promise<{
   inputTokens: number;
   outputTokens: number;
@@ -1232,9 +1266,19 @@ async function streamResponseBody(
 
     const resetIdleTimer = (): void => {
       if (idleTimer) clearTimeout(idleTimer);
+      // Before the first upstream byte the request is bounded by a shorter
+      // first-event timeout; after that the 600s stream idle timeout applies.
+      const waitingForFirstEvent = firstByteMs === 0;
+      const timeoutMs = resolveStreamTimeoutMs(
+        !waitingForFirstEvent,
+        firstEventTimeoutMs,
+        STREAM_IDLE_TIMEOUT_MS,
+      );
       idleTimer = setTimeout(() => {
         const error = new Error(
-          `idle timeout after ${Math.round(STREAM_IDLE_TIMEOUT_MS / 1000)}s`,
+          timeoutMs === STREAM_IDLE_TIMEOUT_MS
+            ? `idle timeout after ${Math.round(timeoutMs / 1000)}s`
+            : `first event timeout after ${Math.round(timeoutMs / 1000)}s`,
         );
         if (!hasForwardedBytes && !res.headersSent) {
           failBeforeFlush(error);
@@ -1243,7 +1287,7 @@ async function streamResponseBody(
           finish(error.message);
         }
         if (!nodeStream.destroyed) nodeStream.destroy();
-      }, STREAM_IDLE_TIMEOUT_MS);
+      }, timeoutMs);
     };
 
     const onData = (chunk: Buffer): void => {
@@ -2548,6 +2592,7 @@ async function handleProxyRequest(
           responseHeaders,
           provider.createStreamAccumulator(),
           rotator.getConfig?.()?.sseKeepaliveIntervalMs,
+          provider.id === DEFAULT_PROVIDER ? FIRST_EVENT_TIMEOUT_MS : undefined,
         );
         shouldRotate = rotator.recordRequest(account, body.model, providerId);
         const totalMs = Date.now() - requestStartMs;

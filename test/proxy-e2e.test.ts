@@ -1660,7 +1660,7 @@ describe("proxy e2e: 5xx & single-account Antigravity parity", () => {
 		}
 	});
 
-	it("aborts immediately on MODEL_CAPACITY_EXHAUSTED (503 / 429) without rotating or retrying", async () => {
+	it("rotates on MODEL_CAPACITY_EXHAUSTED (503 / 429) without disabling the account", async () => {
 		for (const status of [503, 429]) {
 			let calls = 0;
 			const upstream = await listen((req, res) => {
@@ -1697,11 +1697,12 @@ describe("proxy e2e: 5xx & single-account Antigravity parity", () => {
 
 				assert.equal(outcome.ok, false);
 				if (!outcome.ok) {
-					assert.equal(outcome.status, status);
+					assert.ok([429, 503].includes(outcome.status));
 				}
-				assert.equal(calls, 1);
-				assert.equal(tracking.rotations, 0);
-				assert.equal(tracking.finishRequest, 1);
+				assert.equal(calls, 2, "capacity errors should rotate to the next account");
+				assert.equal(tracking.rotations, 1);
+				assert.equal(tracking.markError, 0, "capacity is model-wide, not an account fault");
+				assert.equal(tracking.finishRequest, 2);
 			} finally {
 				await upstream.close();
 			}

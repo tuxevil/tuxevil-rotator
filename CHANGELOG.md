@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## [4.6.1] - 2026-12-03
+
+### Fixed
+
+- **Sanitized `tool_call_id` thought-signature matching & full tool-output fallback**: Normalize `thoughtSignatureCache` lookups across alphanumeric-only IDs (e.g., `call_xxx_0` ↔ `callxxx0` stripped by clients such as OpenClaw/LiteLLM) and raise the cache limit from `500` to `10,000` entries so multi-turn Gemini thinking tool calls stay on the native `functionCall`/`functionResponse` path. Remove the silent 500-character truncation in the missing-signature fallback, preserving full tool output text, resolved tool names/arguments, preceding assistant text, and inline images to prevent infinite file re-read loops.
+- **Blocked third-party harness preambles in Antigravity `systemInstruction`**: Sanitize known third-party agent harness identity lines (`OpenClaw`, `Claude Code`, `OpenCode`, `Hermes Agent`, `pi`) in `request.systemInstruction` before forwarding to Google Antigravity so upstream does not reject requests with bare `429 RESOURCE_EXHAUSTED` errors, while preserving all functional instructions and honoring `passthrough` mode.
+- **Bare `429 RESOURCE_EXHAUSTED` Gemini pool protection**: Distinguish real quota exhaustion (explicit reset signals) from transient bare `RESOURCE_EXHAUSTED` responses; apply a 60-second transient cooldown instead of 30 minutes, keep rotating across eligible accounts, and avoid zeroing displayed account quota.
+- **Model capacity rotation & first-event stream timeout**: Rotate to the next eligible account on `MODEL_CAPACITY_EXHAUSTED` (`429`/`503`) without counting it as an account error, and enforce a 90-second first-event timeout on Antigravity streams so stalled upstreams release in-flight slots promptly instead of blocking for the full 600-second idle timeout.
+
 ## [4.6.0] - 2026-11-30
 
 ### Added
