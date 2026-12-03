@@ -32,6 +32,7 @@ import { dynamicCatalog } from "./dynamic-catalog.js";
 import {
   thoughtSignatureCache,
   cacheThoughtSignature,
+  getCachedThoughtSignature,
   imageSignatureKey,
   getStoredResponse,
   setStoredResponse,
@@ -317,6 +318,35 @@ export function dataUrlToInlineData(url: string): AntigravityPart | null {
   const match = url.match(/^data:([^;,]+);base64,(.+)$/s);
   if (!match) return null;
   return { inlineData: { mimeType: match[1], data: match[2] } };
+}
+
+function extractToolResultImages(content: ChatMessage["content"]): AntigravityPart[] {
+  const images: AntigravityPart[] = [];
+  if (!Array.isArray(content)) return images;
+  for (const part of content) {
+    if (!isRecord(part)) continue;
+    if (
+      part.type === "image_url" &&
+      isRecord(part.image_url) &&
+      typeof part.image_url.url === "string"
+    ) {
+      const inlineData = dataUrlToInlineData(part.image_url.url);
+      if (inlineData) images.push(inlineData);
+    } else if (
+      part.type === "image" &&
+      isRecord(part.source) &&
+      typeof part.source.data === "string"
+    ) {
+      const mediaType =
+        typeof part.source.media_type === "string"
+          ? part.source.media_type
+          : "image/png";
+      images.push({
+        inlineData: { mimeType: mediaType, data: part.source.data },
+      });
+    }
+  }
+  return images;
 }
 
 const MARKDOWN_DATA_IMAGE =
@@ -1131,17 +1161,48 @@ export function openAIToAntigravityBody(
         }
       }
 
+      const firstToolCallSig =
+        isGeminiThinking &&
+        Array.isArray(msgToolCalls) &&
+        msgToolCalls.length > 0
+          ? getCachedThoughtSignature(msgToolCalls[0].id)
+          : undefined;
       const hasMissingSig =
         isGeminiThinking &&
         Array.isArray(msgToolCalls) &&
         msgToolCalls.length > 0 &&
-        !thoughtSignatureCache.has(msgToolCalls[0].id);
+        !firstToolCallSig;
 
       if (hasMissingSig) {
+        const callInfoById = new Map<string, { name: string; args?: string }>();
+        for (const tc of msgToolCalls!) {
+          if (typeof tc.id === "string" && typeof tc.function?.name === "string") {
+            toolCallIdToFunctionName.set(tc.id, tc.function.name);
+            const rawArgs =
+              typeof tc.function.arguments === "string"
+                ? tc.function.arguments
+                : tc.function.arguments !== undefined
+                  ? JSON.stringify(tc.function.arguments)
+                  : undefined;
+            callInfoById.set(tc.id, { name: tc.function.name, args: rawArgs });
+          }
+        }
         const toolNames = msgToolCalls!
           .map((tc) => tc.function.name)
           .join(", ");
+        const assistantText = msg.content
+          ? typeof msg.content === "string"
+            ? msg.content
+            : extractText(msg.content)
+          : "";
+        if (assistantText) {
+          const textParts = modelTextToGeminiParts(assistantText, !isClaude);
+          if (textParts.length > 0) {
+            contents.push({ role: "model", parts: textParts });
+          }
+        }
         const resultParts: string[] = [];
+        const fallbackImages: AntigravityPart[] = [];
         while (
           i + 1 < conversationMessages.length &&
           conversationMessages[i + 1].role === "tool"
@@ -1152,12 +1213,29 @@ export function openAIToAntigravityBody(
             typeof toolMsg.content === "string"
               ? toolMsg.content
               : extractText(toolMsg.content);
-          resultParts.push(
-            `${toolMsg.name || "tool"}: ${toolText.slice(0, 500)}`,
-          );
+          const callInfo =
+            typeof toolMsg.tool_call_id === "string"
+              ? callInfoById.get(toolMsg.tool_call_id)
+              : undefined;
+          const resolvedName =
+            toolMsg.name ||
+            callInfo?.name ||
+            (typeof toolMsg.tool_call_id === "string"
+              ? toolCallIdToFunctionName.get(toolMsg.tool_call_id)
+              : undefined) ||
+            "tool";
+          const callLabel =
+            callInfo?.args && callInfo.args !== "{}"
+              ? `${resolvedName}(${callInfo.args})`
+              : resolvedName;
+          resultParts.push(`${callLabel}:\n${toolText}`);
+          fallbackImages.push(...extractToolResultImages(toolMsg.content));
         }
-        const summaryText = `[Context: The assistant used tools (${toolNames}) and received results:\n${resultParts.join("\n")}]`;
-        contents.push({ role: "user", parts: [{ text: summaryText }] });
+        const summaryText = `[Context: The assistant used tools (${toolNames}) and received results:\n${resultParts.join("\n\n")}]`;
+        contents.push({
+          role: "user",
+          parts: [{ text: summaryText }, ...fallbackImages],
+        });
         contents.push({
           role: "model",
           parts: [{ text: "Understood, I have the tool results." }],
@@ -1191,7 +1269,7 @@ export function openAIToAntigravityBody(
             args = {};
           }
           const cachedSig = isFirstInMessage
-            ? thoughtSignatureCache.get(tc.id)
+            ? getCachedThoughtSignature(tc.id)
             : undefined;
           parts.push({
             ...(cachedSig ? { thoughtSignature: cachedSig } : {}),
@@ -1279,31 +1357,7 @@ export function openAIToAntigravityBody(
       } catch {
         responseData = { output: responseText };
       }
-      const toolImages: AntigravityPart[] = [];
-      if (msg.content && Array.isArray(msg.content)) {
-        for (const part of msg.content) {
-          if (
-            part.type === "image_url" &&
-            isRecord(part.image_url) &&
-            typeof part.image_url.url === "string"
-          ) {
-            const inlineData = dataUrlToInlineData(part.image_url.url);
-            if (inlineData) toolImages.push(inlineData);
-          } else if (
-            part.type === "image" &&
-            isRecord(part.source) &&
-            typeof part.source.data === "string"
-          ) {
-            const mediaType =
-              typeof part.source.media_type === "string"
-                ? part.source.media_type
-                : "image/png";
-            toolImages.push({
-              inlineData: { mimeType: mediaType, data: part.source.data },
-            });
-          }
-        }
-      }
+      const toolImages = extractToolResultImages(msg.content);
 
       const fnResponsePart = {
         functionResponse: {
