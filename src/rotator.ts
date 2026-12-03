@@ -1,4 +1,5 @@
 import { summarizeAutoAccess } from "./auto-access-shadow.js";
+import { pruneConversationLinks, CONVERSATION_LINK_TTL_MS, type ConversationLink } from "./conversation-guard.js";
 import { evaluateAutoModelAccess, requiresAntigravityAccessPolicy, type AutoAccountScope } from "./auto-model-access.js";
 import { primeOllamaContextWindows } from "./providers/ollama/context-window.js";
 import {
@@ -306,6 +307,8 @@ export class AccountRotator {
   private requestWaiterWakeTimer: ReturnType<typeof setTimeout> | null = null;
   private requestWaiterWakeAt = 0;
   private protectivePauseUntil = 0;
+  // Conversation fingerprint -> account email that served it; a different account must wait for compaction.
+  private conversationLinks: Record<string, ConversationLink> = {};
   private protectivePauseReason: string | null = null;
   private allowFreshWindowStarts = true;
   private recentEvents: StatusResponse["recentEvents"] = [];
@@ -813,6 +816,7 @@ export class AccountRotator {
       this.projectModelBreakers = state.safety?.projectModelBreakers ?? {};
       this.modelBreakers = state.safety?.modelBreakers ?? {};
       this.provider429Events = state.safety?.provider429Events ?? [];
+      this.conversationLinks = pruneConversationLinks(state.conversationLinks ?? {}, Date.now());
       this.rollDailySafetyIfNeeded(Date.now());
 
       const emailCounts = new Map<string, number>();
@@ -1017,6 +1021,7 @@ export class AccountRotator {
         modelBreakers: { ...this.modelBreakers },
         provider429Events: [...this.provider429Events],
       },
+      conversationLinks: pruneConversationLinks(this.conversationLinks, Date.now()),
       disabledProvidersByAccount,
       accounts: {},
     };
@@ -3858,6 +3863,25 @@ export class AccountRotator {
       tokensByModel,
       savings: { totalUsd, byModel },
     };
+  }
+
+  /** Links a conversation to the account that serves it; the link is refreshed on each use. */
+  linkConversation(fingerprint: string, account: string): void {
+    const now = Date.now();
+    this.conversationLinks = pruneConversationLinks(this.conversationLinks, now);
+    this.conversationLinks[fingerprint] = { expiresAt: now + CONVERSATION_LINK_TTL_MS, account };
+    this.scheduleStateSave();
+  }
+
+  /** Returns the account email linked to a conversation, or null when unlinked or expired. */
+  getConversationLink(fingerprint: string): string | null {
+    const link = this.conversationLinks[fingerprint];
+    if (!link) return null;
+    if (link.expiresAt <= Date.now()) {
+      delete this.conversationLinks[fingerprint];
+      return null;
+    }
+    return link.account;
   }
 
   // Mark an account as exhausted (429 or quota exceeded)

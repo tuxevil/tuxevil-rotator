@@ -27,6 +27,7 @@ import {
 import type { AccountRuntime } from "./types.js";
 import { getCredentialGeneration } from "./account-identity.js";
 import type { AccountRotator } from "./rotator.js";
+import { COMPACT_SESSION_REQUIRED } from "./conversation-guard.js";
 import { DEFAULT_PROVIDER, getProviderAdapter, getProviderForAccount, findProviderForModel, isKnownProvider } from "./providers/registry.js";
 import {
   isProviderModelOff,
@@ -670,6 +671,8 @@ type UpstreamActionHandlerOptions = {
   ranSingleAccountApiRetry?: boolean;
   writeLog: (message: string, level?: "info" | "warn" | "error") => void;
   recordFailureAttempt?: (statusCode: number) => void;
+  /** Conversation fingerprint; a RESOURCE_EXHAUSTED wait holds it on this account. */
+  conversationFingerprint?: string | null;
 };
 
 function buildFailureDecision(
@@ -831,6 +834,20 @@ async function handleUpstreamAccountAction(
       429,
       `cooldownMs=${action.cooldownMs}${action.providerResourceExhausted ? " resourceExhausted=true" : ""} endpoint=${action.endpoint}`,
     );
+
+    if (action.providerResourceExhausted && options.conversationFingerprint) {
+      // The client compacts the session and retries; the new history is checked
+      // against the account that served the conversation before.
+      rotator.linkConversation(options.conversationFingerprint, account.config.email);
+      writeLog(
+        `[${label}] RESOURCE_EXHAUSTED: conversation linked to ${label}; client must compact the session`,
+        "warn",
+      );
+      // No retryAfterMs: the client compacts and retries at once; Google's wait is not forwarded.
+      return buildFailureDecision(options, 409, COMPACT_SESSION_REQUIRED, {
+        providerResourceExhausted: true,
+      });
+    }
 
     const shouldRetryProviderRateLimit =
       provider.id === "openai-codex" ||
@@ -1538,7 +1555,7 @@ export async function withRotation<T>(
     context: RotationAttemptContext,
   ) => Promise<T>,
   signal?: AbortSignal,
-  options?: { autoRecovery?: boolean },
+  options?: { autoRecovery?: boolean; conversationFingerprint?: string | null },
 ): Promise<RotationOutcome<T>> {
   // Keep the admission pool and wire protocol stable across async waits and
   // retries, even if provider order or switches change while the request waits.
@@ -1661,6 +1678,25 @@ export async function withRotation<T>(
         status === 200 || status === 0 ? "info" : "warn",
       );
     };
+
+    const fingerprint = options?.conversationFingerprint ?? null;
+    const linkedEmail = fingerprint ? rotator.getConversationLink(fingerprint) : null;
+    if (linkedEmail && linkedEmail !== account.config.email) {
+      // The conversation was served by another account and has not been
+      // compacted (a compacted history has a new fingerprint). Sending it here
+      // would show the same history to a second account: refuse and release.
+      releaseCurrentAccount();
+      log(
+        `[${requestId}] conversation linked to ${linkedEmail}; refused on ${label} until the session is compacted`,
+        rotator,
+        "warn",
+      );
+      return {
+        ok: false,
+        status: 409,
+        errorText: COMPACT_SESSION_REQUIRED,
+      };
+    }
 
     log(
       `[${requestId}] START account=${label} model=${model} attempt=${attempt + 1} queueMs=${queueWaitMs}`,
@@ -1808,6 +1844,7 @@ export async function withRotation<T>(
           canRetry: attempt < maxRetries,
           ranSingleAccountApiRetry: ranApiRetryThisAttempt,
           writeLog: (message, level = "info") => log(message, rotator, level),
+          conversationFingerprint: options?.conversationFingerprint ?? null,
         });
         if (decision.kind === "retry") continue;
         if (
@@ -1839,6 +1876,7 @@ export async function withRotation<T>(
       // success
       const result = await onSuccess(response, context);
       observeAccessAttempt(account.config, provider.id, model, originalHeaders, response.ok && result && typeof result === "object" && "streamError" in result && result.streamError ? 502 : response.status);
+      if (fingerprint && response.ok) rotator.linkConversation(fingerprint, account.config.email);
       const shouldRotate = rotator.recordRequest(account, model, providerId);
       const inTokens =
         result && typeof result === "object" && "inputTokens" in result

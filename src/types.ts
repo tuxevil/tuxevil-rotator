@@ -749,6 +749,8 @@ export interface PersistedState {
   allowFreshWindowStarts?: boolean;
   autoWarmupEnabled?: boolean;
   safety?: PersistedSafetyState;
+  /** Conversation fingerprint -> account that served it; a different account must wait for compaction. */
+  conversationLinks?: Record<string, { expiresAt: number; account: string }>;
   /** Models-page account switches keyed by getAccountIdentity; authoritative when present. */
   disabledProvidersByAccount?: Record<string, string[]>;
   accounts: Record<
