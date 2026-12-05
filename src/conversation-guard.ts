@@ -3,13 +3,33 @@ import { createHash } from "node:crypto";
 export const COMPACT_SESSION_REQUIRED = "compact_session_required";
 
 /**
- * Fingerprint of one conversation: the model, the tool set and the first
- * user/assistant turns. Measured on production call logs: text alone merges
- * unrelated sessions that open with the same prompt; adding the tool hash and
- * the model removes every cross-tool and cross-model collision, while keeping
- * the repeated conversations that matter.
+ * Fingerprint of one conversation: the model, the tool set, the first
+ * user/assistant turns, and an optional stable client/session identifier.
+ *
+ * Measured on production call logs: text alone merges unrelated sessions that
+ * open with the same prompt; adding the tool hash and the model removes every
+ * cross-tool and cross-model collision. Mixing in an explicit stable session
+ * identifier (when the client sends one) or caller key scope also separates
+ * distinct sessions that happen to share identical opening turns, while still
+ * allowing compaction to produce a new fingerprint because the opening turns
+ * change.
+ *
+ * Tradeoff: when a client sends no stable session identifier and shares the
+ * same auth scope, two independent sessions with identical model, tool set,
+ * and first four turns intentionally fall back to the same content-based
+ * fingerprint; once one session is linked to an account, the other may receive
+ * `409 compact_session_required` until the link expires or the session compacts.
  */
 export const CONVERSATION_FINGERPRINT_TURNS = 4;
+
+const MAX_SESSION_ID_LENGTH = 512;
+
+const SESSION_HEADER_NAMES = [
+  "x-session-id",
+  "x-session-affinity",
+  "x-conversation-id",
+  "session_id",
+] as const;
 
 const TURN_ROLES = new Set(["user", "human", "assistant", "model"]);
 
@@ -17,6 +37,72 @@ type LooseRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is LooseRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeIdentifier(value: unknown): string | null {
+  const raw = Array.isArray(value)
+    ? value.find((entry): entry is string => typeof entry === "string")
+    : value;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_SESSION_ID_LENGTH) return null;
+  return trimmed;
+}
+
+function readSessionHeader(
+  headers: Record<string, string | string[] | undefined> | undefined,
+): string | null {
+  if (!headers) return null;
+  const entries = Object.entries(headers);
+  for (const name of SESSION_HEADER_NAMES) {
+    const direct = normalizeIdentifier(headers[name]);
+    if (direct) return direct;
+    for (const [key, value] of entries) {
+      if (key.toLowerCase() === name) {
+        const matched = normalizeIdentifier(value);
+        if (matched) return matched;
+      }
+    }
+  }
+  return null;
+}
+
+function readSessionFromBody(body: unknown): string | null {
+  if (!isRecord(body)) return null;
+  const metadata = isRecord(body.metadata) ? body.metadata : null;
+  const candidates = [
+    metadata?.session_id,
+    metadata?.conversation_id,
+    body.prompt_cache_key,
+    body.session_id,
+    body.conversation_id,
+    metadata?.user_id,
+    body.user,
+  ];
+  for (const candidate of candidates) {
+    const cleaned = normalizeIdentifier(candidate);
+    if (cleaned) return cleaned;
+  }
+  return null;
+}
+
+/**
+ * Extracts a stable client/session identifier from request headers, request
+ * body metadata/fields, and optional caller scope (such as a virtual key hash).
+ * Per-request identifiers (e.g. request IDs, idempotency keys, previous_response_id)
+ * are deliberately excluded so consecutive turns in one session keep the same ID.
+ */
+export function extractConversationSessionId(
+  headers?: Record<string, string | string[] | undefined>,
+  body?: unknown,
+  clientScope?: string | null,
+): string | null {
+  const scope = normalizeIdentifier(clientScope);
+  const explicit = readSessionHeader(headers) ?? readSessionFromBody(body);
+  if (scope && explicit) return JSON.stringify([scope, explicit]);
+  if (explicit) return explicit;
+  if (scope) return JSON.stringify([scope]);
+  return null;
 }
 
 function sha256(value: string): string {
@@ -63,6 +149,7 @@ export function conversationFingerprint(
   model: string,
   messages: unknown,
   tools: unknown,
+  sessionId?: string | null,
 ): string | null {
   if (!Array.isArray(messages)) return null;
   const turns = messages
@@ -72,5 +159,9 @@ export function conversationFingerprint(
   const turnPart = JSON.stringify(
     turns.map((turn) => [String(turn.role), turnText(turn).slice(0, 4000)]),
   );
-  return sha256(JSON.stringify([model, sha256(JSON.stringify(tools ?? [])), turnPart]));
+  const cleanSessionId = normalizeIdentifier(sessionId);
+  const parts = cleanSessionId
+    ? [model, sha256(JSON.stringify(tools ?? [])), turnPart, cleanSessionId]
+    : [model, sha256(JSON.stringify(tools ?? [])), turnPart];
+  return sha256(JSON.stringify(parts));
 }

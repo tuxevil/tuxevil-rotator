@@ -5,6 +5,7 @@ import {
   CONVERSATION_FINGERPRINT_TURNS,
   CONVERSATION_LINK_LIMIT,
   conversationFingerprint,
+  extractConversationSessionId,
   pruneConversationLinks,
 } from "../src/conversation-guard.js";
 import { compactSessionResponse } from "../src/compat.js";
@@ -69,6 +70,88 @@ describe("conversationFingerprint", () => {
       { role: "assistant", content: "a2" },
     ];
     assert.equal(conversationFingerprint("m", anthropic, []), conversationFingerprint("m", plain, []));
+  });
+
+  it("separates two distinct sessions with identical opening turns when a stable session ID is provided", () => {
+    const a = conversationFingerprint("m", session, [tool("a")], "session-1");
+    const b = conversationFingerprint("m", session, [tool("a")], "session-2");
+    assert.ok(a);
+    assert.ok(b);
+    assert.notEqual(a, b);
+  });
+
+  it("keeps the same fingerprint across later turns for the same session ID and changes it after compaction", () => {
+    const base = conversationFingerprint("m", session, [tool("a")], "session-1");
+    const grown = conversationFingerprint("m", [...session, turn("assistant", "a3")], [tool("a")], "session-1");
+    const compacted = conversationFingerprint(
+      "m",
+      [
+        turn("user", "summary of prior session"),
+        turn("assistant", "ready"),
+        turn("user", "next step"),
+        turn("assistant", "done"),
+      ],
+      [tool("a")],
+      "session-1",
+    );
+    const shortCompacted = conversationFingerprint("m", [turn("user", "summary")], [tool("a")], "session-1");
+    assert.ok(base);
+    assert.equal(grown, base);
+    assert.notEqual(compacted, base);
+    assert.equal(shortCompacted, null);
+  });
+
+  it("falls back to identical fingerprints for identical opening turns when no session ID is available", () => {
+    const first = conversationFingerprint("m", session, [tool("a")]);
+    const second = conversationFingerprint("m", session, [tool("a")], null);
+    const blank = conversationFingerprint("m", session, [tool("a")], "   ");
+    assert.ok(first);
+    assert.equal(second, first);
+    assert.equal(blank, first);
+  });
+});
+
+describe("extractConversationSessionId", () => {
+  it("extracts supported session headers case-insensitively in priority order", () => {
+    assert.equal(extractConversationSessionId({ "X-Session-Id": "s-1" }), "s-1");
+    assert.equal(extractConversationSessionId({ "x-session-affinity": "aff-1" }), "aff-1");
+    assert.equal(extractConversationSessionId({ "x-conversation-id": "conv-1" }), "conv-1");
+    assert.equal(extractConversationSessionId({ session_id: "codex-1" }), "codex-1");
+    assert.equal(
+      extractConversationSessionId(
+        { "x-session-id": "hdr-1", "x-conversation-id": "hdr-2" },
+        { metadata: { session_id: "body-1" } },
+      ),
+      "hdr-1",
+    );
+  });
+
+  it("falls back to stable body identifiers when no session header is present", () => {
+    assert.equal(extractConversationSessionId({}, { metadata: { session_id: "meta-1" } }), "meta-1");
+    assert.equal(extractConversationSessionId({}, { metadata: { conversation_id: "mc-1" } }), "mc-1");
+    assert.equal(extractConversationSessionId({}, { prompt_cache_key: "cache-1" }), "cache-1");
+    assert.equal(extractConversationSessionId({}, { session_id: "top-1" }), "top-1");
+    assert.equal(extractConversationSessionId({}, { conversation_id: "top-conv-1" }), "top-conv-1");
+    assert.equal(extractConversationSessionId({}, { metadata: { user_id: "claude-sess-1" } }), "claude-sess-1");
+    assert.equal(extractConversationSessionId({}, { user: "user-1" }), "user-1");
+  });
+
+  it("isolates different caller scopes and combines scope with explicit session IDs", () => {
+    const keyOnlyA = extractConversationSessionId({}, {}, "key-hash-a");
+    const keyOnlyB = extractConversationSessionId({}, {}, "key-hash-b");
+    const combinedA = extractConversationSessionId({ "x-session-id": "same" }, {}, "key-hash-a");
+    const combinedB = extractConversationSessionId({ "x-session-id": "same" }, {}, "key-hash-b");
+    assert.ok(keyOnlyA);
+    assert.ok(keyOnlyB);
+    assert.notEqual(keyOnlyA, keyOnlyB);
+    assert.notEqual(combinedA, combinedB);
+    assert.notEqual(combinedA, keyOnlyA);
+  });
+
+  it("ignores blank, non-string, and oversized identifiers", () => {
+    assert.equal(extractConversationSessionId({ "x-session-id": "   " }, { user: 123 }, null), null);
+    assert.equal(extractConversationSessionId({ "x-session-id": "a".repeat(513) }, {}), null);
+    assert.equal(extractConversationSessionId({}, {}), null);
   });
 });
 

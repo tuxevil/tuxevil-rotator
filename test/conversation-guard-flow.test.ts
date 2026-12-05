@@ -2,6 +2,7 @@ import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { handleOpenAIChatCompletions } from "../src/compat.js";
 import { withRotation } from "../src/proxy.js";
 import { ANTIGRAVITY_ENDPOINTS } from "../src/types.js";
 import { setAntigravityModelsForTest } from "./fixtures/antigravity-catalog.js";
@@ -90,6 +91,10 @@ function makeRotator(accounts: any[]) {
 		markError: () => {},
 		recordRequest: () => false,
 		recordProxyEvent: () => {},
+		recordLatency: () => {},
+		recordRequestLog: () => {},
+		recordTokenUsage: () => {},
+		getConfig: () => ({}),
 		getGlobalDelayMs: () => 0,
 	};
 	return {
@@ -224,5 +229,141 @@ describe("conversation guard in withRotation", () => {
 		assert.equal(outcome.ok, false);
 		if (!outcome.ok) assert.notEqual(outcome.status, 409, "without a fingerprint there is no conversation to compact");
 		assert.ok(calls.rotateToNext >= 1, "requests without a fingerprint still rotate as before");
+	});
+});
+
+const OK_SSE_BODY = `data: ${JSON.stringify({
+	response: {
+		candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+		usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2 },
+	},
+})}\n\n`;
+
+const IDENTICAL_OPENING_MESSAGES = [
+	{ role: "user", content: "u1" },
+	{ role: "assistant", content: "a1" },
+	{ role: "user", content: "u2" },
+	{ role: "assistant", content: "a2" },
+	{ role: "user", content: "u3" },
+];
+
+const IDENTICAL_TOOLS = [
+	{ type: "function", function: { name: "lookup", parameters: { type: "object", properties: {} } } },
+];
+
+describe("conversation guard across distinct sessions with identical opening turns", () => {
+	const eps = ANTIGRAVITY_ENDPOINTS as unknown as string[];
+	const savedEndpoints = [...eps];
+	const servers: Server[] = [];
+
+	afterEach(async () => {
+		eps.splice(0, eps.length, ...savedEndpoints);
+		await Promise.all(servers.splice(0).map((s) => new Promise<void>((r) => s.close(() => r()))));
+	});
+
+	async function startMockUpstream(handler: () => { status: number; contentType: string; body: string }): Promise<{ hits: () => number }> {
+		let count = 0;
+		const server = createServer((req, res) => {
+			count++;
+			req.resume();
+			const reply = handler();
+			res.writeHead(reply.status, { "Content-Type": reply.contentType });
+			res.end(reply.body);
+		});
+		servers.push(server);
+		const port = await listen(server);
+		eps.splice(0, eps.length, `http://127.0.0.1:${port}`);
+		return { hits: () => count };
+	}
+
+	async function startCompatServer(rotator: any): Promise<number> {
+		const server = createServer((req, res) => {
+			void handleOpenAIChatCompletions(req, res, rotator);
+		});
+		servers.push(server);
+		return listen(server);
+	}
+
+	it("does not reject a second session with identical opening turns when session identifiers differ", async () => {
+		setAntigravityModelsForTest(["gemini-4-neon-high"]);
+		let reply = { status: 429, contentType: "application/json", body: RESOURCE_EXHAUSTED_BODY };
+		const upstreamState = await startMockUpstream(() => reply);
+		const { rotator, serveAccount } = makeRotator([makeAccount("a@example.com"), makeAccount("b@example.com")]);
+		const port = await startCompatServer(rotator);
+
+		const postChat = (headers: Record<string, string>, messages = IDENTICAL_OPENING_MESSAGES) =>
+			fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", ...headers },
+				body: JSON.stringify({
+					model: "gemini-4-neon-high",
+					stream: false,
+					messages,
+					tools: IDENTICAL_TOOLS,
+				}),
+			});
+
+		// Session 1 hits 429 RESOURCE_EXHAUSTED on account A -> linked to A and returns 409.
+		serveAccount(0);
+		const first = await postChat({ "X-Session-Id": "session-alpha" });
+		assert.equal(first.status, 409);
+		const firstBody = await first.json() as { error?: { code?: string } };
+		assert.equal(firstBody.error?.code, "compact_session_required");
+
+		// Session 2 has identical opening turns/tools/model but a distinct X-Session-Id -> admitted on account B and succeeds.
+		reply = { status: 200, contentType: "text/event-stream", body: OK_SSE_BODY };
+		serveAccount(1);
+		const second = await postChat({ "X-Session-Id": "session-beta" });
+		assert.equal(second.status, 200, "a distinct session must not suffer a false-positive 409");
+		const hitsAfterSecond = upstreamState.hits();
+		assert.equal(hitsAfterSecond, 2);
+
+		// Session 1 retried uncompacted on account B is still rejected before touching upstream.
+		const firstRetry = await postChat({ "X-Session-Id": "session-alpha" });
+		assert.equal(firstRetry.status, 409);
+		assert.equal(upstreamState.hits(), hitsAfterSecond, "linked session must not be forwarded to account B");
+
+		// Session 1 after compaction (new opening turns, same X-Session-Id) succeeds on account B.
+		const compacted = await postChat({ "X-Session-Id": "session-alpha" }, [
+			{ role: "user", content: "compacted summary" },
+			{ role: "assistant", content: "ok" },
+			{ role: "user", content: "continue" },
+			{ role: "assistant", content: "continuing" },
+		]);
+		assert.equal(compacted.status, 200);
+	});
+
+	it("documents the fallback collision when two sessions omit every stable session identifier", async () => {
+		setAntigravityModelsForTest(["gemini-4-neon-high"]);
+		let reply = { status: 429, contentType: "application/json", body: RESOURCE_EXHAUSTED_BODY };
+		const upstreamState = await startMockUpstream(() => reply);
+		const { rotator, serveAccount } = makeRotator([makeAccount("a@example.com"), makeAccount("b@example.com")]);
+		const port = await startCompatServer(rotator);
+
+		const postChat = () =>
+			fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					model: "gemini-4-neon-high",
+					stream: false,
+					messages: IDENTICAL_OPENING_MESSAGES,
+					tools: IDENTICAL_TOOLS,
+				}),
+			});
+
+		serveAccount(0);
+		const first = await postChat();
+		assert.equal(first.status, 409);
+		assert.equal(upstreamState.hits(), 1);
+
+		// Without any session/client identifier, identical opening turns share the fallback fingerprint.
+		reply = { status: 200, contentType: "text/event-stream", body: OK_SSE_BODY };
+		serveAccount(1);
+		const second = await postChat();
+		assert.equal(second.status, 409);
+		const secondBody = await second.json() as { error?: { code?: string } };
+		assert.equal(secondBody.error?.code, "compact_session_required");
+		assert.equal(upstreamState.hits(), 1, "fallback collision rejects before forwarding to account B");
 	});
 });

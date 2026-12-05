@@ -1,4 +1,8 @@
-import { COMPACT_SESSION_REQUIRED, conversationFingerprint } from "./conversation-guard.js";
+import {
+  COMPACT_SESSION_REQUIRED,
+  conversationFingerprint,
+  extractConversationSessionId,
+} from "./conversation-guard.js";
 import { gateOllamaOutput } from "./ollama-output-gate.js";
 import { markEmptyAutoOutput } from "./auto-output-health.js";
 import { classifyAccessObservation } from "./access-evidence.js";
@@ -2522,7 +2526,7 @@ async function completeViaRotator(
     compressionStats?: CompressionStats | null;
     autoRecoveryEnabled?: boolean;
     /** Original turns and tools, before translation; identifies the conversation for the rotation guard. */
-    conversation?: { model: string; messages: unknown; tools: unknown };
+    conversation?: { model: string; messages: unknown; tools: unknown; sessionId?: string | null };
   },
 ): Promise<{
   completion: CompatCompletion;
@@ -2629,7 +2633,17 @@ async function completeViaRotator(
       {
         autoRecovery: options?.autoRecoveryEnabled === true && body.displayModel?.toLowerCase() === "auto",
         conversationFingerprint: options?.conversation
-          ? conversationFingerprint(options.conversation.model, options.conversation.messages, options.conversation.tools)
+          ? conversationFingerprint(
+            options.conversation.model,
+            options.conversation.messages,
+            options.conversation.tools,
+            options.conversation.sessionId ??
+              extractConversationSessionId(
+                req.headers,
+                options.rawRequest,
+                options.apiKeyHash,
+              ),
+          )
           : null,
       },
     );
