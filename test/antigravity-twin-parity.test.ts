@@ -4,7 +4,8 @@ import { afterEach, describe, it } from "node:test";
 import { forwardCodeAssistRequest, validateCodeAssistPayload } from "../src/providers/google-antigravity/code-assist.js";
 import { forwardRequest, getBenchmarkSpec } from "../src/providers/google-antigravity/forward.js";
 import { getProviderAdapter } from "../src/providers/registry.js";
-import { applyAntigravityTwinPayload, resolveAntigravityIdentityPrompt } from "../src/providers/google-antigravity/twin-payload.js";
+import { resolveAntigravityIdentityPrompt } from "../src/providers/google-antigravity/twin-payload.js";
+import { nextAgyConversationIds, resetAgyConversationStateForTest } from "../src/providers/google-antigravity/agy-conversation.js";
 import {
 	computeAntigravityRequestId,
 	computeAntigravitySessionId,
@@ -123,14 +124,14 @@ afterEach(() => {
 describe("Antigravity IDE/CLI twin parity", () => {
 	it("matches User-Agent, version, and ProtoJSON platform metadata", () => {
 		if (!process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION && !process.env.ANTIGRAVITY_VERSION && !process.env.PI_AI_ANTIGRAVITY_VERSION) {
-			assert.equal(ANTIGRAVITY_VERSION, "2.37.0");
+			assert.equal(ANTIGRAVITY_VERSION, "2.38.0");
 		}
 		if (!process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_BUILD_CL && !process.env.ANTIGRAVITY_BUILD_CL) {
-			assert.equal(ANTIGRAVITY_BUILD_CL, "1033035865");
+			assert.equal(ANTIGRAVITY_BUILD_CL, "1036773067");
 		}
 		assert.match(
 			DEFAULT_ANTIGRAVITY_USER_AGENT,
-			/^antigravity\/hub\/[^ ]+ \(os_type=(darwin|linux|windows); arch=.+; aidev_client; cl=[^;)]+\)$/,
+			/^antigravity\/cli\/[^ ]+ \(aidev_client; os_type=(darwin|linux|windows); arch=.+; cl=[^;)]+; auth_method=consumer\)$/,
 		);
 		assert.equal(resolveAntigravityProtoPlatform("darwin", "arm64"), "DARWIN_ARM64");
 		assert.equal(resolveAntigravityProtoPlatform("darwin", "x64"), "DARWIN_AMD64");
@@ -152,12 +153,29 @@ describe("Antigravity IDE/CLI twin parity", () => {
 		assert.equal(computeAntigravitySessionId("foobar"), "-8821353812377114648");
 		assert.equal(computeAntigravitySessionId("seed-alpha"), computeAntigravitySessionId("seed-alpha"));
 		assert.notEqual(computeAntigravitySessionId("seed-alpha"), computeAntigravitySessionId("seed-beta"));
-		const conversation = { request: { contents: [{ role: "user", parts: [{ text: "hola" }] }], sessionId: "conv-1" } };
-		const sessionFor = (scope: string) =>
-			(applyAntigravityTwinPayload(structuredClone(conversation), { sessionScope: scope }).request as { sessionId: string }).sessionId;
-		assert.equal(sessionFor("account-a"), sessionFor("account-a"));
-		assert.notEqual(sessionFor("account-a"), sessionFor("account-b"));
-		assert.match(sessionFor("account-a"), /^-?\d+$/);
+		assert.equal(computeAntigravitySessionId("6e66d1a1-8fe5-473f-b84e-5a20f18f5d93"), "-6496353339569095772");
+		resetAgyConversationStateForTest();
+		const first = nextAgyConversationIds("account-a", "conv-1", "gemini-4-neon-high", 1796491489297);
+		const second = nextAgyConversationIds("account-a", "conv-1", "gemini-4-neon-high", 1796491493308);
+		const otherAccount = nextAgyConversationIds("account-b", "conv-1", "gemini-4-neon-high", 1796491493308);
+		const conversationId = first.labels.cascade_id;
+		const trajectoryId = first.labels.trajectory_id;
+		assert.equal(first.sessionId, computeAntigravitySessionId(conversationId));
+		assert.equal(second.sessionId, first.sessionId);
+		assert.notEqual(otherAccount.sessionId, first.sessionId);
+		assert.equal(first.requestId, `agent/${conversationId}/1796491489297/${trajectoryId}/1`);
+		assert.equal(second.requestId, `agent/${conversationId}/1796491493308/${trajectoryId}/2`);
+		assert.deepEqual(second.labels, {
+			cascade_id: conversationId,
+			last_step_index: "1",
+			request_id: `${trajectoryId}-0`,
+			root_cascade_id: conversationId,
+			trajectory_id: trajectoryId,
+			trajectory_source: "CORTEX_TRAJECTORY_SOURCE_CLI",
+			used_claude: "false",
+			used_claude_conservative: "false",
+			used_non_gemini_model: "false",
+		});
 		assert.match(computeAntigravityRequestId("agent"), /^agent\/[0-9a-f-]{36}$/);
 
 		assert.equal(wrapAntigravityUserRequest("fix build"), "<USER_REQUEST>\nfix build\n</USER_REQUEST>");
@@ -288,10 +306,11 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			contents?: Array<{ role: string; parts: Array<{ text?: string }> }>;
 		};
 		assert.match(String(geminiBody.requestId), /^agent\/[0-9a-f-]{36}$/);
-		assert.match(String(geminiBody.userPromptId), /^[0-9a-f-]{36}$/);
+		assert.equal("userPromptId" in geminiBody, false);
 		assert.match(String(geminiRequest.sessionId), /^-?\d+$/);
-		assert.equal("role" in (geminiRequest.systemInstruction ?? {}), false);
+		assert.equal(geminiRequest.systemInstruction?.role, "user");
 		assert.deepEqual(geminiRequest.systemInstruction, {
+			role: "user",
 			parts: [{ text: `${ANTIGRAVITY_IDENTITY_PROMPT}\n\nFollow project rules.` }],
 		});
 		assert.deepEqual(geminiRequest.contents, [
@@ -377,8 +396,8 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			assert.notEqual(headers.accept, "application/json");
 
 			const wireBody = JSON.parse(captures[0].body) as Record<string, unknown>;
-			assert.match(String(wireBody.requestId), /^agent\/[0-9a-f-]{36}$/);
-			assert.match(String(wireBody.userPromptId), /^[0-9a-f-]{36}$/);
+			assert.match(String(wireBody.requestId), /^agent\/[0-9a-f-]{36}\/\d+\/[0-9a-f-]{36}\/1$/);
+			assert.equal("userPromptId" in wireBody, false);
 			assert.equal(wireBody.userAgent, "antigravity");
 			assert.equal(wireBody.requestType, "agent");
 			const wireReq = wireBody.request as {
@@ -387,8 +406,9 @@ describe("Antigravity IDE/CLI twin parity", () => {
 				contents?: Array<{ role?: string; parts?: Array<{ text?: string }> }>;
 			};
 			assert.match(String(wireReq.sessionId), /^-?\d+$/);
-			assert.equal("role" in (wireReq.systemInstruction ?? {}), false);
+			assert.equal(wireReq.systemInstruction?.role, "user");
 			assert.deepEqual(wireReq.systemInstruction, {
+				role: "user",
 				parts: [{ text: ANTIGRAVITY_IDENTITY_PROMPT }],
 			});
 			assert.deepEqual(wireReq.contents, [
@@ -803,7 +823,7 @@ describe("Antigravity IDE/CLI twin parity", () => {
 
 		const spec = getBenchmarkSpec(account);
 		assert.match(String(spec.body.requestId), /^agent\/[0-9a-f-]{36}$/);
-		assert.match(String(spec.body.userPromptId), /^[0-9a-f-]{36}$/);
+		assert.equal("userPromptId" in spec.body, false);
 		assert.equal(spec.body.userAgent, "antigravity");
 		assert.equal(spec.body.requestType, "agent");
 		const specReq = spec.body.request as {
@@ -812,8 +832,9 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			contents?: Array<{ role?: string; parts?: Array<{ text?: string }> }>;
 		};
 		assert.match(String(specReq.sessionId), /^-?\d+$/);
-		assert.equal("role" in (specReq.systemInstruction ?? {}), false);
+		assert.equal(specReq.systemInstruction?.role, "user");
 		assert.deepEqual(specReq.systemInstruction, {
+			role: "user",
 			parts: [{ text: ANTIGRAVITY_IDENTITY_PROMPT }],
 		});
 		assert.equal(specReq.contents?.[0]?.parts?.[0]?.text, "<USER_REQUEST>\nReply with exactly: OK\n</USER_REQUEST>");
@@ -835,8 +856,8 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			assert.equal(captures.length, 1);
 			assert.equal(captures[0].headers["user-agent"], DEFAULT_ANTIGRAVITY_USER_AGENT);
 			const kickBody = JSON.parse(captures[0].body) as Record<string, unknown>;
-			assert.match(String(kickBody.requestId), /^agent\/[0-9a-f-]{36}$/);
-			assert.match(String(kickBody.userPromptId), /^[0-9a-f-]{36}$/);
+			assert.match(String(kickBody.requestId), /^agent\/[0-9a-f-]{36}\/\d+\/[0-9a-f-]{36}\/1$/);
+			assert.equal("userPromptId" in kickBody, false);
 			assert.equal(kickBody.userAgent, "antigravity");
 			assert.equal(kickBody.requestType, "agent");
 			const kickReq = kickBody.request as {
@@ -846,8 +867,9 @@ describe("Antigravity IDE/CLI twin parity", () => {
 				generationConfig?: Record<string, unknown>;
 			};
 			assert.match(String(kickReq.sessionId), /^-?\d+$/);
-			assert.equal("role" in (kickReq.systemInstruction ?? {}), false);
+			assert.equal(kickReq.systemInstruction?.role, "user");
 			assert.deepEqual(kickReq.systemInstruction, {
+				role: "user",
 				parts: [{ text: ANTIGRAVITY_IDENTITY_PROMPT }],
 			});
 			assert.equal(kickReq.contents?.[0]?.parts?.[0]?.text, "<USER_REQUEST>\nHola\n</USER_REQUEST>");

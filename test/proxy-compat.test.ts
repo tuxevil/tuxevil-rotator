@@ -16,7 +16,6 @@ import {
 import {
 	ANTIGRAVITY_ENDPOINTS,
 	ANTIGRAVITY_BUILD_CL,
-	ANTIGRAVITY_VERSION,
 	DEFAULT_ANTIGRAVITY_USER_AGENT,
 	setEffortRoutingOverride,
 	type AccountRuntime,
@@ -62,7 +61,7 @@ it("builds the modern quota User-Agent from the configured Antigravity version",
 	const expectedArch = process.arch === "x64" ? "amd64" : process.arch;
 	assert.equal(
 		DEFAULT_ANTIGRAVITY_USER_AGENT,
-		`antigravity/hub/${ANTIGRAVITY_VERSION} (os_type=${expectedOsType}; arch=${expectedArch}; aidev_client; cl=${ANTIGRAVITY_BUILD_CL})`,
+		`antigravity/cli/${process.env.TUXEVIL_ROTATOR_AGY_CLI_VERSION || "1.5.25"} (aidev_client; os_type=${expectedOsType}; arch=${expectedArch}; cl=${ANTIGRAVITY_BUILD_CL}; auth_method=consumer)`,
 	);
 });
 
@@ -897,12 +896,12 @@ describe("effort-based routing endpoint e2e", () => {
 			assert.equal(upstreamCaptures.length, 1);
 			const upstreamBody = JSON.parse(upstreamCaptures[0].body);
 			assert.equal(upstreamBody.model, "gemini-3.8-flash-medium");
-			assert.match(String(upstreamBody.requestId), /^agent\/[0-9a-f-]{36}$/);
-			assert.match(String(upstreamBody.userPromptId), /^[0-9a-f-]{36}$/);
+			assert.match(String(upstreamBody.requestId), /^agent\/[0-9a-f-]{36}\/\d+\/[0-9a-f-]{36}\/\d+$/);
+			assert.equal("userPromptId" in upstreamBody, false);
 			assert.equal(upstreamBody.userAgent, "antigravity");
 			assert.equal(upstreamBody.requestType, "agent");
 			assert.match(String(upstreamBody.request?.sessionId), /^-?\d+$/);
-			assert.equal("role" in (upstreamBody.request?.systemInstruction ?? {}), false);
+			assert.equal(upstreamBody.request?.systemInstruction?.role, "user");
 			assert.equal(upstreamBody.request?.contents?.[0]?.parts?.[0]?.text, "<USER_REQUEST>\nping\n</USER_REQUEST>");
 		} finally {
 			proxy.closeAllConnections?.();
@@ -1348,12 +1347,12 @@ describe("effort-based routing endpoint e2e", () => {
 			assert.equal(upstreamCaptures.length, 1);
 			const upstreamBody = JSON.parse(upstreamCaptures[0].body);
 			assert.equal(upstreamBody.model, "gemini-3.8-flash-medium");
-			assert.match(String(upstreamBody.requestId), /^agent\/[0-9a-f-]{36}$/);
-			assert.match(String(upstreamBody.userPromptId), /^[0-9a-f-]{36}$/);
+			assert.match(String(upstreamBody.requestId), /^agent\/[0-9a-f-]{36}\/\d+\/[0-9a-f-]{36}\/\d+$/);
+			assert.equal("userPromptId" in upstreamBody, false);
 			assert.equal(upstreamBody.userAgent, "antigravity");
 			assert.equal(upstreamBody.requestType, "agent");
 			assert.match(String(upstreamBody.request?.sessionId), /^-?\d+$/);
-			assert.equal("role" in (upstreamBody.request?.systemInstruction ?? {}), false);
+			assert.equal(upstreamBody.request?.systemInstruction?.role, "user");
 			assert.equal(upstreamBody.request?.contents?.[0]?.parts?.[0]?.text, "<USER_REQUEST>\nping\n</USER_REQUEST>");
 		} finally {
 			proxy.closeAllConnections?.();

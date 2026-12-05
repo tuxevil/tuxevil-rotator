@@ -1523,9 +1523,7 @@ export function openAIToAntigravityBody(
     ...(thinkingConfigObj ? { thinkingConfig: thinkingConfigObj } : {}),
   };
 
-  const sessionSeed =
-    (typeof input.user === "string" && input.user.trim()) ||
-    JSON.stringify(contents[0]?.parts ?? "antigravity");
+  const sessionSeed = JSON.stringify(contents[0]?.parts ?? "antigravity");
   const request: Record<string, unknown> = {
     contents,
     generationConfig,

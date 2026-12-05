@@ -33,6 +33,7 @@ import {
   toAntigravityWireEnvelope,
 } from "./twin-payload.js";
 import { withAntigravityContinuation } from "./continuation.js";
+import { nextAgyConversationIds } from "./agy-conversation.js";
 import { getAccountIdentity } from "../../account-identity.js";
 import {
   forwardAicodeRequestOnce,
@@ -40,6 +41,22 @@ import {
 } from "./aicode-forward.js";
 
 const forwardLogger = logger.child("google-forward");
+
+function applyAgyConversationIds(account: AccountRuntime, body: RequestBody): void {
+  if (!isRecord(body.request) || !Array.isArray(body.request.contents)) return;
+  const seed = typeof body.request.sessionId === "string" ? body.request.sessionId : "";
+  const ids = nextAgyConversationIds(
+    getAccountIdentity(account),
+    seed,
+    body.model,
+  );
+  body.requestId = ids.requestId;
+  body.request = {
+    ...body.request,
+    labels: { ...ids.labels, ...(isRecord(body.request.labels) ? body.request.labels : {}) },
+    sessionId: ids.sessionId,
+  };
+}
 
 /** Max bytes kept in the SSE event buffer. A single event is rarely >1MB;
  *  if it is, we keep the last 1MB which is still enough to find usage. */
@@ -602,8 +619,8 @@ export async function forwardRequest(
   const bodyToForward = applyAntigravityTwinPayload(strippedBody, {
     skipPromptInjection: preservePrompt === true,
     identityPrompt: resolveAntigravityIdentityPrompt(account),
-    sessionScope: getAccountIdentity(account),
   });
+  applyAgyConversationIds(account, bodyToForward);
   const wireEnvelope = toAntigravityWireEnvelope(bodyToForward);
   const requestBody = JSON.stringify(wireEnvelope);
   const forwardHeaders = buildAntigravityWireHeaders(account, originalHeaders);

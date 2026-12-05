@@ -1506,16 +1506,17 @@ export const TAGS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const ANTIGRAVITY_VERSION =
   rotatorEnv("ANTIGRAVITY_VERSION") ||
   process.env.PI_AI_ANTIGRAVITY_VERSION ||
-  "2.37.0";
+  "2.38.0";
 export const ANTIGRAVITY_BUILD_CL =
-  rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1033035865";
+  rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1036773067";
+export const AGY_CLI_VERSION = rotatorEnv("AGY_CLI_VERSION") || "1.5.25";
 const ANTIGRAVITY_OS_TYPE =
   process.platform === "win32" ? "windows" : process.platform;
 const ANTIGRAVITY_ARCH =
   process.arch === "x64" ? "amd64" : process.arch;
 export const DEFAULT_ANTIGRAVITY_USER_AGENT =
   rotatorEnv("ANTIGRAVITY_USER_AGENT") ||
-  `antigravity/hub/${ANTIGRAVITY_VERSION} (os_type=${ANTIGRAVITY_OS_TYPE}; arch=${ANTIGRAVITY_ARCH}; aidev_client; cl=${ANTIGRAVITY_BUILD_CL})`;
+  `antigravity/cli/${AGY_CLI_VERSION} (aidev_client; os_type=${ANTIGRAVITY_OS_TYPE}; arch=${ANTIGRAVITY_ARCH}; cl=${ANTIGRAVITY_BUILD_CL}; auth_method=consumer)`;
 export const QUOTA_USER_AGENT =
   rotatorEnv("QUOTA_USER_AGENT") ||
   DEFAULT_ANTIGRAVITY_USER_AGENT;

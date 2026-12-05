@@ -122,7 +122,7 @@ describe("v1internal envelope parity", () => {
 		const wire = toAntigravityWireEnvelope(twin);
 		assert.deepEqual(
 			Object.keys(wire).sort(),
-			["model", "project", "request", "requestId", "requestType", "userAgent", "userPromptId"],
+			["model", "project", "request", "requestId", "requestType", "userAgent"],
 		);
 	});
 
