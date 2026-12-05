@@ -3,6 +3,7 @@
 import type { DashboardAccount } from "../../dashboard-types.js";
 import {
   canServe,
+  invalidProviderMessage,
   isCooling,
   needsAttention,
   providerIds,
@@ -70,6 +71,7 @@ export function matchesQuery(
     account.authWarning?.code ?? "",
     account.authWarning?.message ?? "",
     ...providerIds(account).flatMap((p) => [p, providerLabel(p)]),
+    ...Object.entries(account.invalidProviders ?? {}).flatMap(([provider, error]) => [provider, providerLabel(provider), invalidProviderMessage(provider, error)]),
     ...(account.quota || []).map((quota) => quota.displayName),
   ]
     .join(" ")

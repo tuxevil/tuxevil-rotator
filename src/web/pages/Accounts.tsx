@@ -19,7 +19,10 @@ import {
 import { formatCount, formatDuration, pluralize } from "../lib/format.js";
 import {
   accountStatus,
+  accountDisplayStatus,
   isKickstartable,
+  isQuotaProviderInvalid,
+  invalidProviderMessage,
   isOutOfService,
   providerIds,
   providerLabel,
@@ -350,26 +353,28 @@ const AccountRow = memo(function AccountRow({
         </div>
       </th>
       <td>
-        <StatusPill status={account.status} />
+        <StatusPill status={accountDisplayStatus(account)} />
         <StatusDetail account={account} maxConcurrent={maxConcurrent} />
         {account.authWarning && (
           <div class="cell-sub tone-text-warn" title={account.authWarning.message}>
             <Icon name="warning" size={12} /> Re-auth needed (missing aicode scope)
           </div>
         )}
+        <ProviderAuthWarnings account={account} />
       </td>
       <td>
         {pools.length === 0 ? (
           <span class="muted">No data yet</span>
         ) : (
           <div class="mini-pools">
-            {pools.slice(0, 3).map((q) => (
-              <div key={q.modelKey} class="mini-pool" title={`${q.displayName}: ${q.percentRemaining}% left`}>
+            {pools.slice(0, 3).map((q) => {
+              const providerInvalid = isQuotaProviderInvalid(account, q);
+              return <div key={q.modelKey} class={`mini-pool${providerInvalid ? " is-inactive" : ""}`} title={providerInvalid ? `${q.displayName}: cached quota; provider unavailable` : `${q.displayName}: ${q.percentRemaining}% left`}>
                 <span class="mini-pool-name">{q.displayName}</span>
-                <Meter value={q.percentRemaining} label={`${q.displayName} quota`} size="sm" />
-                <span class="num">{q.percentRemaining}%</span>
-              </div>
-            ))}
+                {providerInvalid ? <span class="muted">Cached</span> : <Meter value={q.percentRemaining} label={`${q.displayName} quota`} size="sm" />}
+                <span class={`num${providerInvalid ? " muted" : ""}`}>{providerInvalid ? "—" : `${q.percentRemaining}%`}</span>
+              </div>;
+            })}
             {pools.length > 3 && <span class="cell-sub">+{pools.length - 3} more</span>}
           </div>
         )}
@@ -440,7 +445,7 @@ const AccountCard = memo(function AccountCard({
           <span class="account-card-sub">{displayEmail !== displayName ? displayEmail : providerIds(account).map(providerLabel).join(" · ")}</span>
         </div>
         <span class="account-card-aside">
-          <StatusPill status={account.status} />
+          <StatusPill status={accountDisplayStatus(account)} />
           <Menu label={`Actions for ${displayName}`} items={accountMenuItems(account, { includeOpen: true })} />
         </span>
       </header>
@@ -466,6 +471,7 @@ const AccountCard = memo(function AccountCard({
           <p class="card-status-text">{account.authWarning.message}</p>
         </div>
       )}
+      <ProviderAuthWarnings account={account} />
 
       {pools.length === 0 ? (
         <p class="card-quotas-empty">No quota reported yet.</p>
@@ -506,13 +512,14 @@ const AccountCard = memo(function AccountCard({
 
 /** What the account is doing now, with the fix when it is out of service. */
 function CardStatus({ account, maxConcurrent }: { account: DashboardAccount; maxConcurrent: number }): JSX.Element | null {
-  const problem = (account.status === "error" || account.status === "flagged") && account.lastError;
+  const displayStatus = accountDisplayStatus(account);
+  const problem = (displayStatus === "error" || displayStatus === "flagged") && account.lastError;
   const action =
-    account.status === "flagged" ? (
+    displayStatus === "flagged" ? (
       <AsyncButton size="sm" variant="primary" icon="play" onClick={() => actions.restore(account.email)}>
         Restore
       </AsyncButton>
-    ) : account.status === "disabled" ? (
+    ) : displayStatus === "disabled" ? (
       <AsyncButton size="sm" variant="primary" icon="play" onClick={() => actions.enable(account.email)}>
         Re-enable
       </AsyncButton>
@@ -525,7 +532,7 @@ function CardStatus({ account, maxConcurrent }: { account: DashboardAccount; max
             {masker.value.text(account.lastError ?? "")}
           </p>
         )}
-        {!problem && <p class="card-status-text">{accountStatus(account.status).description}</p>}
+        {!problem && <p class="card-status-text">{accountStatus(displayStatus).description}</p>}
         {action}
       </div>
     );
@@ -535,11 +542,14 @@ function CardStatus({ account, maxConcurrent }: { account: DashboardAccount; max
 }
 
 function CardQuota({ account, quota, inactive }: { account: DashboardAccount; quota: ModelQuota; inactive: boolean }): JSX.Element {
+  const providerInvalid = isQuotaProviderInvalid(account, quota);
   const resetAt = quota.resetTime ? Date.parse(quota.resetTime) : null;
   const inFlight = (account.inFlightByModel || {})[quota.modelKey] || 0;
   const idle = quota.timerType === "fresh";
   let when: JSX.Element;
-  if (idle && !inactive && inFlight === 0 && isKickstartable(quota)) {
+  if (providerInvalid) {
+    when = <span title="Quota is cached; this provider cannot currently refresh it">Unavailable</span>;
+  } else if (idle && !inactive && inFlight === 0 && isKickstartable(quota)) {
     when = (
       <AsyncButton
         size="sm"
@@ -565,12 +575,12 @@ function CardQuota({ account, quota, inactive }: { account: DashboardAccount; qu
         .join(" · ")
     : timerLabel(quota.timerType);
   return (
-    <li class="card-quota" title={`${quota.displayName}: ${quota.percentRemaining}% left · ${windowTitle}`}>
+    <li class={`card-quota${providerInvalid ? " is-inactive" : ""}`} title={providerInvalid ? `${quota.displayName}: cached quota; provider unavailable` : `${quota.displayName}: ${quota.percentRemaining}% left · ${windowTitle}`}>
       <span class="card-quota-name">{quota.displayName}</span>
-      <Meter value={quota.percentRemaining} label={`${quota.displayName} quota`} />
-      <span class="card-quota-pct num">{quota.percentRemaining}%</span>
+      {providerInvalid ? <span class="muted">Cached</span> : <Meter value={quota.percentRemaining} label={`${quota.displayName} quota`} />}
+      <span class={`card-quota-pct num${providerInvalid ? " muted" : ""}`}>{providerInvalid ? "—" : `${quota.percentRemaining}%`}</span>
       <span class="card-quota-when">{when}</span>
-      {quota.windows && quota.windows.length > 0 && (
+      {!providerInvalid && quota.windows && quota.windows.length > 0 && (
         <div class="card-quota-windows">
           {quota.windows.map((w) => {
             const winReset = w.resetTime ? Date.parse(w.resetTime) : null;
@@ -592,15 +602,29 @@ function CardQuota({ account, quota, inactive }: { account: DashboardAccount; qu
   );
 }
 
+function ProviderAuthWarnings({ account }: { account: DashboardAccount }): JSX.Element | null {
+  const invalid = Object.entries(account.invalidProviders || {});
+  if (invalid.length === 0) return null;
+  return (
+    <div class="card-status is-warning" role="status">
+      <Icon name="warning" size={14} />
+      <p class="card-status-text">
+        {invalid.map(([provider, error]) => invalidProviderMessage(provider, error)).join(" ")}
+      </p>
+    </div>
+  );
+}
+
 function StatusDetail({ account, maxConcurrent }: { account: DashboardAccount; maxConcurrent: number }): JSX.Element | null {
-  if (account.status === "active" && account.activeForModels.length > 0)
+  const displayStatus = accountDisplayStatus(account);
+  if (displayStatus === "active" && account.activeForModels.length > 0)
     return <div class="cell-sub truncate">Serving {account.activeForModels.join(", ")}</div>;
-  if (account.status === "cooldown" || account.status === "exhausted") {
+  if (displayStatus === "cooldown" || displayStatus === "exhausted") {
     const until = Math.max(0, ...Object.values(account.cooldownsByModel || {}));
     const remaining = until - now.value;
     if (remaining > 0) return <div class="cell-sub num">Back in {formatDuration(remaining)}</div>;
   }
-  if ((account.status === "error" || account.status === "flagged") && account.lastError)
+  if ((displayStatus === "error" || displayStatus === "flagged") && account.lastError)
     return (
       <div class="cell-sub truncate" title={masker.value.text(account.lastError)}>
         {masker.value.text(account.lastError)}

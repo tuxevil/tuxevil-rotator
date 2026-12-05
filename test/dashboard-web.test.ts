@@ -10,7 +10,7 @@ import { modelColor } from "../src/web/lib/colors.js";
 import { formatCompact, formatDuration, formatMs, formatUsd } from "../src/web/lib/format.js";
 import { createMasker } from "../src/web/lib/mask.js";
 import { buildPools, buildProviderGroups, poolKeyForModel } from "../src/web/lib/pools.js";
-import { errorHint, isKickstartable, quotaProvider } from "../src/web/lib/status.js";
+import { accountDisplayStatus, errorHint, isKickstartable, isQuotaProviderInvalid, invalidProviderMessage, needsAttention, quotaProvider, canServe } from "../src/web/lib/status.js";
 import {
   buildModelRows,
   filterModelRows,
@@ -542,6 +542,28 @@ describe("accounts list", () => {
       ),
       true,
     );
+  });
+
+  it("marks invalid provider credentials as attention and identifies cached quota", () => {
+    const googleInvalid = account("google@example.com", {
+      invalidProviders: { "google-antigravity": "403 VALIDATION_REQUIRED: Verify your account to continue." },
+      quota: [quota("gemini", 100, { providerId: "google-antigravity" })],
+    });
+    assert.equal(needsAttention(googleInvalid), true);
+    assert.equal(accountDisplayStatus(googleInvalid), "error");
+    assert.equal(canServe(googleInvalid), false);
+    assert.equal(isQuotaProviderInvalid(googleInvalid, googleInvalid.quota[0]!), true);
+    assert.equal(invalidProviderMessage("google-antigravity", googleInvalid.invalidProviders!["google-antigravity"]!), "Antigravity unavailable: Google requires account verification.");
+
+    const multiProvider = account("multi@example.com", {
+      provider: "google-antigravity+ollama",
+      invalidProviders: { "google-antigravity": "403 validation required" },
+      quota: [quota("claude", 75, { providerId: "google-antigravity" }), quota("monthly", 50, { providerId: "ollama" })],
+    });
+    assert.equal(isQuotaProviderInvalid(multiProvider, multiProvider.quota[0]!), true);
+    assert.equal(isQuotaProviderInvalid(multiProvider, multiProvider.quota[1]!), false);
+    assert.equal(accountDisplayStatus(multiProvider), "ready", "healthy sibling provider keeps the whole account ready");
+    assert.equal(canServe(multiProvider), true);
   });
 
   it("searches names, providers and pools, but not hidden emails", () => {
