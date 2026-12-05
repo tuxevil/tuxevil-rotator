@@ -4,21 +4,25 @@ export const COMPACT_SESSION_REQUIRED = "compact_session_required";
 
 /**
  * Fingerprint of one conversation: the model, the tool set, the first
- * user/assistant turns, and an optional stable client/session identifier.
+ * user/assistant turns, and an optional explicit session identifier scoped to
+ * the caller.
  *
  * Measured on production call logs: text alone merges unrelated sessions that
  * open with the same prompt; adding the tool hash and the model removes every
  * cross-tool and cross-model collision. Mixing in an explicit stable session
- * identifier (when the client sends one) or caller key scope also separates
- * distinct sessions that happen to share identical opening turns, while still
- * allowing compaction to produce a new fingerprint because the opening turns
- * change.
+ * identifier (when the client sends one) also separates distinct sessions that
+ * happen to share identical opening turns, while still allowing compaction to
+ * produce a new fingerprint because the opening turns change. Caller identity
+ * (`metadata.user_id`, `user`, or a virtual key) only scopes an explicit
+ * session identifier; it never substitutes for one, because one caller may run
+ * several concurrent conversations.
  *
- * Tradeoff: when a client sends no stable session identifier and shares the
- * same auth scope, two independent sessions with identical model, tool set,
- * and first four turns intentionally fall back to the same content-based
- * fingerprint; once one session is linked to an account, the other may receive
- * `409 compact_session_required` until the link expires or the session compacts.
+ * Tradeoff: when a client sends no explicit stable session identifier, two
+ * independent sessions with identical model, tool set, and first four turns
+ * intentionally fall back to the same content-based fingerprint, even if the
+ * caller differs; once one session is linked to an account, the other may
+ * receive `409 compact_session_required` until the link expires or the session
+ * compacts.
  */
 export const CONVERSATION_FINGERPRINT_TURNS = 4;
 
@@ -76,8 +80,6 @@ function readSessionFromBody(body: unknown): string | null {
     body.prompt_cache_key,
     body.session_id,
     body.conversation_id,
-    metadata?.user_id,
-    body.user,
   ];
   for (const candidate of candidates) {
     const cleaned = normalizeIdentifier(candidate);
@@ -87,10 +89,12 @@ function readSessionFromBody(body: unknown): string | null {
 }
 
 /**
- * Extracts a stable client/session identifier from request headers, request
- * body metadata/fields, and optional caller scope (such as a virtual key hash).
- * Per-request identifiers (e.g. request IDs, idempotency keys, previous_response_id)
- * are deliberately excluded so consecutive turns in one session keep the same ID.
+ * Extracts an explicit stable session/conversation identifier from request
+ * headers/body. Caller identity (body `metadata.user_id` or `user`) and the
+ * optional virtual-key scope only namespace that explicit identifier; neither
+ * one can distinguish sessions on its own. Per-request identifiers (e.g.
+ * request IDs, idempotency keys, previous_response_id) are also deliberately
+ * excluded so consecutive turns in one session keep the same ID.
  */
 export function extractConversationSessionId(
   headers?: Record<string, string | string[] | undefined>,
@@ -99,10 +103,8 @@ export function extractConversationSessionId(
 ): string | null {
   const scope = normalizeIdentifier(clientScope);
   const explicit = readSessionHeader(headers) ?? readSessionFromBody(body);
-  if (scope && explicit) return JSON.stringify([scope, explicit]);
-  if (explicit) return explicit;
-  if (scope) return JSON.stringify([scope]);
-  return null;
+  if (!explicit) return null;
+  return scope ? JSON.stringify([scope, explicit]) : explicit;
 }
 
 function sha256(value: string): string {

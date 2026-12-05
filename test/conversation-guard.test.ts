@@ -126,26 +126,58 @@ describe("extractConversationSessionId", () => {
     );
   });
 
-  it("falls back to stable body identifiers when no session header is present", () => {
+  it("falls back to stable body session identifiers when no session header is present", () => {
     assert.equal(extractConversationSessionId({}, { metadata: { session_id: "meta-1" } }), "meta-1");
     assert.equal(extractConversationSessionId({}, { metadata: { conversation_id: "mc-1" } }), "mc-1");
     assert.equal(extractConversationSessionId({}, { prompt_cache_key: "cache-1" }), "cache-1");
     assert.equal(extractConversationSessionId({}, { session_id: "top-1" }), "top-1");
     assert.equal(extractConversationSessionId({}, { conversation_id: "top-conv-1" }), "top-conv-1");
-    assert.equal(extractConversationSessionId({}, { metadata: { user_id: "claude-sess-1" } }), "claude-sess-1");
-    assert.equal(extractConversationSessionId({}, { user: "user-1" }), "user-1");
   });
 
-  it("isolates different caller scopes and combines scope with explicit session IDs", () => {
-    const keyOnlyA = extractConversationSessionId({}, {}, "key-hash-a");
-    const keyOnlyB = extractConversationSessionId({}, {}, "key-hash-b");
-    const combinedA = extractConversationSessionId({ "x-session-id": "same" }, {}, "key-hash-a");
-    const combinedB = extractConversationSessionId({ "x-session-id": "same" }, {}, "key-hash-b");
-    assert.ok(keyOnlyA);
-    assert.ok(keyOnlyB);
-    assert.notEqual(keyOnlyA, keyOnlyB);
+  it("does not use caller identity (user_id, user, or virtual key) as a session ID", () => {
+    assert.equal(extractConversationSessionId({}, { metadata: { user_id: "caller-1" } }), null);
+    assert.equal(extractConversationSessionId({}, { user: "caller-1" }), null);
+    assert.equal(extractConversationSessionId({}, {}, "key-hash-a"), null);
+    assert.equal(
+      extractConversationSessionId({}, { metadata: { user_id: "caller-1" } }, "key-hash-a"),
+      null,
+    );
+  });
+
+  it("combines caller scope with an explicit session ID when both are present", () => {
+    const combinedA = extractConversationSessionId(
+      { "x-session-id": "same" },
+      {},
+      "key-hash-a",
+    );
+    const combinedB = extractConversationSessionId(
+      { "x-session-id": "same" },
+      {},
+      "key-hash-b",
+    );
+    assert.ok(combinedA);
+    assert.ok(combinedB);
     assert.notEqual(combinedA, combinedB);
-    assert.notEqual(combinedA, keyOnlyA);
+    assert.notEqual(combinedA, "same");
+  });
+
+  it("keeps the content-based fallback when caller identity alone is the only identifier", () => {
+    const firstCaller = extractConversationSessionId(
+      {},
+      { metadata: { user_id: "caller-1" } },
+      "key-hash-a",
+    );
+    const secondCaller = extractConversationSessionId(
+      {},
+      { user: "caller-2" },
+      "key-hash-b",
+    );
+    assert.equal(firstCaller, null);
+    assert.equal(secondCaller, null);
+    assert.equal(
+      conversationFingerprint("m", session, [tool("a")], firstCaller),
+      conversationFingerprint("m", session, [tool("a")], secondCaller),
+    );
   });
 
   it("ignores blank, non-string, and oversized identifiers", () => {

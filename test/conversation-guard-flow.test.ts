@@ -333,14 +333,14 @@ describe("conversation guard across distinct sessions with identical opening tur
 		assert.equal(compacted.status, 200);
 	});
 
-	it("documents the fallback collision when two sessions omit every stable session identifier", async () => {
+	it("documents the fallback collision when caller identity is present but no session identifier is sent", async () => {
 		setAntigravityModelsForTest(["gemini-4-neon-high"]);
 		let reply = { status: 429, contentType: "application/json", body: RESOURCE_EXHAUSTED_BODY };
 		const upstreamState = await startMockUpstream(() => reply);
 		const { rotator, serveAccount } = makeRotator([makeAccount("a@example.com"), makeAccount("b@example.com")]);
 		const port = await startCompatServer(rotator);
 
-		const postChat = () =>
+		const postChat = (user: string) =>
 			fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
@@ -349,18 +349,20 @@ describe("conversation guard across distinct sessions with identical opening tur
 					stream: false,
 					messages: IDENTICAL_OPENING_MESSAGES,
 					tools: IDENTICAL_TOOLS,
+					user,
+					metadata: { user_id: user },
 				}),
 			});
 
 		serveAccount(0);
-		const first = await postChat();
+		const first = await postChat("caller-1");
 		assert.equal(first.status, 409);
 		assert.equal(upstreamState.hits(), 1);
 
-		// Without any session/client identifier, identical opening turns share the fallback fingerprint.
+		// Caller identity is not a session ID: identical opening turns still share the content fallback.
 		reply = { status: 200, contentType: "text/event-stream", body: OK_SSE_BODY };
 		serveAccount(1);
-		const second = await postChat();
+		const second = await postChat("caller-2");
 		assert.equal(second.status, 409);
 		const secondBody = await second.json() as { error?: { code?: string } };
 		assert.equal(secondBody.error?.code, "compact_session_required");
