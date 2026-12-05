@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## [4.7.0] - 2026-12-05
+
+### Added
+
+- **Antigravity.app 2.37.0 wire parity**: Aligns Gemini tool schemas and roles, thinking levels, model aliases, request envelopes, token counting, OAuth/onboarding, gzip handling, and stream continuation with the current Antigravity client. Google kickstart and auto-warmup are opt-in via `TUXEVIL_ROTATOR_GOOGLE_KICKSTART=true`.
+- **Conversation account guard**: Keeps conversations pinned to the account that served them and returns `409 compact_session_required` when an uncompacted conversation would move accounts. Explicit session/conversation IDs are used when supplied; content-based fingerprints remain the fallback. Streaming `/v1/responses` now uses the same guard.
+
+### Fixed
+
+- **Google account policy and sanctions**: Quarantines accounts on ToS violations rather than spreading requests across the pool, distinguishes verification-required and location-ineligible responses, and surfaces provider authentication failures in the dashboard.
+- **Antigravity request compatibility**: Sanitizes incompatible harness prompt preambles, preserves native tool roles and tool-call identifiers, and prevents continuation streams from hanging on partial SSE events.
+- **Sticky quota routing**: Keeps Antigravity conversations on a shared serving account across models and prefers available Free accounts when moving the pool pin.
+- **Streaming Responses compatibility**: Carries original conversation turns, tools, and explicit session IDs through the `/v1/responses` streaming path.
+
+### Contributors
+
+- Thanks to [@javargasm](https://github.com/javargasm) for the Antigravity 2.37.0 parity, account-policy protections, conversation guard, and associated tests in [PR #56](https://github.com/tuxevil/tuxevil-rotator/pull/56).
+
 ## [4.6.2] - 2026-12-03
 
 ### Fixed
