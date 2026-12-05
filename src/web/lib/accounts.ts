@@ -13,7 +13,7 @@ import {
 
 export type AccountFilter = "all" | "serving" | "cooling" | "attention";
 
-export const ACCOUNT_FILTERS: Array<{ id: AccountFilter; label: string; match: (a: { status: AccountState }) => boolean }> = [
+export const ACCOUNT_FILTERS: Array<{ id: AccountFilter; label: string; match: (a: DashboardAccount) => boolean }> = [
   { id: "all", label: "All", match: () => true },
   { id: "serving", label: "Can serve", match: canServe },
   { id: "cooling", label: "Cooling down", match: isCooling },
