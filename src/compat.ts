@@ -2421,6 +2421,8 @@ async function completeResponsesViaRotator(
     rawRequest?: unknown;
     rawResponse?: unknown;
     compressionStats?: CompressionStats | null;
+    /** Original turns and tools, before translation; identifies the conversation for the rotation guard. */
+    conversation?: { model: string; messages: unknown; tools: unknown; sessionId?: string | null };
   },
 ): Promise<{
   completion: CompatCompletion;
@@ -2471,6 +2473,21 @@ async function completeResponsesViaRotator(
       return completion;
     },
     controller.signal,
+    {
+      conversationFingerprint: options?.conversation
+        ? conversationFingerprint(
+            options.conversation.model,
+            options.conversation.messages,
+            options.conversation.tools,
+            options.conversation.sessionId ??
+              extractConversationSessionId(
+                req.headers,
+                options.rawRequest,
+                options.apiKeyHash,
+              ),
+          )
+        : null,
+    },
   ).finally(cleanup);
   if (!outcome.ok) {
     recordCompatFailure(rotator, body, outcome, startedAt, options);
@@ -3740,7 +3757,13 @@ export async function handleOpenAIResponsesCreate(
         callType: "responses",
         apiKeyHash,
         requesterIp: req.socket?.remoteAddress || null,
+        rawRequest: validation.value,
         compressionStats: compRes.stats,
+        conversation: {
+          model: validation.value.model,
+          messages: converted.conversationMessages,
+          tools: validation.value.tools,
+        },
       },
     );
     if (result.status !== 200) {

@@ -69,8 +69,26 @@ export function accountStatus(state: AccountState): StatusMeta {
   return ACCOUNT_STATUS[state] ?? ACCOUNT_STATUS.ready;
 }
 
+/** Present the account as erroring when none of its configured providers can authenticate. */
+export function accountDisplayStatus(account: {
+  status: AccountState;
+  provider?: string;
+  invalidProviders?: Record<string, string>;
+}): AccountState {
+  const providers = providerIds(account);
+  if (
+    (account.status === "ready" || account.status === "active") &&
+    providers.length > 0 &&
+    providers.every((provider) => Boolean(account.invalidProviders?.[provider]))
+  ) {
+    return "error";
+  }
+  return account.status;
+}
+
 export function canServe(account: { status: AccountState }): boolean {
-  return account.status === "active" || account.status === "ready";
+  const status = accountDisplayStatus(account);
+  return status === "active" || status === "ready";
 }
 
 export function isCooling(account: { status: AccountState }): boolean {
@@ -86,7 +104,7 @@ export function needsAttention(account: {
     account.status === "error" ||
     account.status === "disabled" ||
     account.status === "flagged" ||
-    Boolean(account.invalidProviders?.["openai-codex"]) ||
+    Object.keys(account.invalidProviders ?? {}).length > 0 ||
     Boolean(account.authWarning)
   );
 }
@@ -153,6 +171,24 @@ export function quotaProvider(quota: Pick<ModelQuota, "providerId" | "modelKey">
   if (key.startsWith("opencode")) return "opencode-zen";
   if (key.startsWith("openai-codex") || key.startsWith("codex")) return "openai-codex";
   return "google-antigravity";
+}
+
+export function isQuotaProviderInvalid(
+  account: { invalidProviders?: Record<string, string> },
+  quota: Pick<ModelQuota, "providerId" | "modelKey">,
+): boolean {
+  return Boolean(account.invalidProviders?.[quotaProvider(quota)]);
+}
+
+export function invalidProviderMessage(providerId: string, error: string): string {
+  const label = providerLabel(providerId);
+  if (/VALIDATION_REQUIRED|Verify your account to continue/i.test(error)) {
+    return `${label} unavailable: Google requires account verification.`;
+  }
+  if (/TOS_VIOLATION|disabled in this account for violation of Terms of Service/i.test(error)) {
+    return `${label} unavailable: provider disabled this account for a Terms of Service violation.`;
+  }
+  return `${label} unavailable: authentication or provider validation failed.`;
 }
 
 const PROVIDER_ORDER = ["google-antigravity", "ollama", "opencode-zen", "openai-codex"];

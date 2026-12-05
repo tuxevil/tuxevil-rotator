@@ -3,6 +3,7 @@
 import type { DashboardAccount } from "../../dashboard-types.js";
 import {
   canServe,
+  invalidProviderMessage,
   isCooling,
   needsAttention,
   providerIds,
@@ -12,7 +13,7 @@ import {
 
 export type AccountFilter = "all" | "serving" | "cooling" | "attention";
 
-export const ACCOUNT_FILTERS: Array<{ id: AccountFilter; label: string; match: (a: { status: AccountState }) => boolean }> = [
+export const ACCOUNT_FILTERS: Array<{ id: AccountFilter; label: string; match: (a: DashboardAccount) => boolean }> = [
   { id: "all", label: "All", match: () => true },
   { id: "serving", label: "Can serve", match: canServe },
   { id: "cooling", label: "Cooling down", match: isCooling },
@@ -70,6 +71,7 @@ export function matchesQuery(
     account.authWarning?.code ?? "",
     account.authWarning?.message ?? "",
     ...providerIds(account).flatMap((p) => [p, providerLabel(p)]),
+    ...Object.entries(account.invalidProviders ?? {}).flatMap(([provider, error]) => [provider, providerLabel(provider), invalidProviderMessage(provider, error)]),
     ...(account.quota || []).map((quota) => quota.displayName),
   ]
     .join(" ")
