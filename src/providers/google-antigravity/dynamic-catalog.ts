@@ -21,9 +21,38 @@ export interface DynamicModelEntry {
   maxOutputTokens: number;
   thinkingBudget: number;
   minThinkingBudget?: number;
+  thinkingLevel?: string | number;
   isThinking: boolean;
   isTiered: boolean;
   displayName?: string;
+}
+
+const THINKING_LEVEL_NAMES: Record<number, string> = {
+  1: "LOW",
+  2: "MEDIUM",
+  3: "HIGH",
+  4: "MINIMAL",
+  5: "EXTRA_HIGH",
+  6: "MAX",
+  7: "XHIGH",
+};
+
+function normalizeThinkingLevel(value: unknown): string | number | undefined {
+  if (typeof value === "number" && Number.isInteger(value)) {
+    if (value <= 0) return undefined;
+    return THINKING_LEVEL_NAMES[value] ?? value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim().toUpperCase();
+    if (!trimmed || trimmed === "THINKING_LEVEL_UNSPECIFIED" || trimmed === "0") {
+      return undefined;
+    }
+    if (/^\d+$/.test(trimmed)) {
+      return normalizeThinkingLevel(Number.parseInt(trimmed, 10));
+    }
+    return trimmed;
+  }
+  return undefined;
 }
 
 const DEFAULT_ACCOUNT_KEY = "__default__";
@@ -103,9 +132,20 @@ export function parseGoogleQuotaResponse(
     ) {
       info.minThinkingBudget = rawInfo.minThinkingBudget;
     }
+    if (
+      (typeof rawInfo.thinkingLevel === "number" &&
+        Number.isInteger(rawInfo.thinkingLevel) &&
+        rawInfo.thinkingLevel >= 0) ||
+      (typeof rawInfo.thinkingLevel === "string" && rawInfo.thinkingLevel.trim())
+    ) {
+      info.thinkingLevel = typeof rawInfo.thinkingLevel === "string"
+        ? rawInfo.thinkingLevel.trim()
+        : rawInfo.thinkingLevel;
+    }
     for (
       const field of [
         "supportsThinking",
+        "supportsAdaptiveThinking",
         "supportsImages",
         "supportsVideo",
       ] as const
@@ -186,7 +226,7 @@ function familyDefaults(
       multimodal: true,
       tools: true,
       maxOutputTokens: 64_000,
-      thinkingBudget: 32_768,
+      thinkingBudget: -1,
       isThinking: true,
     };
   }
@@ -314,22 +354,33 @@ export class DynamicModelRegistry {
               maxOutputTokens: staticSpec.maxOutputTokens,
               thinkingBudget: staticSpec.thinkingBudget,
               minThinkingBudget: staticSpec.minThinkingBudget,
+              ...(staticSpec.thinkingLevel !== undefined
+                ? { thinkingLevel: staticSpec.thinkingLevel }
+                : {}),
               isThinking: staticSpec.isThinking,
             }
           : {}),
       };
       const isTiered = lowerId.includes("-tiered") || tieredIds.has(lowerId);
       const hasThinkingBudget = typeof info.thinkingBudget === "number";
+      const thinkingLevel =
+        info.thinkingLevel !== undefined
+          ? normalizeThinkingLevel(info.thinkingLevel)
+          : hasThinkingBudget || info.supportsAdaptiveThinking === true
+            ? undefined
+            : defaults.thinkingLevel;
       const thinkingBudget = hasThinkingBudget
         ? info.thinkingBudget!
-        : isTiered
+        : isTiered || thinkingLevel !== undefined || info.supportsAdaptiveThinking === true
           ? -1
           : defaults.thinkingBudget;
       const isThinking = typeof info.supportsThinking === "boolean"
         ? info.supportsThinking
         : hasThinkingBudget
           ? thinkingBudget !== 0
-          : defaults.isThinking;
+          : thinkingLevel !== undefined || info.supportsAdaptiveThinking === true
+            ? true
+            : defaults.isThinking;
       const hasMultimodalMetadata =
         typeof info.supportsImages === "boolean" || typeof info.supportsVideo === "boolean";
 
@@ -353,6 +404,7 @@ export class DynamicModelRegistry {
           typeof info.minThinkingBudget === "number"
             ? info.minThinkingBudget
             : defaults.minThinkingBudget,
+        ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
         isThinking,
         isTiered,
         displayName: info.displayName ?? previous?.get(lowerId)?.displayName ?? normalizedId,
@@ -565,6 +617,10 @@ export class DynamicModelRegistry {
           raw.quotaPool !== "__proto__" &&
           raw.quotaPool !== "constructor" &&
           raw.quotaPool !== "prototype";
+        const validThinkingLevel =
+          raw.thinkingLevel === undefined ||
+          (typeof raw.thinkingLevel === "string" && raw.thinkingLevel.trim().length > 0) ||
+          (typeof raw.thinkingLevel === "number" && Number.isInteger(raw.thinkingLevel) && raw.thinkingLevel > 0);
         if (typeof raw.id !== "string" || !isDiscoverableModelId(raw.id) ||
           typeof raw.family !== "string" || !isSafeModelId(raw.family) ||
           !validPool ||
@@ -572,6 +628,7 @@ export class DynamicModelRegistry {
           typeof raw.thinkingBudget !== "number" || !Number.isFinite(raw.thinkingBudget) || raw.thinkingBudget < -1 ||
           (raw.thinkingBudget < 0 && raw.thinkingBudget !== -1) ||
           (raw.minThinkingBudget !== undefined && (typeof raw.minThinkingBudget !== "number" || !Number.isFinite(raw.minThinkingBudget) || raw.minThinkingBudget < 0)) ||
+          !validThinkingLevel ||
           !["multimodal", "tools", "isThinking", "isTiered"].every((key) => typeof raw[key] === "boolean") ||
           (raw.displayName !== undefined && typeof raw.displayName !== "string")) {
           valid = false;
@@ -585,6 +642,14 @@ export class DynamicModelRegistry {
           maxOutputTokens: raw.maxOutputTokens as number,
           thinkingBudget: raw.thinkingBudget as number,
           ...(raw.minThinkingBudget !== undefined ? { minThinkingBudget: raw.minThinkingBudget as number } : {}),
+          ...(raw.thinkingLevel !== undefined
+            ? {
+                thinkingLevel:
+                  typeof raw.thinkingLevel === "string"
+                    ? raw.thinkingLevel.trim()
+                    : (raw.thinkingLevel as number),
+              }
+            : {}),
           multimodal: raw.multimodal as boolean,
           tools: raw.tools as boolean,
           isThinking: raw.isThinking as boolean,
@@ -704,6 +769,9 @@ export class DynamicModelRegistry {
       thinkingBudget: entry.thinkingBudget,
       ...(entry.minThinkingBudget !== undefined
         ? { minThinkingBudget: entry.minThinkingBudget }
+        : {}),
+      ...(entry.thinkingLevel !== undefined
+        ? { thinkingLevel: entry.thinkingLevel }
         : {}),
       isThinking: entry.isThinking,
       contextWindow: entry.ctx,

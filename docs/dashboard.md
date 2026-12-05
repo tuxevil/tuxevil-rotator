@@ -37,6 +37,8 @@ Every page uses the same labels. The value in parentheses is what `/api/status` 
 | **Quarantined** (`flagged`) | Flagged by the provider or quarantined by an operator; excluded from routing until restored |
 | **Off** (`off`) | Every provider on the account is turned off on the [Models page](#models); it stays signed in and gets no traffic |
 
+An explicit Antigravity Terms of Service suspension (`403`) quarantines the affected account when detected during generation, Kickstart, or quota polling. The quarantine survives a restart and other accounts remain available. Re-authentication updates the credential; wait for Google to lift the suspension before restoring the account to rotation.
+
 | Routing state | Meaning |
 |---|---|
 | **Routing healthy** (`healthy`) | Requests are being served |

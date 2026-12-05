@@ -1,3 +1,8 @@
+import {
+  COMPACT_SESSION_REQUIRED,
+  conversationFingerprint,
+  extractConversationSessionId,
+} from "./conversation-guard.js";
 import { gateOllamaOutput } from "./ollama-output-gate.js";
 import { markEmptyAutoOutput } from "./auto-output-health.js";
 import { classifyAccessObservation } from "./access-evidence.js";
@@ -422,6 +427,28 @@ export function anthropicToOpenAIChatRequest(
       ...(systemText ? [{ role: "system" as const, content: systemText }] : []),
       ...convertedMessages,
     ],
+  };
+}
+
+/**
+ * The 409 that asks the client to compact the session. It never carries a
+ * wait: the client compacts and retries at once, so Google's quota wait is not
+ * forwarded. Returns null for any other failure.
+ */
+export function compactSessionResponse(
+  status: number,
+  errorText: string | undefined,
+): { status: 409; body: Record<string, unknown>; headers: Record<string, string> } | null {
+  if (status !== 409 || errorText?.split(";")[0]?.trim() !== COMPACT_SESSION_REQUIRED) return null;
+  return {
+    status: 409,
+    body: {
+      error: {
+        message: "Conversation is linked to another account. Compact the session before retrying.",
+        code: COMPACT_SESSION_REQUIRED,
+      },
+    },
+    headers: {},
   };
 }
 
@@ -2394,6 +2421,8 @@ async function completeResponsesViaRotator(
     rawRequest?: unknown;
     rawResponse?: unknown;
     compressionStats?: CompressionStats | null;
+    /** Original turns and tools, before translation; identifies the conversation for the rotation guard. */
+    conversation?: { model: string; messages: unknown; tools: unknown; sessionId?: string | null };
   },
 ): Promise<{
   completion: CompatCompletion;
@@ -2444,6 +2473,21 @@ async function completeResponsesViaRotator(
       return completion;
     },
     controller.signal,
+    {
+      conversationFingerprint: options?.conversation
+        ? conversationFingerprint(
+            options.conversation.model,
+            options.conversation.messages,
+            options.conversation.tools,
+            options.conversation.sessionId ??
+              extractConversationSessionId(
+                req.headers,
+                options.rawRequest,
+                options.apiKeyHash,
+              ),
+          )
+        : null,
+    },
   ).finally(cleanup);
   if (!outcome.ok) {
     recordCompatFailure(rotator, body, outcome, startedAt, options);
@@ -2498,6 +2542,8 @@ async function completeViaRotator(
     rawResponse?: unknown;
     compressionStats?: CompressionStats | null;
     autoRecoveryEnabled?: boolean;
+    /** Original turns and tools, before translation; identifies the conversation for the rotation guard. */
+    conversation?: { model: string; messages: unknown; tools: unknown; sessionId?: string | null };
   },
 ): Promise<{
   completion: CompatCompletion;
@@ -2601,7 +2647,22 @@ async function completeViaRotator(
         }
       },
       controller.signal,
-      { autoRecovery: options?.autoRecoveryEnabled === true && body.displayModel?.toLowerCase() === "auto" },
+      {
+        autoRecovery: options?.autoRecoveryEnabled === true && body.displayModel?.toLowerCase() === "auto",
+        conversationFingerprint: options?.conversation
+          ? conversationFingerprint(
+            options.conversation.model,
+            options.conversation.messages,
+            options.conversation.tools,
+            options.conversation.sessionId ??
+              extractConversationSessionId(
+                req.headers,
+                options.rawRequest,
+                options.apiKeyHash,
+              ),
+          )
+          : null,
+      },
     );
 
   let outcome: RotationOutcome<CompatCompletion>;
@@ -3142,6 +3203,8 @@ export async function handleGeminiGenerateContent(
     rawRequest: parsed,
   });
   if (result.status !== 200) {
+    const compact = compactSessionResponse(result.status, result.errorText);
+    if (compact) return writeJson(res, compact.status, compact.body, compact.headers);
     const retrySec = extractRetryAfterSeconds(result.errorText);
     const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
     const message = retrySec
@@ -3448,6 +3511,7 @@ async function handleChatCompletions(
       rawRequest: validation.value,
       compressionStats: compRes.stats,
       autoRecoveryEnabled: autoRequested,
+      conversation: { model: routedRequest.model, messages: validation.value.messages, tools: validation.value.tools },
     },
   );
   if (autoRequested && await recoverAutoChatCandidate(
@@ -3467,6 +3531,8 @@ async function handleChatCompletions(
   if (result.status !== 200) {
     logCompatFailure("OpenAI", result.status, validation.value.model);
     if (!res.headersSent) {
+      const compact = compactSessionResponse(result.status, result.errorText);
+      if (compact) return writeJson(res, compact.status, compact.body, compact.headers);
       const retrySec = extractRetryAfterSeconds(result.errorText);
       const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
       const message = retrySec
@@ -3691,11 +3757,19 @@ export async function handleOpenAIResponsesCreate(
         callType: "responses",
         apiKeyHash,
         requesterIp: req.socket?.remoteAddress || null,
+        rawRequest: validation.value,
         compressionStats: compRes.stats,
+        conversation: {
+          model: validation.value.model,
+          messages: converted.conversationMessages,
+          tools: validation.value.tools,
+        },
       },
     );
     if (result.status !== 200) {
       responsesStore.delete(responseId);
+      const compact = compactSessionResponse(result.status, result.errorText);
+      if (compact && !res.headersSent) return writeJson(res, compact.status, compact.body, compact.headers);
       if (!res.headersSent)
         return writeJson(res, result.status, {
           error: {
@@ -3736,10 +3810,13 @@ export async function handleOpenAIResponsesCreate(
       requesterIp: req.socket?.remoteAddress || null,
       rawRequest: validation.value,
       compressionStats: compRes.stats,
+      conversation: { model: validation.value.model, messages: converted.conversationMessages, tools: validation.value.tools },
     },
   );
   if (result.status !== 200) {
     responsesStore.delete(responseId);
+    const compact = compactSessionResponse(result.status, result.errorText);
+    if (compact) return writeJson(res, compact.status, compact.body, compact.headers);
     return writeJson(res, result.status, {
       error: {
         message: result.errorText || "Upstream error",
@@ -3972,11 +4049,20 @@ export async function handleAnthropicMessages(
       requesterIp: req.socket?.remoteAddress || null,
       rawRequest: validation.value,
       compressionStats: compRes.stats,
+      // The validator keeps `tools` at runtime; the Anthropic type omits it.
+      conversation: { model: anthropicReq.model, messages: anthropicReq.messages, tools: (routedValidation as Record<string, unknown>).tools },
     },
   );
   if (result.status !== 200) {
     logCompatFailure("Anthropic", result.status, validation.value.model);
     if (!res.headersSent) {
+      const compact = compactSessionResponse(result.status, result.errorText);
+      if (compact) {
+        return writeJson(res, compact.status, {
+          type: "error",
+          error: { type: "invalid_request_error", message: String((compact.body.error as { message: string }).message) },
+        }, compact.headers);
+      }
       const retrySec = extractRetryAfterSeconds(result.errorText);
       const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
       const message = retrySec

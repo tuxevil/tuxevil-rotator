@@ -190,6 +190,20 @@ The proxy detects blocked/suspended accounts at three levels:
 
 Flagged accounts are **immediately excluded** from all model routing. If the reason looks serious enough (ToS, abuse, infringement, suspension, or ban language), the rotator also enables a global **protective pause** that stops all routing for `protectivePauseMs` (default: 6 hours). The dashboard marks the account **Quarantined** and lists it under **Needs you** on the Overview with the error message, what to do about it, and a **Restore** action for when the provider-side block is resolved.
 
+## Conversation Guard
+
+To avoid replaying an in-progress multi-turn conversation onto a different Google account after a quota or capacity failure, the proxy links conversations (4+ user/assistant turns) to the account that served them. When a linked conversation hits `RESOURCE_EXHAUSTED` or is admitted on another account, the proxy returns `409` with `error.code = "compact_session_required"` (and no `Retry-After`) so the client compacts and starts a fresh history before continuing.
+
+The conversation fingerprint combines:
+
+- The routed model and the hash of the tool definitions
+- The first four user/assistant turns (`CONVERSATION_FINGERPRINT_TURNS = 4`, ignoring system prompts)
+- An explicit stable session/conversation identifier when available: headers `X-Session-Id`, `X-Session-Affinity`, `X-Conversation-Id`, or `session_id`; body fields `metadata.session_id`, `metadata.conversation_id`, `prompt_cache_key`, `session_id`, or `conversation_id`. Caller identity (`metadata.user_id`, `user`, and the virtual API key scope) only namespaces that explicit identifier; it never distinguishes sessions, because one caller can run concurrent conversations.
+
+Compacting a session changes its opening turns (or drops the turn count below four), producing a new fingerprint so another account can serve it even if the client reuses the same session identifier.
+
+**Tradeoff when no explicit session identifier is available:** `metadata.user_id`, `user`, and virtual API key scope identify callers, not sessions, so two independent sessions from the same caller (or from different callers) fall back to the same content-based fingerprint when both start with the exact same model, tool set, and first four turns. Once one is linked to an account, the other may receive `409 compact_session_required` until the link expires (24 hours) or the session compacts. Clients running concurrent or repeated sessions with identical opening turns should send an explicit stable identifier such as `X-Session-Id`, `metadata.session_id`, or `prompt_cache_key`.
+
 ## Circuit Breakers
 
 - **Project circuit breaker** — Pauses a `projectId`+model combination after N unique accounts get 429'd within a rolling window. Prevents cascade-burning sibling accounts on the same project.

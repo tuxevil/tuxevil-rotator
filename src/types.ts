@@ -322,6 +322,23 @@ function getActiveModelAliases(): Record<string, string> {
   return modelAliasesOverride ?? DEFAULT_MODEL_ALIASES;
 }
 
+// Antigravity.app 2.37.0 codeassistclient.init: names its own UI uses that
+// Google serves under another model id. The CCPA map is applied before every
+// streamGenerateContent; the orchestrator/worker map backs the synthetic
+// models from synthesizeOrchestratorModels.
+const ANTIGRAVITY_WIRE_MODEL_REWRITES: Record<string, string> = {
+  "gemini-2.5-pro-windsurf": "gemini-2.5-pro",
+  "claude-sonnet-4@20250514": "claude-sonnet-4",
+  "claude-sonnet-4-5@20250929": "claude-sonnet-4-5",
+  "gemini-pro-orchestrator": "gemini-4-carbon-high",
+  "gemini-flash-worker-agy": "gemini-4-hydrogen-high",
+};
+
+/** Upstream model id Antigravity.app puts on the wire for `model`. */
+export function antigravityWireModel(model: string): string {
+  return ANTIGRAVITY_WIRE_MODEL_REWRITES[model.trim().toLowerCase()] ?? model;
+}
+
 /**
  * Translate a model name to its upstream equivalent. Exact-match lookup
  * (case-insensitive). Returns the original model if no alias is configured.
@@ -350,7 +367,9 @@ export interface GoogleQuotaResponse {
       maxOutputTokens?: number;
       thinkingBudget?: number;
       minThinkingBudget?: number;
+      thinkingLevel?: string | number;
       supportsThinking?: boolean;
+      supportsAdaptiveThinking?: boolean;
       supportsImages?: boolean;
       supportsVideo?: boolean;
     }
@@ -365,6 +384,7 @@ export interface ModelSpecConfig {
   maxOutputTokens?: number;
   thinkingBudget?: number; // -1 = adaptive (model decides), >=0 = fixed
   minThinkingBudget?: number;
+  thinkingLevel?: string | number;
   isThinking?: boolean;
   contextWindow?: number;
 }
@@ -568,6 +588,17 @@ export function resolveDisplayModelKey(
   return requestModel;
 }
 
+export interface AntigravitySanction {
+  operation:
+    | "generation" | "kickstart" | "benchmark" | "access-probe"
+    | "loadCodeAssist" | "listExperiments" | "onboardUser" | "countTokens"
+    | "fetchAvailableModels" | "retrieveUserQuota" | "retrieveUserQuotaSummary"
+    | "fetchQuotaStatus";
+  httpStatus: 403;
+  googleStatus?: "PERMISSION_DENIED";
+  googleReason?: string;
+}
+
 // Runtime state for a single account
 export interface AccountRuntime {
   config: AccountConfig;
@@ -590,6 +621,10 @@ export interface AccountRuntime {
     inferenceTrafficMigration?: boolean | null;
     /** `dark-launch-aicode-quota-status`: shadow fetchQuotaStatus next to CCPA quota. */
     darkLaunchAicodeQuotaStatus?: boolean | null;
+    /** `generic-system-prompt`: selects the Antigravity identity prompt variant. */
+    genericSystemPrompt?: boolean | null;
+    /** `gzip-request-min-bytes`: gzip inference bodies at/above this size; 0 = off. */
+    gzipRequestMinBytes?: number | null;
     userTierId?: string | null;
   };
   /** Cached Google AICode runtime discovery (fetchConfig/fetchLicenses/cooldown). */
@@ -636,6 +671,7 @@ export interface AccountRuntime {
   // Status
   lastUsed: number;
   lastError: string | null;
+  antigravitySanction?: AntigravitySanction;
   consecutiveErrors: number;
   disabled: boolean; // permanently disabled (revoked token, etc.)
   flagged: boolean; // flagged for infringement/abuse by Google
@@ -713,6 +749,8 @@ export interface PersistedState {
   allowFreshWindowStarts?: boolean;
   autoWarmupEnabled?: boolean;
   safety?: PersistedSafetyState;
+  /** Conversation fingerprint -> account that served it; a different account must wait for compaction. */
+  conversationLinks?: Record<string, { expiresAt: number; account: string }>;
   /** Models-page account switches keyed by getAccountIdentity; authoritative when present. */
   disabledProvidersByAccount?: Record<string, string[]>;
   accounts: Record<
@@ -727,6 +765,7 @@ export interface PersistedState {
       disabled: boolean;
       flagged: boolean;
       flagReason?: string | null;
+      antigravitySanction?: AntigravitySanction;
       allowFreshWindowStartsOverride?: boolean;
       disabledProviders?: string[];
     }
@@ -771,6 +810,8 @@ export interface StatusResponse {
   operatorControls: {
     allowFreshWindowStarts: boolean;
     autoWarmupEnabled: boolean;
+    /** Google kickstarts need TUXEVIL_ROTATOR_GOOGLE_KICKSTART=true. */
+    googleKickstartEnabled?: boolean;
   };
   security: {
     adminTokenConfigured: boolean;
@@ -856,6 +897,7 @@ export interface AccountStatus {
   cooldownsByModel: Record<string, number>;
   lastUsed: number;
   lastError: string | null;
+  antigravitySanction?: AntigravitySanction;
   consecutiveErrors: number;
   hasValidToken: boolean;
   /** Provider-scoped authentication failures; sibling providers may remain usable. */
@@ -1464,9 +1506,9 @@ export const TAGS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const ANTIGRAVITY_VERSION =
   rotatorEnv("ANTIGRAVITY_VERSION") ||
   process.env.PI_AI_ANTIGRAVITY_VERSION ||
-  "2.35.2";
+  "2.37.0";
 export const ANTIGRAVITY_BUILD_CL =
-  rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1029311855";
+  rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1033035865";
 const ANTIGRAVITY_OS_TYPE =
   process.platform === "win32" ? "windows" : process.platform;
 const ANTIGRAVITY_ARCH =
@@ -1479,6 +1521,12 @@ export const QUOTA_USER_AGENT =
   DEFAULT_ANTIGRAVITY_USER_AGENT;
 export const REQUEST_USER_AGENT =
   rotatorEnv("REQUEST_USER_AGENT") || QUOTA_USER_AGENT;
+// language_server refreshes tokens through golang.org/x/oauth2 on a plain Go
+// http.Client, which sends Go's default User-Agent to oauth2.googleapis.com.
+export const OAUTH_TOKEN_USER_AGENT =
+  rotatorEnv("OAUTH_TOKEN_USER_AGENT") || "Go-http-client/1.1";
+// codeassistclient.init: USER_INFO_OVERRIDE_URL or the v2 userinfo endpoint.
+export const GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo";
 export function resolveAntigravityProtoPlatform(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
@@ -1515,10 +1563,20 @@ export const REQUEST_CLIENT_METADATA =
     platform: "MACOS",
     pluginType: "GEMINI",
   });
-export const ANTIGRAVITY_IDENTITY_PROMPT =
+// Antigravity.app `antigravity_identity` template (non-autonomous). Google ties
+// it to prediction_service/config/abuse.pi, so the text must match the app.
+/** Identity when the account's `generic-system-prompt` experiment is on. */
+export const ANTIGRAVITY_IDENTITY_PROMPT_GENERIC =
+  "You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n" +
+  "You are working with a USER to solve their task.\n" +
+  "The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.";
+/** Identity when the account's `generic-system-prompt` experiment is off. */
+export const ANTIGRAVITY_IDENTITY_PROMPT_LEGACY =
   "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.\n" +
   "You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.\n" +
   "The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.";
+/** Default identity when the account's experiment is unknown (rolled out to all observed accounts). */
+export const ANTIGRAVITY_IDENTITY_PROMPT = ANTIGRAVITY_IDENTITY_PROMPT_GENERIC;
 
 // ── Virtual Keys & Spend Logging ─────────────────────────────────────
 

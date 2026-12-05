@@ -618,7 +618,7 @@ describe("compat adapters", () => {
 		const reqStr = JSON.stringify(body.request);
 		// Check that the tool call and response are correctly structured
 		assert.match(reqStr, /"functionCall":\{"id":"tool_call_xyz","name":"lookup","args":\{"q":"pi"\}\}/);
-		assert.match(reqStr, /"functionResponse":\{"id":"tool_call_xyz","name":"lookup","response":\{"value":"3\.14159"\}|\{"content":"3\.14159"\}|\{"text":"3\.14159"\}|3\.14159\}/);
+		assert.match(reqStr, /"functionResponse":\{"id":"tool_call_xyz","name":"lookup","response":\{"output":"3\.14159"\}\}/);
 	});
 });
 

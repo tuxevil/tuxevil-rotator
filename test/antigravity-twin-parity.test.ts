@@ -4,6 +4,7 @@ import { afterEach, describe, it } from "node:test";
 import { forwardCodeAssistRequest, validateCodeAssistPayload } from "../src/providers/google-antigravity/code-assist.js";
 import { forwardRequest, getBenchmarkSpec } from "../src/providers/google-antigravity/forward.js";
 import { getProviderAdapter } from "../src/providers/registry.js";
+import { applyAntigravityTwinPayload, resolveAntigravityIdentityPrompt } from "../src/providers/google-antigravity/twin-payload.js";
 import {
 	computeAntigravityRequestId,
 	computeAntigravitySessionId,
@@ -40,6 +41,8 @@ import {
 	ANTIGRAVITY_CLIENT_METADATA,
 	ANTIGRAVITY_ENDPOINTS,
 	ANTIGRAVITY_IDENTITY_PROMPT,
+	ANTIGRAVITY_IDENTITY_PROMPT_GENERIC,
+	ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
 	ANTIGRAVITY_BUILD_CL,
 	ANTIGRAVITY_VERSION,
 	MODEL_PRICING,
@@ -120,10 +123,10 @@ afterEach(() => {
 describe("Antigravity IDE/CLI twin parity", () => {
 	it("matches User-Agent, version, and ProtoJSON platform metadata", () => {
 		if (!process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION && !process.env.ANTIGRAVITY_VERSION && !process.env.PI_AI_ANTIGRAVITY_VERSION) {
-			assert.equal(ANTIGRAVITY_VERSION, "2.35.2");
+			assert.equal(ANTIGRAVITY_VERSION, "2.37.0");
 		}
 		if (!process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_BUILD_CL && !process.env.ANTIGRAVITY_BUILD_CL) {
-			assert.equal(ANTIGRAVITY_BUILD_CL, "1029311855");
+			assert.equal(ANTIGRAVITY_BUILD_CL, "1033035865");
 		}
 		assert.match(
 			DEFAULT_ANTIGRAVITY_USER_AGENT,
@@ -149,6 +152,12 @@ describe("Antigravity IDE/CLI twin parity", () => {
 		assert.equal(computeAntigravitySessionId("foobar"), "-8821353812377114648");
 		assert.equal(computeAntigravitySessionId("seed-alpha"), computeAntigravitySessionId("seed-alpha"));
 		assert.notEqual(computeAntigravitySessionId("seed-alpha"), computeAntigravitySessionId("seed-beta"));
+		const conversation = { request: { contents: [{ role: "user", parts: [{ text: "hola" }] }], sessionId: "conv-1" } };
+		const sessionFor = (scope: string) =>
+			(applyAntigravityTwinPayload(structuredClone(conversation), { sessionScope: scope }).request as { sessionId: string }).sessionId;
+		assert.equal(sessionFor("account-a"), sessionFor("account-a"));
+		assert.notEqual(sessionFor("account-a"), sessionFor("account-b"));
+		assert.match(sessionFor("account-a"), /^-?\d+$/);
 		assert.match(computeAntigravityRequestId("agent"), /^agent\/[0-9a-f-]{36}$/);
 
 		assert.equal(wrapAntigravityUserRequest("fix build"), "<USER_REQUEST>\nfix build\n</USER_REQUEST>");
@@ -168,6 +177,100 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			`${ANTIGRAVITY_IDENTITY_PROMPT}\n\nCustom prompt`,
 		);
 		assert.equal(composeAntigravitySystemInstruction("", "passthrough"), null);
+	});
+
+	it("matches the Antigravity.app 2.37.0 antigravity_identity template for both generic-system-prompt variants", () => {
+		assert.equal(
+			ANTIGRAVITY_IDENTITY_PROMPT_GENERIC,
+			"You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n" +
+				"You are working with a USER to solve their task.\n" +
+				"The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.",
+		);
+		assert.equal(
+			ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
+			"You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.\n" +
+				"You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.\n" +
+				"The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.",
+		);
+		assert.equal(ANTIGRAVITY_IDENTITY_PROMPT, ANTIGRAVITY_IDENTITY_PROMPT_GENERIC);
+
+		// Account flag decides the variant; unknown defaults to generic (rolled out everywhere).
+		assert.equal(resolveAntigravityIdentityPrompt({}), ANTIGRAVITY_IDENTITY_PROMPT_GENERIC);
+		const withFlag = (genericSystemPrompt: boolean | null) =>
+			({
+				aicodeEligibility: {
+					credentialGeneration: "g",
+					checkedAt: 0,
+					personalConsumer: true,
+					useAicodeMendel: true,
+					genericSystemPrompt,
+				},
+			}) as Pick<AccountRuntime, "aicodeEligibility">;
+		assert.equal(resolveAntigravityIdentityPrompt(withFlag(true)), ANTIGRAVITY_IDENTITY_PROMPT_GENERIC);
+		assert.equal(resolveAntigravityIdentityPrompt(withFlag(null)), ANTIGRAVITY_IDENTITY_PROMPT_GENERIC);
+		assert.equal(resolveAntigravityIdentityPrompt(withFlag(false)), ANTIGRAVITY_IDENTITY_PROMPT_LEGACY);
+
+		// A payload composed with one variant is swapped, never stacked.
+		assert.equal(
+			composeAntigravitySystemInstruction(
+				`${ANTIGRAVITY_IDENTITY_PROMPT_GENERIC}\n\nClient rules`,
+				"twin",
+				ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
+			),
+			`${ANTIGRAVITY_IDENTITY_PROMPT_LEGACY}\n\nClient rules`,
+		);
+		assert.equal(
+			composeAntigravitySystemInstruction(
+				`${ANTIGRAVITY_IDENTITY_PROMPT_LEGACY}\n\nClient rules`,
+				"twin",
+				ANTIGRAVITY_IDENTITY_PROMPT_GENERIC,
+			),
+			`${ANTIGRAVITY_IDENTITY_PROMPT_GENERIC}\n\nClient rules`,
+		);
+		assert.equal(
+			composeAntigravitySystemInstruction("", "twin", ANTIGRAVITY_IDENTITY_PROMPT_LEGACY),
+			ANTIGRAVITY_IDENTITY_PROMPT_LEGACY,
+		);
+	});
+
+	it("sends the identity variant of the target account on the wire", async () => {
+		const { server, url, captures } = await startCaptureServer(() => ({
+			status: 200,
+			headers: { "Content-Type": "text/event-stream" },
+			body: 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}}\n\n',
+		}));
+		endpointOverrides.splice(0, endpointOverrides.length, url);
+		try {
+			// Compat translation composes the default (generic) identity before the account is known.
+			const compatBody = openAIToAntigravityBody({
+				model: "gemini-3.8-flash-high",
+				messages: [
+					{ role: "system", content: "Client rules" },
+					{ role: "user", content: "hi" },
+				],
+			}) as RequestBody;
+
+			const legacyAccount = createTwinAccount();
+			legacyAccount.aicodeEligibility = {
+				credentialGeneration: "g",
+				checkedAt: 0,
+				personalConsumer: true,
+				useAicodeMendel: true,
+				genericSystemPrompt: false,
+			};
+			await forwardRequest(legacyAccount, structuredClone(compatBody), {}, undefined, { apiRetry: false });
+			await forwardRequest(createTwinAccount(), structuredClone(compatBody), {}, undefined, { apiRetry: false });
+
+			const systemText = (i: number) =>
+				(JSON.parse(captures[i].body).request.systemInstruction.parts[0].text as string);
+			assert.equal(systemText(0), `${ANTIGRAVITY_IDENTITY_PROMPT_LEGACY}\n\nClient rules`);
+			assert.equal(systemText(1), `${ANTIGRAVITY_IDENTITY_PROMPT_GENERIC}\n\nClient rules`);
+			for (const i of [0, 1]) {
+				assert.equal(systemText(i).split("You are Antigravity").length - 1, 1, "exactly one identity");
+			}
+		} finally {
+			await stopServer(server);
+		}
 	});
 
 	it("preserves systemInstruction for Gemini thinking models, uses camelCase Claude thinkingConfig, and stamps tracking IDs", () => {
@@ -257,7 +360,7 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			assert.equal(headers["content-type"], "application/json");
 			assert.equal(headers["user-agent"], DEFAULT_ANTIGRAVITY_USER_AGENT);
 			assert.equal(headers["x-goog-request-reason"], "code_assist_agent");
-			assert.equal(headers["x-goog-user-project"], "billing-proj");
+			assert.equal(headers["x-goog-user-project"], undefined);
 			assert.equal(headers["x-goog-api-client"], undefined);
 			assert.equal(headers["client-metadata"], undefined);
 			assert.equal(headers["anthropic-beta"], undefined);
@@ -337,6 +440,42 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			assert.equal(payload.cloudaicompanionProject, "twin-project-123");
 			assert.equal("cloudaicompanion_project" in payload, false);
 			assert.deepEqual(payload.metadata, ANTIGRAVITY_CLIENT_METADATA);
+		} finally {
+			await stopServer(server);
+		}
+	});
+
+	it("sends countTokens as the single-field v1internal envelope { request }", async () => {
+		const { server, url, captures } = await startCaptureServer(() => ({
+			status: 200,
+			body: JSON.stringify({ totalTokens: 3 }),
+		}));
+		endpointOverrides.splice(0, endpointOverrides.length, url);
+
+		try {
+			assert.throws(() => validateCodeAssistPayload("countTokens", { model: "gemini-3-flash" }));
+			assert.throws(() => validateCodeAssistPayload("countTokens", { request: {} }));
+			assert.doesNotThrow(() =>
+				validateCodeAssistPayload("countTokens", { request: { model: "models/gemini-3-flash" } }),
+			);
+
+			const contents = [{ role: "user", parts: [{ text: "hi" }] }];
+			await forwardCodeAssistRequest(createTwinAccount(), "countTokens", {
+				model: "gemini-3-flash",
+				project: "caller-project",
+				request: { contents },
+			}, {});
+			await forwardCodeAssistRequest(createTwinAccount(), "countTokens", {
+				request: { model: "models/gemini-3-flash", contents },
+			}, {});
+
+			for (const capture of captures) {
+				assert.equal(capture.url, "/v1internal:countTokens");
+				assert.deepEqual(JSON.parse(capture.body), {
+					request: { model: "models/gemini-3-flash", contents },
+				});
+			}
+			assert.equal(captures.length, 2);
 		} finally {
 			await stopServer(server);
 		}
@@ -704,13 +843,16 @@ describe("Antigravity IDE/CLI twin parity", () => {
 				sessionId?: string;
 				systemInstruction?: { role?: string; parts?: Array<{ text?: string }> };
 				contents?: Array<{ role?: string; parts?: Array<{ text?: string }> }>;
+				generationConfig?: Record<string, unknown>;
 			};
 			assert.match(String(kickReq.sessionId), /^-?\d+$/);
 			assert.equal("role" in (kickReq.systemInstruction ?? {}), false);
 			assert.deepEqual(kickReq.systemInstruction, {
 				parts: [{ text: ANTIGRAVITY_IDENTITY_PROMPT }],
 			});
-			assert.equal(kickReq.contents?.[0]?.parts?.[0]?.text, "<USER_REQUEST>\n.\n</USER_REQUEST>");
+			assert.equal(kickReq.contents?.[0]?.parts?.[0]?.text, "<USER_REQUEST>\nHola\n</USER_REQUEST>");
+			assert.equal(kickReq.generationConfig, undefined);
+			assert.equal(res.response.bodyUsed, true);
 		} finally {
 			await stopServer(server);
 		}
@@ -731,7 +873,8 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			account.tokenExpires = 0;
 			await googleAdapter.ensureValidToken(account);
 			assert.equal(oauthHeaders.length, 1);
-			assert.equal(oauthHeaders[0]["user-agent"], DEFAULT_ANTIGRAVITY_USER_AGENT);
+			// language_server refreshes through golang.org/x/oauth2 on Go's default client.
+			assert.equal(oauthHeaders[0]["user-agent"], "Go-http-client/1.1");
 		} finally {
 			globalThis.fetch = originalFetch;
 		}
@@ -785,6 +928,26 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			assert.equal(primaryHits, 2);
 			assert.equal(backupHits, 0);
 			assert.equal(primaryHeaders[1]["x-goog-user-project"], undefined);
+
+			const prevDevProject = process.env.AICODE_DEV_PROJECT;
+			process.env.AICODE_DEV_PROJECT = "dev-billing-proj";
+			try {
+				await forwardRequest(
+					account,
+					{
+						project: "ignored",
+						model: "gemini-3-flash",
+						request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+					},
+					{ "x-goog-user-project": "caller-should-not-win" },
+					undefined,
+					{ apiRetry: false },
+				);
+				assert.equal(primaryHeaders[2]["x-goog-user-project"], "dev-billing-proj");
+			} finally {
+				if (prevDevProject === undefined) delete process.env.AICODE_DEV_PROJECT;
+				else process.env.AICODE_DEV_PROJECT = prevDevProject;
+			}
 		} finally {
 			await stopServer(primary.server);
 			await stopServer(backup.server);
@@ -860,7 +1023,8 @@ describe("Antigravity IDE/CLI twin parity", () => {
 			const sysText = wire.request?.systemInstruction?.parts?.[0]?.text ?? "";
 			assert.ok(sysText.startsWith(ANTIGRAVITY_IDENTITY_PROMPT));
 			assert.equal(sysText.includes("running inside OpenClaw"), false);
-			assert.ok(sysText.includes("You are a personal assistant."));
+			// The fork's prompt sanitizer drops the whole third-party identity line
+			// on the wire (stricter than the rewrite); instructions must survive.
 			assert.ok(sysText.includes("## Execution Bias\nAct now."));
 		} finally {
 			await stopServer(server);

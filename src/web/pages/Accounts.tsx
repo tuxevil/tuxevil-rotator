@@ -549,7 +549,7 @@ function CardQuota({ account, quota, inactive }: { account: DashboardAccount; qu
   let when: JSX.Element;
   if (providerInvalid) {
     when = <span title="Quota is cached; this provider cannot currently refresh it">Unavailable</span>;
-  } else if (idle && !inactive && inFlight === 0 && isKickstartable(quota)) {
+  } else if (idle && !inactive && inFlight === 0 && isKickstartable(quota, overview.value?.operatorControls.googleKickstartEnabled === true)) {
     when = (
       <AsyncButton
         size="sm"

@@ -65,11 +65,13 @@ export function parseLoadCodeAssistPersonalConsumer(raw: unknown): {
 }
 
 export const USE_AICODE_MENDEL_FLAG = "use-aicode-mendel";
-// Antigravity.app (2.34.0–2.35.2) only routes generation to AICode when this
+// Antigravity.app (2.34.0–2.37.0) only routes generation to AICode when this
 // Mendel flag feeds SetUseAICodePredictionFlow; use-aicode-mendel only moves
 // ListExperiments to fetchConfig.
 export const INFERENCE_TRAFFIC_MIGRATION_FLAG = "enable-inference-traffic-migration";
 export const DARK_LAUNCH_AICODE_QUOTA_STATUS_FLAG = "dark-launch-aicode-quota-status";
+// Selects the antigravity_identity prompt variant in Antigravity.app.
+export const GENERIC_SYSTEM_PROMPT_FLAG = "generic-system-prompt";
 
 /**
  * Read a boolean experiment flag from a `listExperiments` (`{ flags }`) or
@@ -97,10 +99,39 @@ export function parseUseAicodeMendel(raw: unknown): boolean | null {
   return parseExperimentBoolFlag(raw, USE_AICODE_MENDEL_FLAG);
 }
 
+// codeassistclient.SetGzipRequestMinBytes: inference bodies at or above this
+// size are gzip-encoded; 0 (Google's current value) disables compression.
+export const GZIP_REQUEST_MIN_BYTES_FLAG = "gzip-request-min-bytes";
+export const MAX_GZIP_REQUEST_MIN_BYTES = 128 * 1024 * 1024;
+
+/** Integer value of `gzip-request-min-bytes`, or null when absent/invalid. */
+export function parseGzipRequestMinBytes(raw: unknown): number | null {
+  if (!isRecord(raw)) return null;
+  const flags = Array.isArray(raw.flags)
+    ? raw.flags
+    : Array.isArray(raw.experimentFlags)
+      ? raw.experimentFlags
+      : null;
+  if (!flags) return null;
+  for (const entry of flags) {
+    if (!isRecord(entry) || entry.name !== GZIP_REQUEST_MIN_BYTES_FLAG) continue;
+    const value = entry.intValue ?? entry.stringValue;
+    const parsed = typeof value === "number"
+      ? value
+      : typeof value === "string" && /^\d+$/.test(value.trim())
+        ? Number(value.trim())
+        : NaN;
+    if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+    return Math.min(parsed, MAX_GZIP_REQUEST_MIN_BYTES);
+  }
+  return 0;
+}
+
 export async function refreshAicodeEligibilityIfNeeded(
   account: AccountRuntime,
   headers: Record<string, string>,
   isCurrentGeneration: () => boolean,
+  quarantineIfSanction?: (operation: "loadCodeAssist" | "listExperiments", status: number, body: string) => Promise<boolean>,
 ): Promise<void> {
   if (
     !hasGoogleAntigravityCredential(account) ||
@@ -122,7 +153,9 @@ export async function refreshAicodeEligibilityIfNeeded(
     prev.personalConsumer !== null &&
     prev.useAicodeMendel !== null &&
     prev.inferenceTrafficMigration !== undefined &&
-    prev.inferenceTrafficMigration !== null;
+    prev.inferenceTrafficMigration !== null &&
+    prev.genericSystemPrompt !== undefined &&
+    prev.genericSystemPrompt !== null;
   const ttl = isComplete ? AICODE_ELIGIBILITY_TTL_MS : AICODE_ELIGIBILITY_RETRY_MS;
   if (prev && now - prev.checkedAt < ttl) {
     return;
@@ -133,19 +166,32 @@ export async function refreshAicodeEligibilityIfNeeded(
   let useAicodeMendel = prev?.useAicodeMendel ?? null;
   let inferenceTrafficMigration = prev?.inferenceTrafficMigration ?? null;
   let darkLaunchAicodeQuotaStatus = prev?.darkLaunchAicodeQuotaStatus ?? null;
+  let genericSystemPrompt = prev?.genericSystemPrompt ?? null;
+  let gzipRequestMinBytes = prev?.gzipRequestMinBytes ?? null;
   const dispatcher = getAccountProxyDispatcher(account, DEFAULT_PROVIDER);
 
   if (personalConsumer === null || now - (prev?.checkedAt ?? 0) >= AICODE_ELIGIBILITY_TTL_MS) {
     try {
+      const knownProject = getProviderProjectId(account.config, DEFAULT_PROVIDER);
       const lcRes = await fetchWithRetry(LOAD_CODE_ASSIST_URL, {
         method: "POST",
         headers,
-        body: JSON.stringify({ metadata: ANTIGRAVITY_CLIENT_METADATA }),
+        // fetchLoadCodeAssistResponse sets cloudaicompanion_project only once
+        // the client knows the account's project.
+        body: JSON.stringify(
+          knownProject
+            ? { cloudaicompanionProject: knownProject, metadata: ANTIGRAVITY_CLIENT_METADATA }
+            : { metadata: ANTIGRAVITY_CLIENT_METADATA },
+        ),
         timeoutMs: 8000,
         retries: 0,
         dispatcher,
       });
       if (!isCurrentGeneration()) return;
+      if (lcRes.status === 403 && quarantineIfSanction) {
+        const errorText = await lcRes.text().catch(() => "");
+        if (!isCurrentGeneration() || await quarantineIfSanction("loadCodeAssist", lcRes.status, errorText)) return;
+      }
       if (lcRes.ok) {
         const parsed = parseLoadCodeAssistPersonalConsumer(
           await lcRes.json().catch(() => null),
@@ -162,11 +208,13 @@ export async function refreshAicodeEligibilityIfNeeded(
     }
   }
 
+  if (!isCurrentGeneration()) return;
   const projectId = getProviderProjectId(account.config, DEFAULT_PROVIDER);
   if (
     projectId &&
     (useAicodeMendel === null ||
       inferenceTrafficMigration === null ||
+      genericSystemPrompt === null ||
       now - (prev?.checkedAt ?? 0) >= AICODE_ELIGIBILITY_TTL_MS)
   ) {
     try {
@@ -182,6 +230,10 @@ export async function refreshAicodeEligibilityIfNeeded(
         dispatcher,
       });
       if (!isCurrentGeneration()) return;
+      if (expRes.status === 403 && quarantineIfSanction) {
+        const errorText = await expRes.text().catch(() => "");
+        if (!isCurrentGeneration() || await quarantineIfSanction("listExperiments", expRes.status, errorText)) return;
+      }
       if (expRes.ok) {
         const raw: unknown = await expRes.json().catch(() => null);
         const mendel = parseUseAicodeMendel(raw);
@@ -195,6 +247,14 @@ export async function refreshAicodeEligibilityIfNeeded(
         const darkLaunch = parseExperimentBoolFlag(raw, DARK_LAUNCH_AICODE_QUOTA_STATUS_FLAG);
         if (darkLaunch !== null) {
           darkLaunchAicodeQuotaStatus = darkLaunch;
+        }
+        const genericPrompt = parseExperimentBoolFlag(raw, GENERIC_SYSTEM_PROMPT_FLAG);
+        if (genericPrompt !== null) {
+          genericSystemPrompt = genericPrompt;
+        }
+        const gzipMin = parseGzipRequestMinBytes(raw);
+        if (gzipMin !== null) {
+          gzipRequestMinBytes = gzipMin;
         }
       }
     } catch {
@@ -210,6 +270,8 @@ export async function refreshAicodeEligibilityIfNeeded(
     useAicodeMendel,
     inferenceTrafficMigration,
     darkLaunchAicodeQuotaStatus,
+    genericSystemPrompt,
+    gzipRequestMinBytes,
     userTierId,
   };
 }

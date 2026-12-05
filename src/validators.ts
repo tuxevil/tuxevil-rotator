@@ -202,6 +202,13 @@ export function validateConfig(value: unknown): ValidationResult<Config> {
 				if (spec.minThinkingBudget !== undefined && !isNonNegativeNumber(spec.minThinkingBudget)) {
 					errors.push(`config.modelSpecs.${key}.minThinkingBudget must be a non-negative number`);
 				}
+				if (
+					spec.thinkingLevel !== undefined &&
+					!(typeof spec.thinkingLevel === "string" && spec.thinkingLevel.trim().length > 0) &&
+					!(typeof spec.thinkingLevel === "number" && Number.isInteger(spec.thinkingLevel) && spec.thinkingLevel > 0)
+				) {
+					errors.push(`config.modelSpecs.${key}.thinkingLevel must be a non-empty string or positive integer`);
+				}
 				if (spec.isThinking !== undefined && typeof spec.isThinking !== "boolean") {
 					errors.push(`config.modelSpecs.${key}.isThinking must be a boolean`);
 				}

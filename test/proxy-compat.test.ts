@@ -1555,5 +1555,8 @@ describe("isAntigravityAccountSanction", () => {
 		assert.equal(isAntigravityAccountSanction("ollama", tos), false);
 		assert.equal(isAntigravityAccountSanction("google-antigravity", "Resource not accessible by integration"), false);
 		assert.equal(isAntigravityAccountSanction("google-antigravity", "Account suspended for policy infringement"), false);
+		assert.equal(isAntigravityAccountSanction("google-antigravity", "See section 6 for violation of Terms of Service appeals"), false);
+		assert.equal(isAntigravityAccountSanction("google-antigravity", JSON.stringify([{ error: { message: tos, status: "PERMISSION_DENIED" } }])), true);
+		assert.equal(isAntigravityAccountSanction("google-antigravity", JSON.stringify({ error: { message: "Permission denied", details: [{ text: tos }] } })), false);
 	});
 });

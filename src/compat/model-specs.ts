@@ -4,6 +4,7 @@ export interface ModelSpec {
 	maxOutputTokens: number;
 	thinkingBudget: number; // -1 = adaptive (model decides), >=0 = fixed
 	minThinkingBudget?: number;
+	thinkingLevel?: string | number;
 	isThinking: boolean;
 	/** Upstream-published context window (input tokens). Optional. */
 	contextWindow?: number;
@@ -65,16 +66,16 @@ export const DEFAULT_MODEL_SPECS: Record<string, ModelSpec> = {
 	"gemini-3-flash":            { maxOutputTokens: 65536,  thinkingBudget: 4000,  isThinking: true, contextWindow: 1_000_000 },
 	"gemini-2.5-flash":          { maxOutputTokens: 65535,  thinkingBudget: 24576, isThinking: true, contextWindow: 1_000_000 },
 	"gemini-2.5-pro":            { maxOutputTokens: 65535,  thinkingBudget: 1024,  isThinking: true, contextWindow: 1_000_000 },
-	"claude-opus-5-5":           { maxOutputTokens: 128000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
-	"claude-opus-5-5-max":       { maxOutputTokens: 128000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
-	"claude-opus-5-5-high":      { maxOutputTokens: 128000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
-	"claude-opus-5-5-medium":    { maxOutputTokens: 128000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
-	"claude-opus-5-5-low":       { maxOutputTokens: 128000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
-	"claude-sonnet-5-5":         { maxOutputTokens: 128000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
-	"claude-sonnet-5-5-max":     { maxOutputTokens: 128000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
-	"claude-sonnet-5-5-high":    { maxOutputTokens: 128000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
-	"claude-sonnet-5-5-medium":  { maxOutputTokens: 128000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
-	"claude-sonnet-5-5-low":     { maxOutputTokens: 128000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
+	"claude-opus-5-5":           { maxOutputTokens: 128000, thinkingBudget: -1,    isThinking: true, contextWindow: 1_000_000 },
+	"claude-opus-5-5-max":       { maxOutputTokens: 128000, thinkingBudget: -1,    thinkingLevel: "MAX",    isThinking: true, contextWindow: 1_000_000 },
+	"claude-opus-5-5-high":      { maxOutputTokens: 128000, thinkingBudget: -1,    thinkingLevel: "HIGH",   isThinking: true, contextWindow: 1_000_000 },
+	"claude-opus-5-5-medium":    { maxOutputTokens: 128000, thinkingBudget: -1,    thinkingLevel: "MEDIUM", isThinking: true, contextWindow: 1_000_000 },
+	"claude-opus-5-5-low":       { maxOutputTokens: 128000, thinkingBudget: -1,    thinkingLevel: "LOW",    isThinking: true, contextWindow: 1_000_000 },
+	"claude-sonnet-5-5":         { maxOutputTokens: 128000, thinkingBudget: -1,    isThinking: true, contextWindow: 1_000_000 },
+	"claude-sonnet-5-5-max":     { maxOutputTokens: 128000, thinkingBudget: -1,    thinkingLevel: "MAX",    isThinking: true, contextWindow: 1_000_000 },
+	"claude-sonnet-5-5-high":    { maxOutputTokens: 128000, thinkingBudget: -1,    thinkingLevel: "HIGH",   isThinking: true, contextWindow: 1_000_000 },
+	"claude-sonnet-5-5-medium":  { maxOutputTokens: 128000, thinkingBudget: -1,    thinkingLevel: "MEDIUM", isThinking: true, contextWindow: 1_000_000 },
+	"claude-sonnet-5-5-low":     { maxOutputTokens: 128000, thinkingBudget: -1,    thinkingLevel: "LOW",    isThinking: true, contextWindow: 1_000_000 },
 	"claude-sonnet-4-6":         { maxOutputTokens: 64000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
 	"claude-sonnet-4-6-thinking":{ maxOutputTokens: 64000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
 	"claude-opus-4-6-thinking":  { maxOutputTokens: 64000, thinkingBudget: 32768, isThinking: true, contextWindow: 1_000_000 },
@@ -111,7 +112,7 @@ export function getActiveModelSpecs(): Record<string, ModelSpec> {
 const GEMINI_MAX_OUTPUT_TOKENS = 65536;
 const CLAUDE_MAX_OUTPUT_TOKENS = 64000;
 const FALLBACK_THINKING_BUDGET = 24576;
-const CLAUDE_DEFAULT_THINKING_BUDGET = 32768;
+const CLAUDE_DEFAULT_THINKING_BUDGET = -1;
 
 export function getModelFamily(model: string): "claude" | "gemini" | "unknown" {
 	const l = model.toLowerCase();
@@ -157,6 +158,15 @@ function mergeModelSpec(
 		override.contextWindow > 0
 		? override.contextWindow
 		: defaults.contextWindow;
+	const hasExplicitFixedBudgetOverride =
+		typeof override.thinkingBudget === "number" &&
+		Number.isFinite(override.thinkingBudget) &&
+		override.thinkingBudget >= 0;
+	const thinkingLevel = override.thinkingLevel !== undefined
+		? override.thinkingLevel
+		: hasExplicitFixedBudgetOverride
+			? undefined
+			: defaults.thinkingLevel;
 	return {
 		maxOutputTokens: typeof override.maxOutputTokens === "number" &&
 			Number.isFinite(override.maxOutputTokens) &&
@@ -168,6 +178,7 @@ function mergeModelSpec(
 			? override.thinkingBudget
 			: defaults.thinkingBudget,
 		...(minThinkingBudget !== undefined ? { minThinkingBudget } : {}),
+		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
 		isThinking: typeof override.isThinking === "boolean"
 			? override.isThinking
 			: defaults.isThinking,

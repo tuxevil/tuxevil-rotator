@@ -36,7 +36,7 @@ import {
   KICKSTART_MODEL_FOR_QUOTA_POOL,
   KICKSTART_FALLBACK_MODELS_FOR_QUOTA_POOL,
   KICKSTART_PRO_MODELS_FOR_QUOTA_POOL,
-  REQUEST_USER_AGENT,
+  OAUTH_TOKEN_USER_AGENT,
   applyModelAlias,
   resolveQuotaModelKey,
 } from "../../types.js";
@@ -76,7 +76,7 @@ async function ensureGoogleToken(account: AccountRuntime): Promise<void> {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": REQUEST_USER_AGENT,
+      "User-Agent": OAUTH_TOKEN_USER_AGENT,
     },
       body: new URLSearchParams({
       client_id: oauth.clientId,
@@ -188,20 +188,29 @@ export const googleAntigravityAdapter: ProviderAdapter = {
     model: string,
     signal?: AbortSignal,
   ) {
-    return forwardRequest(
+    const forwarded = await forwardRequest(
       account,
       {
         project: getProviderProjectId(account.config, DEFAULT_PROVIDER),
         model,
         request: {
-          contents: [{ role: "user", parts: [{ text: "." }] }],
-          generationConfig: { maxOutputTokens: 1 },
+          contents: [{ role: "user", parts: [{ text: "Hola" }] }],
         },
       },
       {},
       signal,
       { apiRetry: false },
     );
+    if (forwarded.response.ok && forwarded.response.body) {
+      // Drain the short greeting stream so Google sees a completed conversation
+      // rather than an immediate client abort; ignore post-200 read aborts.
+      try {
+        await forwarded.response.arrayBuffer();
+      } catch {
+        // Response headers already succeeded (200); keep the kickstart successful.
+      }
+    }
+    return forwarded;
   },
 
   getKickstartModelForPool(quotaModelKey: string): string | undefined {

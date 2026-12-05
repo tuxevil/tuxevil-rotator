@@ -191,7 +191,7 @@ describe("gemini-3.7-flash-tiered thinkingLevel mapping", () => {
 	});
 
 	it("ignores unsupported effort values without emitting an invalid enum", () => {
-		for (const effort of ["minimal", "none", "Fast", "MINIMAL", "", undefined]) {
+		for (const effort of ["none", "Fast", "ultra", "", undefined]) {
 			const body = openAIToAntigravityBody({
 				model: "gemini-3.7-flash-tiered",
 				messages: [{ role: "user", content: "ping" }],
@@ -200,6 +200,26 @@ describe("gemini-3.7-flash-tiered thinkingLevel mapping", () => {
 			assert.deepEqual(body.request.generationConfig?.thinkingConfig, {
 				includeThoughts: true,
 			});
+		}
+	});
+
+	it("maps minimal/xhigh/max effort to the aiplatform ThinkingLevel names", () => {
+		const cases: Array<[string, string]> = [
+			["minimal", "MINIMAL"],
+			["MINIMAL", "MINIMAL"],
+			["xhigh", "EXTRA_HIGH"],
+			["max", "MAX"],
+		];
+		for (const [effort, level] of cases) {
+			const body = openAIToAntigravityBody({
+				model: "gemini-3.7-flash-tiered",
+				messages: [{ role: "user", content: "ping" }],
+				reasoning_effort: effort,
+			}) as AntigravityBodyWithRequest;
+			const tc = body.request.generationConfig?.thinkingConfig as Record<string, unknown> | undefined;
+			// ccpahttp.MarshalRequest switches to enum numbers at EXTRA_HIGH (5) and above.
+			const expected = level === "EXTRA_HIGH" ? 5 : level === "MAX" ? 6 : level;
+			assert.equal(tc?.thinkingLevel, expected, effort);
 		}
 	});
 
@@ -278,7 +298,7 @@ describe("gemini-3.7-flash-tiered thinkingLevel mapping", () => {
 });
 
 describe("mapTieredReasoningEffortToThinkingLevel", () => {
-	it("maps only the exact canonical id and only low/medium/high", () => {
+	it("maps only the exact canonical id and the aiplatform ThinkingLevel names", () => {
 		assert.equal(
 			mapTieredReasoningEffortToThinkingLevel("low", "gemini-3.7-flash-tiered"),
 			"LOW",
@@ -297,6 +317,18 @@ describe("mapTieredReasoningEffortToThinkingLevel", () => {
 		);
 		assert.equal(
 			mapTieredReasoningEffortToThinkingLevel("minimal", "gemini-3.7-flash-tiered"),
+			"MINIMAL",
+		);
+		assert.equal(
+			mapTieredReasoningEffortToThinkingLevel("xhigh", "gemini-3.7-flash-tiered"),
+			"EXTRA_HIGH",
+		);
+		assert.equal(
+			mapTieredReasoningEffortToThinkingLevel("max", "gemini-3.7-flash-tiered"),
+			"MAX",
+		);
+		assert.equal(
+			mapTieredReasoningEffortToThinkingLevel("ultra", "gemini-3.7-flash-tiered"),
 			undefined,
 		);
 		assert.equal(
@@ -392,6 +424,67 @@ describe("dynamic thinking constraints", () => {
 				4_000,
 			);
 			assert.equal(request.request.generationConfig?.maxOutputTokens, 12_000);
+		}
+	});
+
+	it("emits catalog thinkingLevel without thinkingBudget or +8192 maxOutputTokens padding", () => {
+		dynamicCatalog.updateFromEndpointResponse({
+			models: {
+				"claude-opus-5-5-high": {
+					maxTokens: 1_000_000,
+					maxOutputTokens: 128_000,
+					supportsThinking: true,
+					supportsAdaptiveThinking: true,
+					thinkingLevel: 3,
+					quotaInfo: { remainingFraction: 1 },
+				},
+				"gemini-4-hydrogen-xhigh": {
+					maxTokens: 1_048_576,
+					maxOutputTokens: 262_144,
+					supportsThinking: true,
+					thinkingLevel: 100,
+					quotaInfo: { remainingFraction: 1 },
+				},
+			},
+		});
+
+		try {
+			const claudeBody = openAIToAntigravityBody({
+				model: "claude-opus-5-5-high",
+				messages: [{ role: "user", content: "ping" }],
+				tools: [{ type: "function", function: { name: "lookup" } }],
+				tool_choice: "required",
+			}) as AntigravityBodyWithRequest;
+			assert.deepEqual(claudeBody.request.generationConfig?.thinkingConfig, {
+				includeThoughts: true,
+				thinkingLevel: "HIGH",
+			});
+			assert.equal(claudeBody.request.generationConfig?.maxOutputTokens, undefined);
+
+			const claudeCapped = openAIToAntigravityBody({
+				model: "claude-opus-5-5-high",
+				messages: [{ role: "user", content: "ping" }],
+				max_tokens: 512,
+			}) as AntigravityBodyWithRequest;
+			assert.equal(claudeCapped.request.generationConfig?.maxOutputTokens, 512);
+
+			const xhighBody = openAIToAntigravityBody({
+				model: "gemini-4-hydrogen-xhigh",
+				messages: [{ role: "user", content: "ping" }],
+				max_tokens: 512,
+				tools: [{ type: "function", function: { name: "lookup" } }],
+				tool_choice: "auto",
+			}) as AntigravityBodyWithRequest & {
+				request: { toolConfig?: { functionCallingConfig?: { mode?: unknown } } };
+			};
+			assert.deepEqual(xhighBody.request.generationConfig?.thinkingConfig, {
+				includeThoughts: true,
+				thinkingLevel: 100,
+			});
+			assert.equal(xhighBody.request.generationConfig?.maxOutputTokens, 512);
+			assert.equal(xhighBody.request.toolConfig?.functionCallingConfig?.mode, 5);
+		} finally {
+			dynamicCatalog.reset();
 		}
 	});
 

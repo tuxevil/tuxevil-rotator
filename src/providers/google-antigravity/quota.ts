@@ -4,6 +4,7 @@ import { observeQuota } from "../../quota-observation.js";
 
 import type {
   AccountRuntime,
+  AntigravitySanction,
   GoogleQuotaResponse,
   GoogleQuotaSummaryBucket,
   GoogleQuotaSummaryGroup,
@@ -42,6 +43,11 @@ import {
 import { refreshAicodeEligibilityIfNeeded } from "./aicode-eligibility.js";
 import { fetchAicodeQuotaStatus } from "./aicode.js";
 import { shouldShadowAicodeQuotaStatus } from "./aicode-forward.js";
+import {
+  antigravityAiPolicyReason,
+  parseAntigravityAccountSanction,
+  parseAntigravityAiPolicyRequired,
+} from "./account-sanction.js";
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -823,6 +829,16 @@ export async function fetchProviderQuota(
     Authorization: `Bearer ${account.accessToken}`,
     "User-Agent": QUOTA_USER_AGENT,
   };
+  const quarantineIfSanction = async (
+    operation: AntigravitySanction["operation"], status: number, errorText: string,
+  ): Promise<boolean> => {
+    const sanction = parseAntigravityAccountSanction(DEFAULT_PROVIDER, operation, status, errorText);
+    if (!sanction || !ctx.quarantineAccountAfterForbidden || !isCurrentGeneration()) return false;
+    ctx.reportQuotaPollFlag(account, status, errorText);
+    await ctx.quarantineAccountAfterForbidden(account, sanction);
+    return true;
+  };
+
   try {
     const response = await fetchWithRetry(QUOTA_API_URL, {
       method: "POST",
@@ -840,17 +856,18 @@ export async function fetchProviderQuota(
       if (response.status === 401 || response.status === 403) {
         const errorText = await response.text();
         if (!isCurrentGeneration()) return;
+        if (await quarantineIfSanction("fetchAvailableModels", response.status, errorText) || !isCurrentGeneration()) return;
+        const aiPolicyId = parseAntigravityAiPolicyRequired(DEFAULT_PROVIDER, response.status, errorText);
+        if (aiPolicyId !== null) {
+          ctx.log(`${account.config.email}: AI policy acceptance required before Antigravity serves this account`);
+          ctx.markProviderInvalid?.(account, DEFAULT_PROVIDER, antigravityAiPolicyReason(aiPolicyId));
+          return;
+        }
+        ctx.reportQuotaPollFlag(account, response.status, errorText);
         ctx.log(
           `${account.config.email}: quota API returned ${response.status}, invalidating provider credential`,
         );
-        ctx.reportQuotaPollFlag(account, response.status, errorText);
-        if (ctx.markProviderInvalid) {
-          ctx.markProviderInvalid(
-            account,
-            DEFAULT_PROVIDER,
-            `Quota API ${response.status}: ${errorText}`,
-          );
-        }
+        ctx.markProviderInvalid?.(account, DEFAULT_PROVIDER, `Quota API ${response.status}: ${errorText}`);
       }
       return;
     }
@@ -864,15 +881,20 @@ export async function fetchProviderQuota(
       account,
       quotaHeaders,
       isCurrentGeneration,
+      quarantineIfSanction,
     );
-    if (!isCurrentGeneration()) return;
+    if (!isCurrentGeneration() || account.flagged) return;
 
     const hasModels = Object.keys(data.models).length > 0;
     let summary: GoogleQuotaSummaryResponse | null = null;
     if (shouldShadowAicodeQuotaStatus(account)) {
       // Shadow-only, like Antigravity.app: the result never replaces CCPA quota.
-      await fetchAicodeQuotaStatus(account, quotaHeaders).catch(() => null);
+      let sanction: string | undefined;
+      await fetchAicodeQuotaStatus(account, quotaHeaders, undefined, (errorText) => {
+        sanction = errorText;
+      }).catch(() => null);
       if (!isCurrentGeneration()) return;
+      if (sanction && await quarantineIfSanction("fetchQuotaStatus", 403, sanction)) return;
     }
 
     if (hasModels) {
@@ -888,6 +910,10 @@ export async function fetchProviderQuota(
         if (!isCurrentGeneration()) return;
         if (summaryResponse.ok) {
           summary = parseGoogleQuotaSummaryResponse(await summaryResponse.json());
+        } else if (summaryResponse.status === 403) {
+          const errorText = await summaryResponse.text();
+          if (!isCurrentGeneration()) return;
+          if (await quarantineIfSanction("retrieveUserQuotaSummary", summaryResponse.status, errorText)) return;
         }
       } catch {
         // Quota summary is additive; fall back to fetchAvailableModels when unavailable.

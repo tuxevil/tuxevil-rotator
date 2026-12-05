@@ -58,7 +58,8 @@ export function AccountDetail({ email, onClose }: { email: string; onClose: () =
   const name = masker.value.name(account.email);
   const meta = accountStatus(account.status);
   const inactive = isOutOfService(account);
-  const canKickstart = !inactive && (account.quota || []).some(isKickstartable);
+  const googleKickstart = overview.value?.operatorControls.googleKickstartEnabled === true;
+  const canKickstart = !inactive && (account.quota || []).some((q) => isKickstartable(q, googleKickstart));
 
   return (
     <article class="account-detail" aria-label={`${name} details`}>
@@ -329,7 +330,7 @@ function QuotaRow({ account, quota, inactive }: { account: DashboardAccount; quo
               Clear in-flight
             </AsyncButton>
           )}
-          {!inactive && inFlight === 0 && isKickstartable(quota) && (
+          {!inactive && inFlight === 0 && isKickstartable(quota, overview.value?.operatorControls.googleKickstartEnabled === true) && (
             <AsyncButton size="sm" icon="play" onClick={() => actions.kickstart(account.email, quota.modelKey, quota.displayName)}>
               Start window
             </AsyncButton>

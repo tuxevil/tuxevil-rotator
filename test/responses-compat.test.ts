@@ -91,7 +91,10 @@ function createAccount(): AccountRuntime {
 	};
 }
 
-function createRotatorStub(account: AccountRuntime): AccountRotator {
+function createRotatorStub(
+	account: AccountRuntime,
+	overrides: Partial<AccountRotator> = {},
+): AccountRotator {
 	return {
 		getActiveAccount: async () => account,
 		getRetryAfterMs: () => 0,
@@ -118,10 +121,16 @@ function createRotatorStub(account: AccountRuntime): AccountRotator {
 		recordLatency: () => {},
 		recordRequestLog: () => {},
 		recordTokenUsage: () => {},
+		...overrides,
 	} as unknown as AccountRotator;
 }
 
-function requestStream(method: string, url: string, payload?: unknown): IncomingMessage & PassThrough {
+function requestStream(
+	method: string,
+	url: string,
+	payload?: unknown,
+	headers: Record<string, string> = {},
+): IncomingMessage & PassThrough {
 	const stream = new PassThrough() as IncomingMessage & PassThrough;
 	const body = payload === undefined ? "" : JSON.stringify(payload);
 	stream.method = method;
@@ -130,6 +139,7 @@ function requestStream(method: string, url: string, payload?: unknown): Incoming
 		"content-type": "application/json",
 		"content-length": String(Buffer.byteLength(body)),
 		"user-agent": "OpenAI/1.0.0",
+		...headers,
 	};
 	process.nextTick(() => stream.end(body));
 	return stream;
@@ -497,6 +507,81 @@ describe("responses compat", () => {
 			handleOpenAIResponsesCancel(req, cancelRes, finalEvent.response.id);
 			assert.equal(cancelRes.statusCodeCaptured, 200);
 			assert.equal(JSON.parse(cancelRes.body).status, "completed");
+		} finally {
+			await closeServer(upstream.server);
+		}
+	});
+
+	it("scopes streaming /v1/responses conversation fingerprints by explicit session ID", async () => {
+		const upstream = await listenServer((req, res) => {
+			req.resume();
+			req.on("end", () => {
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.end('data: {"response":{"candidates":[{"content":{"parts":[{"text":"pong"}]}}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":2}}}\n\n');
+			});
+		});
+		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+
+		try {
+			const accountA = createAccount();
+			const accountB = {
+				...createAccount(),
+				config: { ...accountA.config, email: "other@example.com" },
+				accessToken: "other-token",
+			};
+			const links = new Map<string, string>();
+			let currentAccount = accountA;
+			const rotator = createRotatorStub(accountA, {
+				getActiveAccount: async () => currentAccount,
+				getConversationLink: (fingerprint: string) => links.get(fingerprint) ?? null,
+				linkConversation: (fingerprint: string, email: string) => {
+					links.set(fingerprint, email);
+				},
+			});
+			const payload = {
+				model: "gemini-3-flash",
+				input: [
+					{ role: "user", content: [{ type: "input_text", text: "u1" }] },
+					{ role: "assistant", content: [{ type: "output_text", text: "a1" }] },
+					{ role: "user", content: [{ type: "input_text", text: "u2" }] },
+					{ role: "assistant", content: [{ type: "output_text", text: "a2" }] },
+					{ role: "user", content: [{ type: "input_text", text: "u3" }] },
+				],
+				stream: true,
+			};
+
+			const first = responseStub();
+			await handleOpenAIResponsesCreate(
+				requestStream("POST", "/v1/responses", payload, { "x-session-id": "session-alpha" }),
+				first,
+				rotator,
+			);
+			assert.equal(first.statusCodeCaptured, 200);
+			assert.equal(links.size, 1);
+			const alphaFingerprint = [...links.keys()][0];
+
+			// Same opening turns and caller, different explicit session ID: no collision.
+			currentAccount = accountB;
+			const second = responseStub();
+			await handleOpenAIResponsesCreate(
+				requestStream("POST", "/v1/responses", payload, { "x-session-id": "session-beta" }),
+				second,
+				rotator,
+			);
+			assert.equal(second.statusCodeCaptured, 200, "distinct session IDs must not share a fingerprint");
+			assert.equal(links.size, 2);
+			assert.notEqual([...links.keys()][1], alphaFingerprint);
+
+			// Same session, uncompacted, admitted on another account: reject before forwarding.
+			const third = responseStub();
+			await handleOpenAIResponsesCreate(
+				requestStream("POST", "/v1/responses", payload, { "x-session-id": "session-alpha" }),
+				third,
+				rotator,
+			);
+			assert.equal(third.statusCodeCaptured, 409);
+			const thirdBody = JSON.parse(third.body) as { error?: { code?: string } };
+			assert.equal(thirdBody.error?.code, "compact_session_required");
 		} finally {
 			await closeServer(upstream.server);
 		}

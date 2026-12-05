@@ -1,6 +1,6 @@
 import { describe, it, before, after, afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -14,8 +14,11 @@ const savedEnv = {
   DATABASE_URL: process.env.DATABASE_URL,
   TUXEVIL_ROTATOR_DATABASE_URL: process.env.TUXEVIL_ROTATOR_DATABASE_URL,
   PI_ROTATOR_DATABASE_URL: process.env.PI_ROTATOR_DATABASE_URL,
+  TUXEVIL_ROTATOR_GOOGLE_KICKSTART: process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART,
 };
 const testDir = mkdtempSync(join(tmpdir(), "tuxevil-v2-routing-"));
+// Kickstart cases here exercise the mechanics, so Google kickstarts are opted in.
+process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART = "true";
 process.env.TUXEVIL_ROTATOR_DIR = testDir;
 process.env.PI_ROTATOR_DIR = testDir;
 delete process.env.DATABASE_URL;
@@ -375,11 +378,19 @@ describe("v2 routing and status", () => {
 
   it("kickstarts the Gemini pool through the shared Gemini 3 upstream model", async () => {
     const originalFetch = globalThis.fetch;
-    let requestBody: { model?: string } | undefined;
+    let requestBody:
+      | {
+          model?: string;
+          request?: {
+            contents?: Array<{ parts?: Array<{ text?: string }> }>;
+            generationConfig?: Record<string, unknown>;
+          };
+        }
+      | undefined;
     globalThis.fetch = (async (input, init) => {
       const url = String(input);
       if (url.includes("streamGenerateContent")) {
-        requestBody = JSON.parse(String(init?.body)) as { model?: string };
+        requestBody = JSON.parse(String(init?.body)) as typeof requestBody;
         return new Response("", { status: 200 });
       }
       if (url.includes("fetchAvailableModels")) {
@@ -402,6 +413,11 @@ describe("v2 routing and status", () => {
       assert.equal(result.ok, true);
       assert.equal(result.upstreamModel, "gemini-3.8-flash-tiered");
       assert.equal(requestBody?.model, "gemini-3.8-flash-tiered");
+      assert.equal(
+        requestBody?.request?.contents?.[0]?.parts?.[0]?.text,
+        "<USER_REQUEST>\nHola\n</USER_REQUEST>",
+      );
+      assert.equal(requestBody?.request?.generationConfig, undefined);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -988,6 +1004,101 @@ describe("v2 routing and status", () => {
     }
   });
 
+  for (const [source, operation, expectedInitialCalls] of [
+    ["kickstart", "streamGenerateContent", 1],
+    ["fetchAvailableModels", "fetchAvailableModels", 1],
+    ["loadCodeAssist", "loadCodeAssist", 2],
+    ["listExperiments", "listExperiments", 3],
+    ["retrieveUserQuotaSummary", "retrieveUserQuotaSummary", 2],
+    ["fetchQuotaStatus", "fetchQuotaStatus", 2],
+  ] as const) {
+    it(`persists a ToS quarantine from ${operation} without pausing other accounts`, async (t) => {
+      const config = makeConfig();
+      const email = `${operation}@example.com`;
+      const healthyEmail = `${operation}-healthy@example.com`;
+      config.accounts = config.accounts!.map((entry, index) => ({
+        ...entry, email: index === 0 ? email : healthyEmail, tier: "pro",
+      }));
+      const rotator = new AccountRotator(config) as any;
+      rotator.stopQuotaPolling();
+      advertiseGoogleModelForRotator(rotator, "gemini-3.8-flash-tiered");
+      rotator.ensureValidTokenForProvider = async () => {};
+      const account = rotator.accounts[0];
+      account.accessToken = "test-access-token";
+      account.tokenExpires = Date.now() + 60_000;
+      const { getCredentialGeneration } = await import("../src/account-identity.js");
+      const shadowQuota = operation === "fetchQuotaStatus";
+      const previousUseAicode = process.env.USE_AICODE;
+      process.env.USE_AICODE = shadowQuota ? "true" : "false";
+      t.after(() => {
+        if (previousUseAicode === undefined) delete process.env.USE_AICODE;
+        else process.env.USE_AICODE = previousUseAicode;
+      });
+      account.tokenScopes = ["https://www.googleapis.com/auth/aicode"];
+      const eligibilityProbe = operation === "loadCodeAssist" || operation === "listExperiments";
+      account.aicodeEligibility = eligibilityProbe ? undefined : {
+        credentialGeneration: getCredentialGeneration(account, "google-antigravity"),
+        checkedAt: Date.now(),
+        personalConsumer: shadowQuota,
+        darkLaunchAicodeQuotaStatus: shadowQuota,
+      };
+
+      const calls: string[] = [];
+      const message = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
+      t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.includes(operation)) {
+          return Response.json({ error: { code: 403, status: "PERMISSION_DENIED", message } }, { status: 403 });
+        }
+        if (url.includes("loadCodeAssist")) return Response.json({ currentTier: { id: "standard-tier" } });
+        assert.match(url, /fetchAvailableModels/);
+        return Response.json({ models: { "gemini-3.8-flash-tiered": { quotaInfo: { remainingFraction: 1 } } } });
+      });
+
+      if (source === "kickstart") {
+        const result = await rotator.kickstartTimerForAccount(email, "gemini");
+        assert.equal(result.status, 403);
+      } else {
+        await rotator.pollAccountQuota(account);
+      }
+      assert.equal(calls.length, expectedInitialCalls, "no additional calls to the provider after a sanction");
+      assert.equal(account.flagged, true);
+      assert.equal(account.invalidProviders?.["google-antigravity"], undefined);
+      assert.match(account.lastError, new RegExp(`^Quarantined after 403 \\(${source}\\): .*violation of Terms of Service`));
+      assert.deepEqual(account.antigravitySanction, { operation: source, httpStatus: 403, googleStatus: "PERMISSION_DENIED" });
+      const saved = JSON.parse(readFileSync(join(testDir, "state.json"), "utf-8"));
+      assert.equal(saved.accounts[email].flagged, true, "quarantine is written before the request completes");
+      assert.equal(saved.accounts[email].flagReason, account.lastError);
+      assert.deepEqual(saved.accounts[email].antigravitySanction, account.antigravitySanction);
+
+      const restarted = new AccountRotator(config) as any;
+      restarted.stopQuotaPolling();
+      assert.equal(restarted.accounts[0].flagged, true);
+      assert.equal(restarted.accounts[0].lastError, account.lastError);
+      assert.deepEqual(restarted.accounts[0].antigravitySanction, account.antigravitySanction);
+      assert.equal(restarted.getStatus().protectivePauseRemaining, 0);
+      restarted.recordRequest(restarted.accounts[0], "gemini-3.8-flash-tiered", "google-antigravity");
+      assert.equal(restarted.accounts[0].lastError, account.lastError, "an already in-flight success keeps the reason");
+      await restarted.pollAccountQuota(restarted.accounts[0]);
+      assert.equal((await restarted.kickstartTimerForAccount(email, "gemini")).status, 409);
+      assert.equal(calls.length, expectedInitialCalls, "restart prevents new requests to the quarantined account");
+      restarted.ensureValidTokenForProvider = async () => {};
+      const healthy = await restarted.getActiveAccount("gemini-3.8-flash-tiered", undefined, "google-antigravity");
+      assert.equal(healthy?.config.email, healthyEmail);
+      restarted.finishRequest(healthy, "gemini-3.8-flash-tiered", "google-antigravity");
+
+      if (source === "kickstart") {
+        t.mock.method(restarted, "pollAllQuotas", async () => {});
+        await restarted.addOrUpdateAccount({ ...config.accounts![0], refreshToken: "new-refresh-token" });
+        assert.equal(restarted.getStatus().accounts[0].status, "flagged", "OAuth login cannot lift a provider sanction");
+        assert.equal(await restarted.restoreAccount(email), true);
+        assert.equal(restarted.accounts[0].flagged, false, "explicit restore clears the local quarantine");
+        assert.equal(restarted.accounts[0].antigravitySanction, undefined);
+      }
+    });
+  }
+
   it("uses the Antigravity reset duration for a kickstart 429 on one pool", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async () =>
@@ -1553,7 +1664,7 @@ describe("v2 routing and status", () => {
     assert.equal(rotator.modelState.get(model).activeAccountIndex, 0);
   });
 
-  it("temporarily falls back from sticky-quota and restores the preferred account", async () => {
+  it("keeps the sticky-quota account through a short cooldown instead of falling back", async () => {
     const config = makeConfig();
     config.routingPolicy = "sticky-quota";
     const rotator = new AccountRotator(config) as any;
@@ -1578,9 +1689,7 @@ describe("v2 routing and status", () => {
     assert.equal(rotator.modelState.get(model).stickyAccountIndex, 0);
     rotator.accounts[0].cooldownsByModel[model] = Date.now() + 60_000;
 
-    const fallback = await rotator.getActiveAccount(model);
-    assert.equal(fallback?.config.email, "b@example.com");
-    rotator.finishRequest(fallback, model);
+    assert.equal(await rotator.tryGetActiveAccount(model), null);
     assert.equal(rotator.modelState.get(model).stickyAccountIndex, 0);
 
     rotator.accounts[0].cooldownsByModel[model] = Date.now() - 1;
@@ -1688,13 +1797,101 @@ describe("v2 routing and status", () => {
     assert.equal(rotator.modelState.get(model).activeAccountIndex, 0);
     assert.equal(rotator.modelState.get(model).stickyAccountIndex, 0);
 
-    // Only once A reaches 0% does sticky-quota advance sequentially to B (not C).
+    // Only once A reaches 0% does sticky-quota move the pin, and Free accounts go
+    // first: C (free) takes over before B (ultra) even though B comes earlier.
     rotator.accounts[0].quota[0].percentRemaining = 0;
     const nextAccount = await rotator.getActiveAccount(model);
-    assert.equal(nextAccount?.config.email, "b@example.com");
+    assert.equal(nextAccount?.config.email, "c@example.com");
     rotator.finishRequest(nextAccount, model);
-    assert.equal(rotator.modelState.get(model).activeAccountIndex, 1);
-    assert.equal(rotator.modelState.get(model).stickyAccountIndex, 1);
+    assert.equal(rotator.modelState.get(model).activeAccountIndex, 2);
+    assert.equal(rotator.modelState.get(model).stickyAccountIndex, 2);
+  });
+
+  it("serves every Antigravity model from one shared sticky-quota account", async () => {
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.rotateOnQuotaDrop = 0;
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    rotator.modelState.clear();
+    rotator.defaultIndex = 1;
+    rotator.ensureValidToken = async () => {};
+    rotator.ensureValidTokenForModel = async () => {};
+    for (const account of rotator.accounts) {
+      account.quota = ["gemini", "claude"].map((modelKey) => ({
+        modelKey, displayName: modelKey, percentRemaining: 100, resetTime: null, timerType: "fresh",
+      }));
+    }
+    rotator.accounts[0].quota[1].percentRemaining = 100;
+    rotator.accounts[1].quota[0].timerType = "7d";
+
+    const served: string[] = [];
+    for (const model of ["gemini", "claude", "gemini", "claude"]) {
+      const account = await rotator.getActiveAccount(model);
+      served.push(account?.config.email);
+      rotator.finishRequest(account, model);
+    }
+    assert.deepEqual(served, ["b@example.com", "b@example.com", "b@example.com", "b@example.com"]);
+
+    // A short cooldown waits for the shared account instead of switching.
+    rotator.accounts[1].cooldownsByModel.gemini = Date.now() + 60_000;
+    assert.equal(await rotator.tryGetActiveAccount("gemini"), null);
+
+    // Once it is spent, the replacement takes over every model.
+    rotator.accounts[1].cooldownsByModel = {};
+    rotator.accounts[1].quota[0].percentRemaining = 0;
+    const next = await rotator.getActiveAccount("gemini");
+    assert.equal(next?.config.email, "a@example.com");
+    rotator.finishRequest(next, "gemini");
+    const claude = await rotator.getActiveAccount("claude");
+    assert.equal(claude?.config.email, "a@example.com");
+    rotator.finishRequest(claude, "claude");
+
+    clearTimeout(rotator.stateSaveTimer);
+    rotator.stateSaveTimer = null;
+  });
+
+  it("moves sticky-quota to the next account when the daily account cap is reached", async () => {
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.rotateOnQuotaDrop = 0;
+    config.dailyAccountStopRequests = 3;
+    config.dailyProjectStopRequests = 1000;
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    rotator.modelState.clear();
+    rotator.defaultIndex = 0;
+    rotator.ensureValidToken = async () => {};
+    rotator.ensureValidTokenForModel = async () => {};
+    const model = "gemini";
+    for (const account of rotator.accounts) {
+      account.dailyRequestCount = 0;
+      account.quota = [
+        { modelKey: model, displayName: "G3.1Pro", percentRemaining: 100, resetTime: null, timerType: "fresh" },
+      ];
+    }
+
+    const served: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const account = await rotator.getActiveAccount(model);
+      served.push(account?.config.email);
+      rotator.recordUpstreamAttempt(account);
+      rotator.finishRequest(account, model);
+    }
+
+    // A serves exactly the cap with quota left, then B takes over and stays.
+    assert.deepEqual(served, [
+      "a@example.com",
+      "a@example.com",
+      "a@example.com",
+      "b@example.com",
+      "b@example.com",
+    ]);
+    assert.equal(rotator.accounts[0].quota[0].percentRemaining, 100);
+
+    // Keep this test's daily counters out of the shared persisted state.
+    clearTimeout(rotator.stateSaveTimer);
+    rotator.stateSaveTimer = null;
   });
 
   it("adds jitter and idle backoff to quota polling schedule", () => {
@@ -1934,6 +2131,9 @@ describe("v2 routing and status", () => {
     rotator.saveState = () => {
       saves++;
     };
+    // Earlier tests in this file may have persisted counters for these accounts.
+    rotator.accounts[0].dailyRequestCount = 0;
+    rotator.projectRequests = {};
 
     rotator.recordUpstreamAttempt(rotator.accounts[0]);
     assert.equal(rotator.accounts[0].dailyRequestCount, 1);
@@ -1947,7 +2147,7 @@ describe("v2 routing and status", () => {
   it("marks positive-quota accounts as exhausted once local daily safety budget is spent", () => {
     const rotator = new AccountRotator(makeConfig()) as any;
     rotator.stopQuotaPolling();
-    advertiseGoogleModelForRotator(rotator, "gemini-3.8-flash-high");
+    advertiseGoogleModelForRotator(rotator, "gemini-4-hydrogen-high");
     for (const account of rotator.accounts) {
       account.quota = [
         {
@@ -1961,24 +2161,38 @@ describe("v2 routing and status", () => {
       account.dailyRequestCount = 350;
     }
 
-    const best = rotator.pickBestModelAccount("gemini-3.8-flash-high", Date.now(), -1);
+    const best = rotator.pickBestModelAccount("gemini-4-hydrogen-high", Date.now(), -1);
     assert.equal(best, null);
-    rotator.modelState.set("gemini-3.8-flash-high", { activeAccountIndex: 0, quotaAtRotationStart: 44, requestsOnActiveAccount: 0 });
+    rotator.modelState.set("gemini-4-hydrogen-high", { activeAccountIndex: 0, quotaAtRotationStart: 44, requestsOnActiveAccount: 0 });
 
     const status = rotator.getStatus();
     assert.equal(status.accounts[0].status, "exhausted");
     assert.equal(status.accounts[0].dailyRequestCount, 350);
     assert.equal(
-      status.routingDiagnostics["gemini-3.8-flash-high"].accounts[0].rejectedReason,
+      status.routingDiagnostics["gemini-4-hydrogen-high"].accounts[0].rejectedReason,
       "daily-account-stop",
     );
     assert.match(
-      status.routingDiagnostics["gemini-3.8-flash-high"].reason,
+      status.routingDiagnostics["gemini-4-hydrogen-high"].reason,
       /daily account budget exhausted/,
     );
-    const retryAfterMs = rotator.getRetryAfterMs("gemini-3.8-flash-high");
+    const retryAfterMs = rotator.getRetryAfterMs("gemini-4-hydrogen-high");
     assert.ok(retryAfterMs > 0);
     assert.ok(retryAfterMs <= 24 * 60 * 60 * 1000);
+  });
+
+  it("omits deprecated Antigravity models from routing diagnostics", () => {
+    const rotator = new AccountRotator(makeConfig()) as any;
+    rotator.stopQuotaPolling();
+    for (const model of ["claude-opus-4-6-thinking", "gemini-4-argon-high", "gemini-2.5-pro"]) {
+      rotator.modelState.set(model, { activeAccountIndex: 0, quotaAtRotationStart: -1, requestsOnActiveAccount: 0 });
+    }
+    rotator.accounts[0].cooldownsByModel["gemini-pro-agent"] = Date.now() + 60_000;
+
+    const status = rotator.getStatus();
+    for (const model of ["claude-opus-4-6-thinking", "gemini-4-argon-high", "gemini-2.5-pro", "gemini-pro-agent"]) {
+      assert.equal(status.routingDiagnostics[model], undefined, model);
+    }
   });
 
   it("prioritizes daily safety stops in diagnostics even when earlier accounts have zero quota", () => {
@@ -2194,7 +2408,7 @@ describe("v2 routing and status", () => {
       );
       assert.equal(hits, 2, `ToS request reached upstream: ${JSON.stringify(tosOutcome).slice(0, 200)}`);
       assert.equal(account.flagged, true, "ToS sanction quarantines the account");
-      assert.match(account.lastError ?? "", /^Quarantined after 403 \(flagged\): .*violation of Terms of Service/);
+      assert.match(account.lastError ?? "", /^Quarantined after 403 \(generation\): .*violation of Terms of Service/);
     } finally {
       endpoints.splice(0, endpoints.length, ...savedEndpoints);
       await new Promise<void>((resolve) => upstream.close(() => resolve()));

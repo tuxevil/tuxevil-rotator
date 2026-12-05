@@ -1,10 +1,12 @@
 import { summarizeAutoAccess } from "./auto-access-shadow.js";
+import { pruneConversationLinks, CONVERSATION_LINK_TTL_MS, type ConversationLink } from "./conversation-guard.js";
 import { evaluateAutoModelAccess, requiresAntigravityAccessPolicy, type AutoAccountScope } from "./auto-model-access.js";
 import { primeOllamaContextWindows } from "./providers/ollama/context-window.js";
 import {
   type AccountConfig,
   type AccountRuntime,
   type AccountStatus,
+  type AntigravitySanction,
   type AccountTier,
   type Config,
   type HealthScoreBreakdown,
@@ -32,6 +34,7 @@ import {
   resolveDisplayModelKey,
 } from "./types.js";
 import { dynamicCatalog } from "./providers/google-antigravity/dynamic-catalog.js";
+import { isDeprecatedAntigravityModel } from "./providers/google-antigravity/deprecated-models.js";
 import {
   reportFlagEvent,
   extractFlagReason,
@@ -47,6 +50,15 @@ import {
 } from "./account-store.js";
 import { isHostedOAuthConfigured } from "./providers/google-antigravity/oauth.js";
 import { buildAccountAuthWarning } from "./providers/google-antigravity/aicode-eligibility.js";
+import {
+  GOOGLE_KICKSTART_ENV,
+  isGoogleKickstartEnabled,
+} from "./providers/google-antigravity/kickstart-policy.js";
+import {
+  ANTIGRAVITY_QUARANTINE_PREFIX,
+  antigravityQuarantineReason,
+  parseAntigravityAccountSanction,
+} from "./providers/google-antigravity/account-sanction.js";
 import type { RequestBody } from "./proxy.js";
 import { UsagePredictor, type ExhaustionPrediction } from "./providers/ollama/prediction.js";
 import { fetchWithRetry } from "./fetch-with-retry.js";
@@ -273,6 +285,9 @@ function describeKickstartAuthFailure(status: number, upstreamModel: string, bod
   };
 }
 
+// Rank 3 in getTierRank (ultra 0, pro 1, plus 2, free 3); sticky-quota prefers it.
+const FREE_TIER_RANK = 3;
+
 export class AccountRotator {
   private accounts: AccountRuntime[] = [];
   // Per-model active account tracking
@@ -294,6 +309,8 @@ export class AccountRotator {
   private requestWaiterWakeTimer: ReturnType<typeof setTimeout> | null = null;
   private requestWaiterWakeAt = 0;
   private protectivePauseUntil = 0;
+  // Conversation fingerprint -> account email that served it; a different account must wait for compaction.
+  private conversationLinks: Record<string, ConversationLink> = {};
   private protectivePauseReason: string | null = null;
   private allowFreshWindowStarts = true;
   private recentEvents: StatusResponse["recentEvents"] = [];
@@ -576,6 +593,8 @@ export class AccountRotator {
   private routingDiagnostics: Record<string, RoutingModelDiagnostics> = {};
   private routingWarningLastLoggedAt = new Map<string, number>();
   private static readonly ROUTING_WARNING_DEDUP_MS = 60_000;
+  // sticky-quota waits out shorter cooldowns on the shared account instead of switching.
+  private static readonly SHARED_ACCOUNT_SHORT_COOLDOWN_MS = 10 * 60 * 1000;
   private autoWarmupEnabled = false;
   private readonly kickstartDeniedUntil = new Map<
     string,
@@ -744,6 +763,7 @@ export class AccountRotator {
     }
 
     try {
+      let prunedDeprecatedModels = false;
       dynamicCatalog.restoreDiscoveredQuotaPools(state.dynamicModelQuotaPools);
       dynamicCatalog.restorePersistedModelOwnership(
         state.dynamicModelOwnership,
@@ -764,6 +784,10 @@ export class AccountRotator {
       // Load per-model account assignments
       if (state.modelAccounts) {
         for (const [model, idx] of Object.entries(state.modelAccounts)) {
+          if (isDeprecatedAntigravityModel(model)) {
+            prunedDeprecatedModels = true;
+            continue;
+          }
           this.modelState.set(model, {
             activeAccountIndex: Math.min(idx, this.accounts.length - 1),
             stickyAccountIndex:
@@ -794,6 +818,7 @@ export class AccountRotator {
       this.projectModelBreakers = state.safety?.projectModelBreakers ?? {};
       this.modelBreakers = state.safety?.modelBreakers ?? {};
       this.provider429Events = state.safety?.provider429Events ?? [];
+      this.conversationLinks = pruneConversationLinks(state.conversationLinks ?? {}, Date.now());
       this.rollDailySafetyIfNeeded(Date.now());
 
       const emailCounts = new Map<string, number>();
@@ -818,7 +843,11 @@ export class AccountRotator {
           account.quotaExhaustedAt = saved.quotaExhaustedAt;
           account.disabled = saved.disabled;
           account.flagged = saved.flagged ?? false;
-          if (account.flagged && saved.flagReason) account.lastError = saved.flagReason;
+          if (account.flagged) {
+            const sanction = saved.antigravitySanction;
+            account.antigravitySanction = sanction;
+            account.lastError = sanction ? antigravityQuarantineReason(sanction.operation) : saved.flagReason ?? null;
+          }
           account.allowFreshWindowStartsOverride =
             saved.allowFreshWindowStartsOverride ?? false;
         }
@@ -849,6 +878,10 @@ export class AccountRotator {
         }
       }
       this.log("Loaded persisted state");
+      if (prunedDeprecatedModels) {
+        this.log("Pruned persisted state for deprecated Antigravity models");
+        this.scheduleStateSave();
+      }
     } catch {
       this.log("Could not load state, starting fresh");
     }
@@ -990,6 +1023,7 @@ export class AccountRotator {
         modelBreakers: { ...this.modelBreakers },
         provider429Events: [...this.provider429Events],
       },
+      conversationLinks: pruneConversationLinks(this.conversationLinks, Date.now()),
       disabledProvidersByAccount,
       accounts: {},
     };
@@ -1004,6 +1038,7 @@ export class AccountRotator {
         disabled: account.disabled,
         flagged: account.flagged,
         flagReason: account.flagged ? account.lastError : null,
+        antigravitySanction: account.flagged ? account.antigravitySanction : undefined,
         allowFreshWindowStartsOverride: account.allowFreshWindowStartsOverride,
       };
     }
@@ -1222,6 +1257,7 @@ export class AccountRotator {
   }
 
   private async pollAccountQuotaOnce(account: AccountRuntime): Promise<boolean> {
+    if (account.disabled || account.flagged) return false;
     let quotaPublished = false;
     const snapshotRevision = dynamicCatalog.snapshotRevision;
     const cooldownSnapshotAtStart: Record<string, number> = { ...account.cooldownsByModel };
@@ -1233,6 +1269,7 @@ export class AccountRotator {
           this.markFlagged(acc, reason, options),
         reportQuotaPollFlag: (acc, statusCode, errorText) =>
           this.reportQuotaPollFlag(acc, statusCode, errorText),
+        quarantineAccountAfterForbidden: (acc, sanction) => this.quarantineAccountAfterForbidden(acc, sanction),
         markProviderInvalid: (acc, providerId, reason) =>
           this.markProviderInvalid(acc, providerId, reason),
         setProviderCooldown: (acc, providerId, durationMs) =>
@@ -1245,6 +1282,7 @@ export class AccountRotator {
       );
       if (providerIds.size === 0) providerIds.add(primaryProviderId(account.config));
       for (const pid of providerIds) {
+        if (account.disabled || account.flagged) break;
         if (account.invalidProviders?.[pid]) continue;
         if (this.isProviderOffForAccount(account, pid)) continue;
         const providerQuotaCtx: QuotaFetchContext = {
@@ -1254,7 +1292,9 @@ export class AccountRotator {
         };
         try {
           await this.ensureValidTokenForProvider(account, pid);
+          if (account.disabled || account.flagged) break;
           await getProviderAdapter(pid).fetchQuota(account, providerQuotaCtx);
+          if (account.flagged) break;
           if (pid === DEFAULT_PROVIDER) {
             this.migratePersistedQuotaStateKeys();
           }
@@ -1678,6 +1718,20 @@ export class AccountRotator {
     const policy = this.config.routingPolicy || "timer-first";
     const sequentialOrder = this.isQuotaAwarePolicy(policy);
 
+    if (this.isSharedStickyPool(modelKey)) {
+      const shared = this.accounts[this.defaultIndex];
+      if (
+        shared &&
+        !this.isSharedAccountSpent(shared, modelKey, now) &&
+        this.isProviderEligibleForKey(shared, modelKey) &&
+        (!autoScope || this.evaluateModelAccess(shared.config, autoScope.providerId, autoScope.modelId).eligible)
+      ) {
+        // Never spill onto a second account while the shared one only waits briefly.
+        return this.isAvailableForModel(shared, modelKey, now, autoScope) ? shared : null;
+      }
+    }
+
+    let sequentialFallback: AccountRuntime | null = null;
     const candidateIndices = sequentialOrder
       ? Array.from({ length: this.accounts.length }, (_, offset) =>
           excludeIdx >= 0
@@ -1714,7 +1768,13 @@ export class AccountRotator {
         tokenSnapshot.tokens < 1
       )
         continue;
-      if (sequentialOrder) return account;
+      if (sequentialOrder) {
+        // Free accounts first: the first available Free account wins; Pro/Plus
+        // are used only when no Free account can serve the pool.
+        if (this.getTierRank(account) === FREE_TIER_RANK) return account;
+        if (!sequentialFallback) sequentialFallback = account;
+        continue;
+      }
       const metrics = {
         priority,
         quota,
@@ -1740,6 +1800,7 @@ export class AccountRotator {
       }
     }
 
+    if (sequentialOrder) return sequentialFallback;
     return best;
   }
 
@@ -2664,6 +2725,7 @@ export class AccountRotator {
     const policy = this.config.routingPolicy || "timer-first";
 
     if (policy === "sticky-quota") {
+      this.pinSharedStickyAccount(modelKey, now, autoScope);
       const stickyTarget = this.getStickyConcurrencyTarget(modelKey, now, autoScope);
       if (stickyTarget) {
         const stickyRejection = this.getRoutingRejectionForModel(
@@ -2742,12 +2804,64 @@ export class AccountRotator {
     return account;
   }
 
+  private isSharedStickyPool(modelKey: string): boolean {
+    return (
+      (this.config.routingPolicy || "timer-first") === "sticky-quota" &&
+      getProviderIdForPoolKey(modelKey) === DEFAULT_PROVIDER
+    );
+  }
+
+  /** True once the shared account cannot serve this pool until a reset. */
+  private isSharedAccountSpent(account: AccountRuntime | undefined, modelKey: string, now: number): boolean {
+    if (!account || account.disabled || account.flagged || account.invalidProviders?.[DEFAULT_PROVIDER]) return true;
+    if (this.isDailySafetyStopped(account, now)) return true;
+    if (this.getModelQuota(account, modelKey) === 0) return true;
+    const cooldown = Math.max(
+      account.cooldownsByModel["__default__"] ?? 0,
+      this.getAccountModelCooldown(account, modelKey),
+    );
+    return cooldown - now > AccountRotator.SHARED_ACCOUNT_SHORT_COOLDOWN_MS;
+  }
+
+  /** sticky-quota: every Antigravity model pool follows one shared account. */
+  private pinSharedStickyAccount(
+    modelKey: string,
+    now: number,
+    autoScope?: AutoAccountScope,
+  ): void {
+    if (!this.isSharedStickyPool(modelKey)) return;
+    const shared = this.accounts[this.defaultIndex];
+    if (
+      !shared ||
+      this.isSharedAccountSpent(shared, modelKey, now) ||
+      !this.isProviderEligibleForKey(shared, modelKey) ||
+      (autoScope && !this.evaluateModelAccess(shared.config, autoScope.providerId, autoScope.modelId).eligible)
+    ) {
+      return;
+    }
+    const state = this.modelState.get(modelKey);
+    if (
+      state?.activeAccountIndex === this.defaultIndex &&
+      state.stickyAccountIndex === this.defaultIndex
+    ) {
+      return;
+    }
+    this.modelState.set(modelKey, {
+      activeAccountIndex: this.defaultIndex,
+      stickyAccountIndex: this.defaultIndex,
+      quotaAtRotationStart: this.getModelQuota(shared, modelKey),
+      requestsOnActiveAccount: 0,
+    });
+    this.scheduleStateSave();
+  }
+
   private async tryGetActiveAccountWithKey(
     modelKey: string | null,
     now: number,
     providerId?: string,
     autoScope?: AutoAccountScope,
   ): Promise<AccountRuntime | null> {
+    if (modelKey) this.pinSharedStickyAccount(modelKey, now, autoScope);
     const state = modelKey ? this.modelState.get(modelKey) : null;
     const idx = state?.activeAccountIndex ?? this.defaultIndex;
     const current = this.accounts[idx];
@@ -3115,6 +3229,15 @@ export class AccountRotator {
       this.startRequest(account, modelKey, getProviderIdForPoolKey(modelKey));
     }
     const newIdx = this.accounts.indexOf(account);
+    if (forRequest && this.isSharedStickyPool(modelKey) && newIdx !== this.defaultIndex) {
+      // The shared account can no longer serve: the replacement takes over all models.
+      this.log(
+        `[sticky-quota] Shared account moves to ${account.config.label || account.config.email}`,
+        "warn",
+      );
+      this.defaultIndex = newIdx;
+      stickyAccountIndex = newIdx;
+    }
     const quota = this.getModelQuota(account, modelKey);
     const state: ModelRotationState = {
       activeAccountIndex: newIdx,
@@ -3250,7 +3373,7 @@ export class AccountRotator {
     account.totalRequests++;
     account.lastUsed = Date.now();
     account.consecutiveErrors = 0;
-    account.lastError = null;
+    if (!account.flagged) account.lastError = null;
 
     const modelKey = model ? this.resolveRequestPoolKey(model, providerId) : null;
     const state = modelKey ? this.modelState.get(modelKey) : null;
@@ -3576,7 +3699,7 @@ export class AccountRotator {
     if (tier === "ultra") return 0;
     if (tier === "pro") return 1;
     if (tier === "plus") return 2;
-    if (tier === "free") return 3;
+    if (tier === "free") return FREE_TIER_RANK;
     return 4;
   }
 
@@ -3750,6 +3873,25 @@ export class AccountRotator {
       tokensByModel,
       savings: { totalUsd, byModel },
     };
+  }
+
+  /** Links a conversation to the account that serves it; the link is refreshed on each use. */
+  linkConversation(fingerprint: string, account: string): void {
+    const now = Date.now();
+    this.conversationLinks = pruneConversationLinks(this.conversationLinks, now);
+    this.conversationLinks[fingerprint] = { expiresAt: now + CONVERSATION_LINK_TTL_MS, account };
+    this.scheduleStateSave();
+  }
+
+  /** Returns the account email linked to a conversation, or null when unlinked or expired. */
+  getConversationLink(fingerprint: string): string | null {
+    const link = this.conversationLinks[fingerprint];
+    if (!link) return null;
+    if (link.expiresAt <= Date.now()) {
+      delete this.conversationLinks[fingerprint];
+      return null;
+    }
+    return link.account;
   }
 
   // Mark an account as exhausted (429 or quota exceeded)
@@ -3927,6 +4069,7 @@ export class AccountRotator {
   }
 
   markError(account: AccountRuntime, error: string): void {
+    if (account.flagged) return;
     account.lastError = error;
     account.consecutiveErrors++;
     if (account.consecutiveErrors >= 5) {
@@ -3966,7 +4109,7 @@ export class AccountRotator {
     const account = this.accounts.find((a) => a.config.email === email);
     if (!account) return false;
     account.disabled = true;
-    account.lastError = "Disabled by operator";
+    if (!account.flagged) account.lastError = "Disabled by operator";
     this.reconcileDynamicCatalog();
     await this.saveState();
     this.log(`${email}: disabled by operator`, "warn");
@@ -3980,20 +4123,26 @@ export class AccountRotator {
     const account = this.accounts.find((a) => a.config.email === email);
     if (!account) return false;
     account.flagged = true;
-    account.lastError = reason;
+    if (!account.antigravitySanction && !account.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX)) {
+      account.lastError = reason;
+    }
     this.reconcileDynamicCatalog();
     await this.saveState();
     this.log(`${email}: quarantined by operator`, "warn");
     return true;
   }
 
-  /** Takes the whole account out of rotation after an unequivocal account-level 403 sanction. */
-  quarantineAccountAfterForbidden(account: AccountRuntime, reason: string): void {
+  /** Takes one account out of rotation after an explicit ToS sanction. */
+  async quarantineAccountAfterForbidden(account: AccountRuntime, sanction: AntigravitySanction): Promise<void> {
+    if (account.antigravitySanction) return;
     account.flagged = true;
-    account.lastError = reason;
+    account.antigravitySanction = sanction;
+    account.lastError = antigravityQuarantineReason(sanction.operation);
     this.reconcileDynamicCatalog();
-    this.log(`${account.config.email}: quarantined after 403`, "warn");
-    this.scheduleStateSave();
+    this.requestWaiterDrain();
+    const { httpStatus, operation, googleStatus, googleReason } = sanction;
+    this.log(`${account.config.email}: quarantined after ${httpStatus} operation=${operation}${googleStatus ? ` googleStatus=${googleStatus}` : ""}${googleReason ? ` googleReason=${googleReason}` : ""}`, "warn");
+    await this.flushPendingStateSave();
   }
 
   async restoreAccount(email: string): Promise<boolean> {
@@ -4003,6 +4152,7 @@ export class AccountRotator {
     account.flagged = false;
     account.consecutiveErrors = 0;
     account.lastError = null;
+    delete account.antigravitySanction;
     this.reconcileDynamicCatalog();
     await this.saveState();
     this.log(`${email}: restored by operator`, "warn");
@@ -4422,7 +4572,7 @@ export class AccountRotator {
     account.invalidProviders[providerId] = reason;
     account.providerTokens ??= {};
     account.providerTokens[providerId] = { accessToken: null, tokenExpires: 0 };
-    account.lastError = reason;
+    if (!account.flagged) account.lastError = reason;
     if (providerId === DEFAULT_PROVIDER) this.reconcileDynamicCatalog();
     this.log(`${account.config.email}: ${providerId} credential requires re-authentication`, "warn");
     this.scheduleStateSave();
@@ -4936,6 +5086,7 @@ export class AccountRotator {
         cooldownsByModel: a.cooldownsByModel,
         lastUsed: a.lastUsed,
         lastError: a.lastError,
+        antigravitySanction: a.flagged ? a.antigravitySanction : undefined,
         consecutiveErrors: a.consecutiveErrors,
         hasValidToken: !!(a.accessToken && a.tokenExpires > now),
         invalidProviders: a.invalidProviders,
@@ -4989,6 +5140,7 @@ export class AccountRotator {
     }
     const routingDiagnostics: Record<string, RoutingModelDiagnostics> = {};
     for (const modelKey of knownModels) {
+      if (isDeprecatedAntigravityModel(modelKey)) continue;
       routingDiagnostics[modelKey] = this.buildRoutingDiagnostics(
         modelKey,
         now,
@@ -5043,6 +5195,7 @@ export class AccountRotator {
       operatorControls: {
         allowFreshWindowStarts: this.allowFreshWindowStarts,
         autoWarmupEnabled: this.autoWarmupEnabled,
+        googleKickstartEnabled: isGoogleKickstartEnabled(),
       },
       security: {
         adminTokenConfigured: !!getConfiguredAdminToken(),
@@ -5275,9 +5428,13 @@ export class AccountRotator {
         credentials: mergeCredentials(existing.config.credentials, normalizedConfig.credentials),
         tier: normalizedConfig.tier || existing.config.tier || "unknown",
       };
+      const keepQuarantine = existing.flagged &&
+        (existing.antigravitySanction || existing.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX));
       existing.disabled = false;
-      existing.flagged = false;
-      existing.lastError = null;
+      if (!keepQuarantine) {
+        existing.flagged = false;
+        existing.lastError = null;
+      }
       existing.consecutiveErrors = 0;
       existing.accessToken = null;
       existing.tokenExpires = 0;
@@ -5684,6 +5841,14 @@ export class AccountRotator {
         error: "provider turned off on the Models page",
       };
     }
+    if (target.providerId === DEFAULT_PROVIDER && !isGoogleKickstartEnabled()) {
+      return {
+        ok: false,
+        status: 409,
+        upstreamModel: target.upstreamModel,
+        error: `Antigravity.app never sends warm-up requests; set ${GOOGLE_KICKSTART_ENV} to opt in`,
+      };
+    }
     if (account.invalidProviders?.[target.providerId]) {
       return {
         ok: false,
@@ -5743,6 +5908,7 @@ export class AccountRotator {
     }
 
     const poolKey = target.poolKey;
+    const generation = getCredentialGeneration(account, target.providerId);
 
     const activeCooldown = Math.max(
       account.cooldownsByModel[poolKey] ?? 0,
@@ -5761,6 +5927,9 @@ export class AccountRotator {
     let failedFrom: string | null = null;
     for (let index = 0; index < runnableCandidates.length; index++) {
       const upstreamModel = runnableCandidates[index];
+      if (account.flagged || account.disabled || account.invalidProviders?.[target.providerId]) {
+        return { ok: false, status: 409, upstreamModel, error: "account is no longer eligible for kickstart" };
+      }
       const denialKey = `${email}\0${upstreamModel}`;
       const nextCandidate = runnableCandidates[index + 1];
       const controller = new AbortController();
@@ -5812,8 +5981,7 @@ export class AccountRotator {
           project: this.getProjectIdForModel(account, poolKey),
           model: upstreamModel,
           request: {
-            contents: [{ role: "user", parts: [{ text: "." }] }],
-            generationConfig: { maxOutputTokens: 1 },
+            contents: [{ role: "user", parts: [{ text: "Hola" }] }],
           },
         });
 
@@ -5851,6 +6019,11 @@ export class AccountRotator {
         }
       }
 
+      if (account.flagged || account.disabled ||
+          getCredentialGeneration(account, target.providerId) !== generation) {
+        return { ok: false, status: 409, upstreamModel, error: "account changed during kickstart" };
+      }
+
       if (response.status === 429) {
         this.kickstartDeniedUntil.delete(denialKey);
         const providerResourceExhausted =
@@ -5877,6 +6050,13 @@ export class AccountRotator {
       }
 
       if (response.status === 401 || response.status === 403) {
+        const sanction = parseAntigravityAccountSanction(target.providerId, "kickstart", response.status, errorText);
+        if (sanction) {
+          this.kickstartDeniedUntil.delete(denialKey);
+          this.reportQuotaPollFlag(account, sanction.httpStatus, errorText, upstreamModel, target.providerId);
+          await this.quarantineAccountAfterForbidden(account, sanction);
+          return { ok: false, status: sanction.httpStatus, upstreamModel, error: antigravityQuarantineReason(sanction.operation) };
+        }
         const failure = describeKickstartAuthFailure(response.status, upstreamModel, errorText);
         if (target.providerId === "openai-codex") {
           this.markProviderInvalid(account, target.providerId, failure.description);
@@ -5987,6 +6167,7 @@ export class AccountRotator {
       if (!this.isQuotaIdleForKickstart(q)) return false;
       const target = this.getKickstartTarget(account, q.modelKey);
       if (!target) return false;
+      if (target.providerId === DEFAULT_PROVIDER && !isGoogleKickstartEnabled()) return false;
       if (account.invalidProviders?.[target.providerId]) return false;
       if (this.isProviderOffForAccount(account, target.providerId)) return false;
       return true;

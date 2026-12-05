@@ -7,7 +7,7 @@
 // to change.
 
 import type { RequestBody, ForwardedResponse } from "../proxy.js";
-import type { AccountRuntime } from "../types.js";
+import type { AccountRuntime, AntigravitySanction } from "../types.js";
 import type { AccountConfig } from "../types.js";
 
 /** Fractional token usage extracted from an upstream stream. */
@@ -43,6 +43,7 @@ export interface QuotaFetchContext {
     statusCode: number,
     errorText: string,
   ): void;
+  quarantineAccountAfterForbidden?(account: AccountRuntime, sanction: AntigravitySanction): Promise<void>;
   /** Provider-scoped invalidation/cooldown hooks; never affect sibling providers. */
   markProviderInvalid?(
     account: AccountRuntime,

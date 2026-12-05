@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { initDb, closeDb } from "../src/db-store.js";
 import { completedAccessProbe, serveAccessProbe } from "../src/access-probe.js";
 import { getProviderAdapter } from "../src/providers/registry.js";
-import { getAccountIdentity } from "../src/account-identity.js";
+import { getAccountIdentity, getCredentialGeneration } from "../src/account-identity.js";
+import { dynamicCatalog } from "../src/providers/google-antigravity/dynamic-catalog.js";
 import type { AccountRotator } from "../src/rotator.js";
 import type { AccountRuntime } from "../src/types.js";
 
@@ -82,4 +83,51 @@ it("probes exactly the selected provider/account, records quota, rejects invalid
   } finally { adapter.forwardRequest=original; server.closeAllConnections(); await new Promise<void>(resolve=>server.close(()=>resolve())); await closeDb();
     if (previous === undefined) delete process.env.TUXEVIL_ROTATOR_DIR; else process.env.TUXEVIL_ROTATOR_DIR = previous;
     await rm(directory,{recursive:true,force:true}); }
+});
+
+it("quarantines the account on an explicit Antigravity ToS 403 during an access probe", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "probe-tos-"));
+  const previous = process.env.TUXEVIL_ROTATOR_DIR;
+  process.env.TUXEVIL_ROTATOR_DIR = directory;
+  await initDb();
+  const account = {
+    config: { email: "probe-tos@example.test", projectId: "p", credentials: [{ provider: "google-antigravity", refreshToken: "rt" }] },
+    inFlightRequests: 0, disabled: false, flagged: false,
+  } as AccountRuntime;
+  const id = getAccountIdentity(account.config);
+  const generation = getCredentialGeneration(account, "google-antigravity");
+  dynamicCatalog.reset();
+  dynamicCatalog.retainAccounts([{ id, generation }]);
+  dynamicCatalog.updateFromEndpointResponse({ models: { "gemini-3.8-flash-medium": {} } }, id, generation);
+  const sanctions: unknown[] = [];
+  let calls = 0;
+  const rotator = {
+    getBenchmarkAccounts: () => account.flagged ? [] : [account],
+    getConfig: () => ({ accounts: [account.config], quotaPollIntervalMs: 300000 }),
+    getOllamaModels: () => [], getCodexModels: () => [],
+    isProviderOffForAccount: () => false,
+    ensureValidToken: async () => {},
+    startRequest: () => {}, finishRequest: () => {}, recordUpstreamAttempt: () => {},
+    quarantineAccountAfterForbidden: async (target: AccountRuntime, sanction: unknown) => { target.flagged = true; sanctions.push(sanction); },
+  } as unknown as AccountRotator;
+  const adapter = getProviderAdapter("google-antigravity"); const original = adapter.forwardRequest;
+  adapter.forwardRequest = async () => {
+    calls++;
+    return { endpoint: "test", response: new Response(JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "This service has been disabled in this account for violation of Terms of Service." } }), { status: 403 }) };
+  };
+  const server = createServer((req, res) => { void serveAccessProbe(req, res, rotator); });
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  const address = server.address(); assert.ok(address && typeof address !== "string");
+  const post = () => fetch(`http://127.0.0.1:${address.port}`, { method: "POST", body: JSON.stringify({ accountId: getAccountIdentity(account.config), provider: "google-antigravity", model: "gemini-3.8-flash-medium" }) });
+  try {
+    const result = await post();
+    assert.equal(result.status, 200);
+    assert.deepEqual(sanctions, [{ operation: "access-probe", httpStatus: 403, googleStatus: "PERMISSION_DENIED" }]);
+    assert.equal((await post()).status, 400, "quarantined account is no longer probeable");
+    assert.equal(calls, 1);
+  } finally {
+    adapter.forwardRequest = original; dynamicCatalog.reset(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await closeDb();
+    if (previous === undefined) delete process.env.TUXEVIL_ROTATOR_DIR; else process.env.TUXEVIL_ROTATOR_DIR = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
 });

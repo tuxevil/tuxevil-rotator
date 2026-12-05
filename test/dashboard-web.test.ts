@@ -611,7 +611,10 @@ describe("privacy mask", () => {
 
 describe("status and formatting helpers", () => {
   it("only offers kickstart for idle pools that support it", () => {
-    assert.equal(isKickstartable(quota("claude", 100, { timerType: "fresh" })), true);
+    // Google pools need the TUXEVIL_ROTATOR_GOOGLE_KICKSTART opt-in.
+    assert.equal(isKickstartable(quota("claude", 100, { timerType: "fresh" })), false);
+    assert.equal(isKickstartable(quota("claude", 100, { timerType: "fresh" }), true), true);
+    assert.equal(isKickstartable(quota("gemini", 100, { timerType: "fresh", providerId: "google-antigravity" })), false);
     assert.equal(isKickstartable(quota("claude", 100, { timerType: "5h" })), false);
     assert.equal(isKickstartable(quota("openai-codex", 100, { timerType: "fresh", providerId: "openai-codex" })), true);
     assert.equal(isKickstartable(quota("session", 100, { timerType: "fresh", providerId: "ollama" })), true);
