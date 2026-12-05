@@ -281,13 +281,7 @@ describe("attention items", () => {
     assert.deepEqual(items.find((i) => i.id === "error:err@x.dev")!.actions.map((a) => a.kind), ["open-account", "disable"]);
     assert.deepEqual(items.find((i) => i.id === "disabled:off@x.dev")!.actions.map((a) => a.kind), ["open-account", "enable"]);
     assert.deepEqual(items.find((i) => i.id === "breaker:gemini")!.actions[0], { kind: "reset-breaker", model: "gemini" });
-
-    const tier = items.find((i) => i.id === "free-tier-models")!;
-    assert.equal(tier.severity, "info");
-    assert.deepEqual(tier.chips, [
-      { label: "gpt-oss:120b", tone: "ok" },
-      { label: "glm-5.1", tone: "bad" },
-    ]);
+    assert.ok(!ids.includes("free-tier-models"), "obsolete Ollama free-tier notice must not be emitted");
 
     assert.equal(actionableCount(items), items.filter((i) => i.severity !== "info").length);
   });

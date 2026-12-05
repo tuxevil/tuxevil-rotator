@@ -1396,22 +1396,17 @@ export function getModelPricing(model: string): ModelPricing | undefined {
   return undefined;
 }
 
-// Which Ollama Cloud models respond on which subscription tiers, verified
-// 2026-08-30 via scripts/verify_ollama_models.ts (/api/tags discovery +
-// /api/chat probes: HTTP 200 = free, HTTP 402 = subscription-only).
-// "free" = served on the free tier; "subscription" = requires a paid plan.
+// Static Ollama Cloud model catalog used to identify known non-Google model IDs.
+// Ollama Cloud no longer offers a free tier; all models require a paid plan/credits.
 export type ModelTierAccess = "free" | "subscription";
 export const MODEL_TIER_ACCESS: Record<string, ModelTierAccess> = {
-  // Free-credit list refreshed from operator-provided Ollama list, 2026-10-30.
-  // ── Free tier (HTTP 200 on free accounts) ───────────────────────────────
-  "beam":                        "free",
-  "gpt-oss:20b":                  "free",
-  "gpt-oss:120b":                 "free",
-  "gemma4:31b":                   "free",
-  "nemotron-3-nano:30b":          "free",
-  "nemotron-3-super":             "free",
-  "nemotron-3-ultra":             "free",
-  // ── Subscription tier (HTTP 402 on free accounts) ───────────────────────
+  "beam":                         "subscription",
+  "gpt-oss:20b":                  "subscription",
+  "gpt-oss:120b":                 "subscription",
+  "gemma4:31b":                   "subscription",
+  "nemotron-3-nano:30b":          "subscription",
+  "nemotron-3-super":             "subscription",
+  "nemotron-3-ultra":             "subscription",
   "deepseek-v4.1-flash:1017":     "subscription",
   "minimax-m3.1-flash":           "subscription",
   "deepseek-v4-flash:0731":       "subscription",
