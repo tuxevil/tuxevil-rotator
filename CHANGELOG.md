@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- **Antigravity AGY (`antigravity-agy`) provider**: Integrates `cc-switch`'s local account vault and keychain rotation (`agy-accounts.json` + fail-closed `agy-login-stash.json`) with Antigravity.app's official `language_server` Connect-RPC runtime over loopback HTTPS (`x-codeium-csrf-token`, `connect-protocol-version: 1`, 5-byte gzipped server streaming). Supports `agy acp --login`, `--import-keychain`, `--import-cc-switch [path]`, isolated per-account `HOME` + `--gemini_dir` execution (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`), serialized OS keychain switching (`keychain` mode with readback verification and desktop scope cleanup), dynamic catalog hydration via `GetAvailableModels`, plan tier detection via `GetUserStatus`, unary `GetModelResponse` fallback for tool-bearing requests, and `agy:gemini` / `agy:claude` quota pools. See [`docs/integrations/antigravity-agy.md`](docs/integrations/antigravity-agy.md).
+- **Accounts per-pool and per-window quota progress bars**: Renders individual quota progress bars across all provider pools and quota windows (`5h`, `7d`, `weekly`, `monthly`) in both card and compact list views on the Accounts page, omitting duplicate pool summary bars when window bars are already shown.
+
+### Changed
+
+- **Active-target AGY quota polling under quota-aware policies**: Under `sticky-quota` and `sequential-quota`, scheduled bulk polls probe `antigravity-agy` only for the currently active serving account (or next best candidate / in-flight account / exhausted account past its reset window) per AGY pool, avoiding idle `language_server` worker spawns for standby accounts.
+- **Per-worker `HOME` isolation for `language_server`**: Gives each isolated `antigravity-agy` worker its own `HOME` directory (`agy-profiles/<hash>/`) alongside `--gemini_dir`, matching `language_server`'s `$HOME/.gemini/jetski-standalone-oauth-token` lookup in standalone file mode.
+
 ## [4.7.0] - 2026-12-05
 
 ### Added

@@ -131,8 +131,14 @@ never served by an Antigravity or Ollama account (and vice versa):
 | Pool | Provider id | Models | Quota keys | Project breaker | Provider-local cooldown |
 |------|-------------|--------|------------|-----------------|-------------------------|
 | Google Antigravity | `google-antigravity` | Gemini, Claude, gpt-oss variants | `claude`, `gemini` | Yes (`projectId` + model) | Yes (per-account) |
+| Antigravity AGY | `antigravity-agy` | Models discovered via `language_server` `GetAvailableModels` | `agy:claude`, `agy:gemini` | Yes (`projectId` + model) | Yes (per-account) |
 | Ollama Cloud | `ollama` | Ollama Cloud catalog from `/api/tags` | `monthly` | No (Ollama has no project concept) | Yes (per-account) |
 | OpenAI Codex | `openai-codex` | GPT-6 (`gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`) and GPT-5.6 (`gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`; Sol may require a paid plan) | `openai-codex`, `openai-codex-spark` (when present) | **Disabled** — Codex has no `projectId` | Yes (per-account, 30 s–5 min from `Retry-After`) |
+
+Antigravity AGY behaviour worth remembering:
+
+- Executes requests locally through Antigravity's official `language_server` Connect-RPC loopback server (`StreamModelResponse` for plain text/thinking streams, unary `GetModelResponse` when `tools` or tool history are present) using isolated per-account `HOME` directories (`agy-profiles/<hash>/`) in default `file` mode (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`).
+- Under `sticky-quota` and `sequential-quota`, scheduled bulk quota polls query only the currently active serving account (or next best pick / exhausted account past its reset deadline / account with in-flight requests) per pool (`agy:gemini`, `agy:claude`), avoiding spawning idle `language_server` workers for dormant standby accounts. See [Antigravity AGY integration](integrations/antigravity-agy.md).
 
 Codex-specific behaviour worth remembering:
 
@@ -154,7 +160,7 @@ Codex-specific behaviour worth remembering:
 
 Three mechanisms trigger rotation, scoped to the specific model:
 
-1. **Quota-based** (primary) — Polls each provider's quota API on its own cadence (Antigravity and Ollama every 5 minutes by default; Codex `${CODEX_USAGE_URL}` with a 60 s cache). When a model's remaining quota drops by `rotateOnQuotaDrop` percentage points (default: 20%), that model rotates to the next eligible account in the same provider pool. Other models stay on their current accounts. Codex has its own quota keys (`openai-codex` and `openai-codex-spark`); Ollama tracks `monthly`; Antigravity tracks `claude` and `gemini`.
+1. **Quota-based** (primary) — Polls each provider's quota API on its own cadence (Google Antigravity and Ollama every 5 minutes by default; Codex `${CODEX_USAGE_URL}` with a 60 s cache; Antigravity AGY via `language_server` `RetrieveUserQuotaSummary`, scoped to active serving accounts under `sticky-quota`/`sequential-quota`). When a model's remaining quota drops by `rotateOnQuotaDrop` percentage points (default: 20%), that model rotates to the next eligible account in the same provider pool. Other models stay on their current accounts. Codex has its own quota keys (`openai-codex` and `openai-codex-spark`); Ollama tracks `monthly`; Google Antigravity tracks `claude` and `gemini`; Antigravity AGY tracks `agy:claude` and `agy:gemini`.
 
 2. **Request-count** (fallback) — Before forwarding a request, the rotator checks how many requests the current account has already served for that specific model and rotates once it reaches `requestsPerRotation` (default: 5). Per-model counters are persisted so restarts do not reset the threshold. By default this fallback is only used when quota data for that model is still unknown; set `useRequestCountRotationWhenQuotaUnknownOnly` to `false` to keep request-count rotation active even when quota telemetry exists.
 

@@ -118,6 +118,20 @@ sudo journalctl -u tuxevil-rotator -f
 
 ---
 
+## Headless Linux Setup for Antigravity AGY (`language_server`)
+
+If you use the `antigravity-agy` provider on a headless Linux server (no monitor / no X11), extract **only** the Go `language_server` binary from the official Antigravity Linux tarball (`linux-arm` or `linux-x64` from `https://antigravity.google/download`):
+
+```bash
+mkdir -p ~/.local/share/antigravity ~/.local/bin
+tar -xzf Antigravity*.tar.gz -C ~/.local/share/antigravity --strip-components=1 Antigravity-arm64/resources/bin/language_server
+chmod 755 ~/.local/share/antigravity/resources/bin/language_server
+```
+
+*(Adjust `Antigravity-arm64/...` to match `tar -tzf ... | grep language_server`, or point `TUXEVIL_ROTATOR_AGY_LS_BIN` directly at the extracted binary.)* In default `file` mode (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` + isolated per-account `HOME`), no X11/Wayland/GTK libraries or GNOME Keyring are needed. See [Antigravity AGY integration](integrations/antigravity-agy.md) for full Linux, macOS (`.dmg`), and Windows (NSIS/`7z`) extraction steps and importing `cc-switch` vaults via CLI.
+
+---
+
 ## Running with nohup
 
 ```bash

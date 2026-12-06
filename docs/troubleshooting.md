@@ -104,6 +104,12 @@ request because the upstream will return its own error. Free-tier accounts may
 also receive a `4xx` on `gpt-5.6-sol` specifically — that model is reserved for
 paid plans and the rotator passes the upstream response back unchanged.
 
+## Antigravity AGY (`antigravity-agy`) errors
+
+- **`Antigravity.app language_server binary not found`**: Install Antigravity or (on headless Linux) extract `resources/bin/language_server` from the official tarball into `~/.local/share/antigravity/resources/bin/language_server` (or `/usr/share/antigravity/resources/bin/language_server`), or set `TUXEVIL_ROTATOR_AGY_LS_BIN`. Note that the `agy` CLI alone does **not** ship `language_server`.
+- **`error getting token source: You are not logged into Antigravity`**: Confirm the account exists in `<configDir>/agy-accounts.json` (`--import-cc-switch` or `--import-keychain`), and ensure `<configDir>/agy-profiles/<hash>/.gemini/jetski-standalone-oauth-token` was created with isolated `HOME` mode (`AGY_AUTH_MODE=file`). Under `keychain` mode on headless Linux, Secret Service (`secret-tool`) must be unlocked or requests fall back to `file` mode.
+- **Shared models still route to `google-antigravity` instead of `antigravity-agy`**: An existing configuration saves its explicit `providerOrder`. Reorder providers on the dashboard's **Models** page or via `PUT /api/catalog/provider-order`.
+
 ## Docker container can't write to data directory
 
 On Linux, `docker-data` must be writable by UID 1000 (the `node` user inside the container):

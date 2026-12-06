@@ -27,6 +27,23 @@ Re-running with the same email updates the existing entry.
 > different backends. Install the unit (see `sudo install` / the systemd setup)
 > or set `TUXEVIL_ROTATOR_DATABASE_URL` explicitly so both use PostgreSQL.
 
+## Antigravity AGY Accounts (`antigravity-agy`)
+
+`antigravity-agy` uses Antigravity's native credential format (`agy-accounts.json` + `language_server` Connect-RPC) without storing custom Google OAuth secrets. It supports three login/import commands:
+
+```bash
+# Interactive login via official `agy acp --login`:
+tuxevil-rotator login --provider antigravity-agy
+
+# Import the currently active OS keychain sign-in (service="gemini", account="antigravity"):
+tuxevil-rotator login --provider antigravity-agy --import-keychain
+
+# Import accounts from cc-switch (~/.cc-switch/agy_accounts.json by default, or pass a path):
+tuxevil-rotator login --provider antigravity-agy --import-cc-switch [path]
+```
+
+By default, `antigravity-agy` runs each account with an isolated per-account `HOME` (`<configDir>/agy-profiles/<hash>/`), `--gemini_dir`, and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, so multiple accounts rotate concurrently without touching your desktop keychain (even on headless Linux servers). See [Antigravity AGY integration](integrations/antigravity-agy.md) for headless setup, `keychain` mode, and environment variables.
+
 ## Ollama Cloud Accounts
 
 Ollama Cloud uses a static API key that never expires (`ollama.com/settings/keys`):
@@ -143,15 +160,15 @@ See the [Dashboard guide](dashboard.md#accounts) for the full page.
 | Field | Description |
 |-------|-------------|
 | `email` | Account email (auto-filled by login) |
-| `provider` | Legacy field: `google-antigravity` (default), `ollama`, `openai-codex`, or `opencode-zen`. New accounts use `credentials[]` instead. |
+| `provider` | Legacy field: `google-antigravity` (default), `antigravity-agy`, `ollama`, `openai-codex`, or `opencode-zen`. New accounts use `credentials[]` instead. |
 | `refreshToken` | Legacy Google OAuth refresh token (auto-filled by `login`, Google accounts only) |
 | `projectId` | Google Cloud project ID discovered during login (Google accounts only) |
 | `projectSource` | Optional metadata: `google` when discovered from Google, `manual` if edited by hand |
 | `apiKey` | API key (Ollama Cloud, OpenCode Zen; never expires) |
 | `codexRefreshToken` / `codexAccountId` | Legacy Codex fields; prefer `credentials[]` (see below) |
-| `credentials[].provider` | `google-antigravity`, `ollama`, `openai-codex`, or `opencode-zen`. Selects the credential fields required and upstream routing. |
-| `credentials[].refreshToken` | OAuth refresh token for the credential's provider (Antigravity, Codex) |
-| `credentials[].providerAccountId` | ChatGPT account id from the Codex OAuth identity claim (Codex only) |
+| `credentials[].provider` | `google-antigravity`, `antigravity-agy`, `ollama`, `openai-codex`, or `opencode-zen`. Selects the credential fields required and upstream routing. |
+| `credentials[].refreshToken` | OAuth refresh token for the credential's provider (Antigravity, Antigravity AGY, Codex) |
+| `credentials[].providerAccountId` | Account identifier for `openai-codex` (ChatGPT account id) or `antigravity-agy` (vault `sub` / `email:...`) |
 | `credentials[].proxyUrl` | Optional provider-scoped egress proxy: `http://`, `https://`, `socks5://`, or `socks5h://`. Credentials may be embedded in the URL. |
 | `label` | Display name on the dashboard (defaults to email username) |
 | `tier` | Optional: `ultra`, `pro`, `plus`, `free`, or `unknown` |
