@@ -964,5 +964,100 @@ describe("antigravity-agy provider", () => {
         else process.env.AGY_AUTO_INSTALL = prevBare;
       }
     });
+
+    it("refreshes AGY models on refreshModelCatalogs with fallback and restores persisted catalog across restarts", async () => {
+      await initDb();
+      const origFetchQuota = antigravityAgyAdapter.fetchQuota;
+      const attempted: string[] = [];
+      antigravityAgyAdapter.fetchQuota = async (account) => {
+        attempted.push(account.config.email);
+        if (account.config.email === "first@agy.test") {
+          throw new Error("simulated first-account vault miss");
+        }
+        agyModelCatalog.updateModels([
+          {
+            id: "gemini-4-hydrogen-xhigh",
+            modelEnum: "MODEL_GOOGLE_GEMINI_4_HYDROGEN_XHIGH",
+            displayName: "Gemini 4 Hydrogen (XHigh)",
+            quotaPool: AGY_QUOTA_POOL_GEMINI,
+            contextWindow: 1_048_576,
+            supportsImages: true,
+          },
+          {
+            id: "claude-sonnet-5-5-high",
+            modelEnum: "MODEL_CLAUDE_5_5_SONNET_HIGH",
+            displayName: "Claude Sonnet 5.5 (High)",
+            quotaPool: AGY_QUOTA_POOL_CLAUDE,
+            contextWindow: 200_000,
+          },
+        ]);
+      };
+
+      const agyConfig = {
+        proxyPort: 51200,
+        requestsPerRotation: 0,
+        rotateOnQuotaDrop: 0,
+        quotaPollIntervalMs: 300_000,
+        routingPolicy: "sticky-quota",
+        accounts: [
+          {
+            email: "first@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-first",
+                refreshToken: "rt-1",
+              },
+            ],
+          },
+          {
+            email: "second@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-second",
+                refreshToken: "rt-2",
+              },
+            ],
+          },
+        ],
+      } as unknown as Config;
+
+      let rotator1: any;
+      let rotator2: any;
+      try {
+        rotator1 = new AccountRotator(agyConfig);
+        rotator1.stopQuotaPolling();
+        await rotator1.refreshModelCatalogs();
+
+        assert.deepEqual(attempted, ["first@agy.test", "second@agy.test"]);
+        assert.deepEqual(rotator1.getAgyModels(), [
+          "gemini-4-hydrogen-xhigh",
+          "claude-sonnet-5-5-high",
+        ]);
+
+        await rotator1.saveState();
+        agyModelCatalog.clearForTest();
+
+        rotator2 = new AccountRotator(agyConfig);
+        rotator2.stopQuotaPolling();
+        assert.deepEqual(rotator2.getAgyModels(), [
+          "gemini-4-hydrogen-xhigh",
+          "claude-sonnet-5-5-high",
+        ]);
+        assert.equal(agyModelCatalog.hasModel("gemini-4-hydrogen-xhigh"), true);
+        assert.equal(agyModelCatalog.getModel("claude-sonnet-5-5-high")?.contextWindow, 200_000);
+      } finally {
+        antigravityAgyAdapter.fetchQuota = origFetchQuota;
+        for (const r of [rotator1, rotator2]) {
+          if (r?.stateSaveTimer) {
+            clearTimeout(r.stateSaveTimer);
+            r.stateSaveTimer = null;
+          }
+        }
+      }
+    });
   });
 });

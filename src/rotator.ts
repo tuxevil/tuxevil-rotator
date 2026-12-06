@@ -55,6 +55,7 @@ import {
   AGY_QUOTA_POOL_CLAUDE,
   AGY_QUOTA_POOL_GEMINI,
   agyModelCatalog,
+  resolveAgyQuotaPool,
 } from "./providers/antigravity-agy/catalog.js";
 import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
 import { getAgyAccountVault } from "./providers/antigravity-agy/vault.js";
@@ -564,26 +565,40 @@ export class AccountRotator {
   }
 
   async primeAgyCatalog(): Promise<void> {
-    const accounts = this.accounts.filter((candidate) =>
+    const eligible = this.accounts.filter((candidate) =>
       this.isAgyAccountEligible(candidate),
     );
-    if (accounts.length === 0) return;
+    if (eligible.length === 0) return;
     const targets = this.getActiveAgyPollTargets(Date.now());
-    const target = (targets && targets.values().next().value) || accounts[0];
-    try {
-      await getProviderAdapter("antigravity-agy").fetchQuota(target, {
-        log: () => {},
-        markFlagged: () => {},
-        reportQuotaPollFlag: () => {},
-        markProviderInvalid: (acc, providerId, reason) =>
-          this.markProviderInvalid(acc, providerId, reason),
-        setProviderCooldown: (acc, providerId, durationMs) =>
-          this.setProviderCooldown(acc, providerId, durationMs),
-      });
-      const ids = agyModelCatalog.getModelIds();
-      if (ids.length > 0) this.setAgyModels(ids);
-    } catch {
-      // Startup priming for antigravity-agy is best-effort.
+    const ordered = [...(targets ? [...targets] : []), ...eligible].filter(
+      (account, index, arr) => arr.indexOf(account) === index,
+    );
+    const previous = JSON.stringify([...this.agyModels]);
+    for (const target of ordered.slice(0, 3)) {
+      try {
+        await getProviderAdapter("antigravity-agy").fetchQuota(target, {
+          log: (message) => this.log(message),
+          markFlagged: () => {},
+          reportQuotaPollFlag: () => {},
+          markProviderInvalid: (acc, providerId, reason) =>
+            this.markProviderInvalid(acc, providerId, reason),
+          setProviderCooldown: (acc, providerId, durationMs) =>
+            this.setProviderCooldown(acc, providerId, durationMs),
+        });
+        const ids = agyModelCatalog.getModelIds();
+        if (ids.length > 0) {
+          this.setAgyModels(ids);
+          if (JSON.stringify(ids) !== previous) {
+            this.scheduleStateSave();
+          }
+          return;
+        }
+      } catch (err) {
+        this.log(
+          `${target.config.email}: antigravity-agy catalog prime skipped: ${err instanceof Error ? err.message : String(err)}`,
+          "warn",
+        );
+      }
     }
   }
 
@@ -909,6 +924,20 @@ export class AccountRotator {
           credentialGenerationFingerprint: getCredentialGenerationFingerprint(account, DEFAULT_PROVIDER),
         })),
       );
+      if (
+        Array.isArray(state.agyModelCatalog) &&
+        state.agyModelCatalog.length > 0 &&
+        this.accounts.some(
+          (account) =>
+            !account.disabled &&
+            !account.flagged &&
+            !account.invalidProviders?.[ANTIGRAVITY_AGY_PROVIDER_ID] &&
+            hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID),
+        )
+      ) {
+        agyModelCatalog.updateModels(state.agyModelCatalog);
+        this.setAgyModels(agyModelCatalog.getModelIds());
+      }
       // Load per-model account assignments
       if (state.modelAccounts) {
         for (const [model, idx] of Object.entries(state.modelAccounts)) {
@@ -1136,6 +1165,22 @@ export class AccountRotator {
               getCredentialGenerationFingerprint(account, DEFAULT_PROVIDER),
           })),
       ),
+      ...(this.agyModels.size > 0
+        ? {
+            agyModelCatalog: [...this.agyModels].map((id) => {
+              const entry = agyModelCatalog.getModel(id);
+              return (
+                entry ?? {
+                  id,
+                  modelEnum: id,
+                  displayName: id,
+                  quotaPool: resolveAgyQuotaPool(id),
+                  contextWindow: null,
+                }
+              );
+            }),
+          }
+        : {}),
       modelAccounts,
       modelRequestCounts,
       modelStickyAccounts,
@@ -1445,11 +1490,23 @@ export class AccountRotator {
           }
           if (pid === ANTIGRAVITY_AGY_PROVIDER_ID) {
             const ids = agyModelCatalog.getModelIds();
-            if (ids.length > 0) this.setAgyModels(ids);
+            if (ids.length > 0) {
+              const changed =
+                ids.length !== this.agyModels.size ||
+                ids.some((id) => !this.agyModels.has(id));
+              this.setAgyModels(ids);
+              if (changed) this.scheduleStateSave();
+            }
           }
           quotaPublished = true;
-        } catch {
+        } catch (err) {
           // One invalid provider credential must not suppress sibling pools.
+          if (pid === ANTIGRAVITY_AGY_PROVIDER_ID) {
+            this.log(
+              `${account.config.email}: ${pid} quota poll failed: ${err instanceof Error ? err.message : String(err)}`,
+              "warn",
+            );
+          }
         }
       }
     } catch {
@@ -4480,13 +4537,14 @@ export class AccountRotator {
     return plan;
   }
 
-  /** Re-read the Ollama, Codex and OpenCode Zen model lists now instead of on the next poll. */
+  /** Re-read the Ollama, Codex, OpenCode Zen and Antigravity AGY model lists now instead of on the next poll. */
   async refreshModelCatalogs(): Promise<void> {
     this.lastOllamaCatalogFetch = 0;
     await Promise.all([
       this.refreshOllamaCatalogOnce(),
       this.primeCodexCatalog(),
       this.primeOpenCodeZenCatalog(),
+      this.primeAgyCatalog(),
     ]);
   }
 
@@ -5758,6 +5816,9 @@ export class AccountRotator {
         await removeAccountFromConfig(email, providerId);
         if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
           await getAgyAccountVault().removeAccount(email).catch(() => undefined);
+          if (!this.accounts.some((a) => hasCredential(a.config, ANTIGRAVITY_AGY_PROVIDER_ID))) {
+            this.setAgyModels([]);
+          }
         }
         await this.saveState();
         this.log(`${email}: removed provider ${providerId}`);
@@ -5798,6 +5859,9 @@ export class AccountRotator {
     await removeAccountFromConfig(email);
     if (hadAgy) {
       await getAgyAccountVault().removeAccount(email).catch(() => undefined);
+      if (!this.accounts.some((a) => hasCredential(a.config, ANTIGRAVITY_AGY_PROVIDER_ID))) {
+        this.setAgyModels([]);
+      }
     }
     await this.saveState();
     this.log(`${email}: account removed`);

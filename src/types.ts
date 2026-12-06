@@ -764,6 +764,8 @@ export interface PersistedState {
   dynamicModelQuotaPools?: Record<string, string>;
   // Exact account ownership for dynamically discovered model IDs.
   dynamicModelOwnership?: PersistedDynamicModelOwnership;
+  /** Discovered Antigravity AGY catalog entries preserved for instant warm-start listing. */
+  agyModelCatalog?: import("./providers/antigravity-agy/catalog.js").AgyModelEntry[];
   // Per-model active account index
   modelAccounts: Record<string, number>;
   // Per-model request count on the active account
