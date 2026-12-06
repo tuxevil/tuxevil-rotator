@@ -49,7 +49,12 @@ import {
   normalizeAccountConfig,
 } from "./account-store.js";
 import { isHostedOAuthConfigured } from "./providers/google-antigravity/oauth.js";
-import { agyModelCatalog } from "./providers/antigravity-agy/catalog.js";
+import {
+  AGY_QUOTA_POOL_CLAUDE,
+  AGY_QUOTA_POOL_GEMINI,
+  agyModelCatalog,
+} from "./providers/antigravity-agy/catalog.js";
+import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
 import { buildAccountAuthWarning } from "./providers/google-antigravity/aicode-eligibility.js";
 import {
   GOOGLE_KICKSTART_ENV,
@@ -301,6 +306,7 @@ export class AccountRotator {
   private quotaPollingStopped = false;
   private quotaPolls = new WeakMap<AccountRuntime, Promise<boolean>>();
   private quotaRepollRequested = new WeakSet<AccountRuntime>();
+  private quotaRepollIncludeAgy = new WeakSet<AccountRuntime>();
   private quotaPollCycle: Promise<void> | null = null;
   private inFlightRefreshes = new WeakMap<AccountRuntime, Map<string, Promise<void>>>();
   private requestCursorIndex = -1;
@@ -470,18 +476,99 @@ export class AccountRotator {
     return [...this.agyModels];
   }
 
+  private isAgyAccountEligible(account: AccountRuntime): boolean {
+    return (
+      !account.disabled &&
+      !account.flagged &&
+      hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID) &&
+      !account.invalidProviders?.[ANTIGRAVITY_AGY_PROVIDER_ID] &&
+      !this.isProviderOffForAccount(account, ANTIGRAVITY_AGY_PROVIDER_ID)
+    );
+  }
+
+  /**
+   * Under quota-aware policies (`sticky-quota` / `sequential-quota`), only one
+   * account per AGY pool receives traffic until exhausted. Scoping bulk AGY
+   * quota polls to those active serving accounts avoids spawning idle
+   * `language_server` workers for dormant accounts.
+   */
+  private getActiveAgyPollTargets(now = Date.now()): Set<AccountRuntime> | null {
+    if (!this.isQuotaAwarePolicy()) return null;
+
+    const targets = new Set<AccountRuntime>();
+    for (const poolKey of [AGY_QUOTA_POOL_GEMINI, AGY_QUOTA_POOL_CLAUDE]) {
+      const mState = this.modelState.get(poolKey);
+      const active =
+        mState !== undefined ? this.accounts[mState.activeAccountIndex] : undefined;
+      if (
+        active &&
+        this.isAgyAccountEligible(active) &&
+        this.getModelQuota(active, poolKey) !== 0
+      ) {
+        targets.add(active);
+        continue;
+      }
+
+      const next = this.pickBestModelAccount(poolKey, now);
+      if (next && this.isAgyAccountEligible(next)) {
+        targets.add(next);
+        continue;
+      }
+
+      // If all candidates are spent, re-poll any exhausted AGY account whose
+      // reset window has already elapsed so it can recover.
+      for (const acc of this.accounts) {
+        if (!this.isAgyAccountEligible(acc)) continue;
+        const row = this.findAccountQuotaRow(acc, poolKey);
+        if (row && row.percentRemaining === 0 && row.resetTime) {
+          const resetAt = new Date(row.resetTime).getTime();
+          if (Number.isFinite(resetAt) && resetAt <= now) {
+            targets.add(acc);
+          }
+        }
+      }
+    }
+
+    for (const acc of this.accounts) {
+      if (acc.inFlightRequests > 0 && this.isAgyAccountEligible(acc)) {
+        targets.add(acc);
+      }
+    }
+
+    if (targets.size === 0 && agyModelCatalog.getModelIds().length === 0) {
+      const first = this.accounts.find((acc) => this.isAgyAccountEligible(acc));
+      if (first) targets.add(first);
+    }
+
+    return targets;
+  }
+
+  private hasEligibleProviderOtherThan(
+    account: AccountRuntime,
+    excludedProviderId: string,
+  ): boolean {
+    const providerIds = new Set<string>(
+      (account.config.credentials ?? []).map((c) => c.provider),
+    );
+    if (providerIds.size === 0) providerIds.add(primaryProviderId(account.config));
+    for (const pid of providerIds) {
+      if (pid === excludedProviderId) continue;
+      if (account.invalidProviders?.[pid]) continue;
+      if (this.isProviderOffForAccount(account, pid)) continue;
+      return true;
+    }
+    return false;
+  }
+
   async primeAgyCatalog(): Promise<void> {
-    const accounts = this.accounts.filter(
-      (candidate) =>
-        hasCredential(candidate.config, "antigravity-agy") &&
-        !candidate.disabled &&
-        !candidate.flagged &&
-        !candidate.invalidProviders?.["antigravity-agy"] &&
-        !this.isProviderOffForAccount(candidate, "antigravity-agy"),
+    const accounts = this.accounts.filter((candidate) =>
+      this.isAgyAccountEligible(candidate),
     );
     if (accounts.length === 0) return;
+    const targets = this.getActiveAgyPollTargets(Date.now());
+    const target = (targets && targets.values().next().value) || accounts[0];
     try {
-      await getProviderAdapter("antigravity-agy").fetchQuota(accounts[0], {
+      await getProviderAdapter("antigravity-agy").fetchQuota(target, {
         log: () => {},
         markFlagged: () => {},
         reportQuotaPollFlag: () => {},
@@ -1270,7 +1357,14 @@ export class AccountRotator {
     account.lastPollByProvider = {};
   }
 
-  pollAccountQuota(account: AccountRuntime): Promise<boolean> {
+  pollAccountQuota(
+    account: AccountRuntime,
+    options?: { skipAgy?: boolean },
+  ): Promise<boolean> {
+    const allowAgy = options?.skipAgy !== true;
+    if (allowAgy) {
+      this.quotaRepollIncludeAgy.add(account);
+    }
     const inFlight = this.quotaPolls.get(account);
     if (inFlight) {
       this.quotaRepollRequested.add(account);
@@ -1279,22 +1373,31 @@ export class AccountRotator {
 
     const run = (async (): Promise<boolean> => {
       let quotaPublished = false;
+      let nextAllowAgy = allowAgy;
       do {
         this.quotaRepollRequested.delete(account);
+        if (this.quotaRepollIncludeAgy.delete(account)) {
+          nextAllowAgy = true;
+        }
         quotaPublished =
-          (await this.pollAccountQuotaOnce(account)) || quotaPublished;
+          (await this.pollAccountQuotaOnce(account, nextAllowAgy)) || quotaPublished;
+        nextAllowAgy = false;
       } while (this.quotaRepollRequested.has(account));
       return quotaPublished;
     })();
 
     const tracked = run.finally(() => {
       this.quotaPolls.delete(account);
+      this.quotaRepollIncludeAgy.delete(account);
     });
     this.quotaPolls.set(account, tracked);
     return tracked;
   }
 
-  private async pollAccountQuotaOnce(account: AccountRuntime): Promise<boolean> {
+  private async pollAccountQuotaOnce(
+    account: AccountRuntime,
+    allowAgy = true,
+  ): Promise<boolean> {
     if (account.disabled || account.flagged) return false;
     let quotaPublished = false;
     const snapshotRevision = dynamicCatalog.snapshotRevision;
@@ -1320,6 +1423,7 @@ export class AccountRotator {
       );
       if (providerIds.size === 0) providerIds.add(primaryProviderId(account.config));
       for (const pid of providerIds) {
+        if (!allowAgy && pid === ANTIGRAVITY_AGY_PROVIDER_ID) continue;
         if (account.disabled || account.flagged) break;
         if (account.invalidProviders?.[pid]) continue;
         if (this.isProviderOffForAccount(account, pid)) continue;
@@ -1336,7 +1440,7 @@ export class AccountRotator {
           if (pid === DEFAULT_PROVIDER) {
             this.migratePersistedQuotaStateKeys();
           }
-          if (pid === "antigravity-agy") {
+          if (pid === ANTIGRAVITY_AGY_PROVIDER_ID) {
             const ids = agyModelCatalog.getModelIds();
             if (ids.length > 0) this.setAgyModels(ids);
           }
@@ -1350,11 +1454,15 @@ export class AccountRotator {
     }
 
     let cooldownChanged = false;
-    if (account.lastPollByProvider?.[DEFAULT_PROVIDER] !== undefined) {
+    if (
+      account.lastPollByProvider?.[DEFAULT_PROVIDER] !== undefined ||
+      account.lastPollByProvider?.[ANTIGRAVITY_AGY_PROVIDER_ID] !== undefined
+    ) {
       const now = Date.now();
       for (const quota of account.quota) {
         if (
-          quota.providerId !== DEFAULT_PROVIDER ||
+          (quota.providerId !== DEFAULT_PROVIDER &&
+            quota.providerId !== ANTIGRAVITY_AGY_PROVIDER_ID) ||
           quota.percentRemaining !== 0 ||
           !quota.resetTime
         ) {
@@ -1401,17 +1509,30 @@ export class AccountRotator {
     void this.refreshOpenCodeZenCatalogOnce().catch(() => {});
 
     const available = this.accounts.filter((a) => !a.disabled && !a.flagged);
+    const agyTargets = this.getActiveAgyPollTargets(Date.now());
     this.reconcileDynamicCatalog();
     let quotaPublished = false;
+    let polledCount = 0;
     for (let i = 0; i < available.length; i++) {
       if (scheduled && this.quotaPollingStopped) break;
-      if (scheduled && i > 0) {
+      const account = available[i];
+      const skipAgy =
+        agyTargets !== null &&
+        hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID) &&
+        !agyTargets.has(account);
+      if (
+        skipAgy &&
+        !this.hasEligibleProviderOtherThan(account, ANTIGRAVITY_AGY_PROVIDER_ID)
+      ) {
+        continue;
+      }
+      if (scheduled && polledCount > 0) {
         const spacingMs = 250 + Math.floor(Math.random() * 1000);
         await new Promise((resolve) => setTimeout(resolve, spacingMs));
         if (this.quotaPollingStopped) break;
       }
-      const account = available[i];
-      if (await this.pollAccountQuota(account)) {
+      polledCount++;
+      if (await this.pollAccountQuota(account, { skipAgy })) {
         quotaPublished = true;
       }
 

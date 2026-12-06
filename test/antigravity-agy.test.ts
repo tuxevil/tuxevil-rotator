@@ -71,6 +71,8 @@ import { getProviderAdapter, isKnownProvider } from "../src/providers/registry.j
 import { validateAccountConfig } from "../src/validators.js";
 import { normalizeAccountConfig } from "../src/config-normalize.js";
 import { resolveModelRoute, type ModelCatalogSource } from "../src/model-catalog.js";
+import { AccountRotator } from "../src/rotator.js";
+import { initDb } from "../src/db-store.js";
 import type { Config } from "../src/types.js";
 
 function fakeIdToken(claims: Record<string, unknown>): string {
@@ -679,6 +681,107 @@ describe("antigravity-agy provider", () => {
       agyModelCatalog.updateModels(entries);
       assert.equal(agyModelCatalog.resolveModelEnum("gemini-4-neon-high"), "MODEL_GOOGLE_GEMINI_4_NEON_HIGH");
       assert.equal(agyModelCatalog.resolveModelEnum("claude-sonnet-5-5-medium"), 1024);
+    });
+
+    it("polls antigravity-agy only for the active serving account under sticky-quota and follows rotation", async () => {
+      await initDb();
+      const origFetchQuota = antigravityAgyAdapter.fetchQuota;
+      const origEnsureValidToken = antigravityAgyAdapter.ensureValidToken;
+      const polledEmails: string[] = [];
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+      antigravityAgyAdapter.fetchQuota = async (account) => {
+        polledEmails.push(account.config.email);
+        account.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "Gemini Models",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: account.config.email === "a@agy.test" ? 80 : 100,
+            resetTime: "2026-12-06T20:00:00Z",
+            timerType: "5h",
+          },
+          {
+            modelKey: AGY_QUOTA_POOL_CLAUDE,
+            displayName: "Claude and GPT models",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 100,
+            resetTime: null,
+            timerType: "fresh",
+          },
+        ];
+        account.lastPollByProvider ??= {};
+        account.lastPollByProvider[ANTIGRAVITY_AGY_PROVIDER_ID] = "ok";
+      };
+
+      const makeAgyAccounts = () =>
+        ["a@agy.test", "b@agy.test", "c@agy.test"].map((email) => ({
+          email,
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          tier: "pro" as const,
+          credentials: [
+            {
+              provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+              providerAccountId: `sub-${email}`,
+              refreshToken: `rt-${email}`,
+            },
+          ],
+        }));
+
+      let rotator: any;
+      try {
+        rotator = new AccountRotator({
+          proxyPort: 51200,
+          requestsPerRotation: 0,
+          rotateOnQuotaDrop: 0,
+          quotaPollIntervalMs: 300_000,
+          routingPolicy: "sticky-quota",
+          accounts: makeAgyAccounts(),
+        } as unknown as Config);
+        rotator.stopQuotaPolling();
+        rotator.modelState.clear();
+
+        // 1. Initial bulk poll picks only the active serving account (a@agy.test)
+        await rotator.pollAllQuotas();
+        assert.deepEqual(polledEmails, ["a@agy.test"]);
+
+        // 2. When a@agy.test hits 0% and traffic rotates to b@agy.test, poll shifts to b@agy.test only
+        polledEmails.length = 0;
+        rotator.accounts[0].quota[0].percentRemaining = 0;
+        rotator.accounts[0].quota[1].percentRemaining = 0;
+        rotator.modelState.set(AGY_QUOTA_POOL_GEMINI, {
+          activeAccountIndex: 1,
+          stickyAccountIndex: 1,
+          quotaAtRotationStart: 100,
+          requestsOnActiveAccount: 0,
+        });
+        rotator.modelState.set(AGY_QUOTA_POOL_CLAUDE, {
+          activeAccountIndex: 1,
+          stickyAccountIndex: 1,
+          quotaAtRotationStart: 100,
+          requestsOnActiveAccount: 0,
+        });
+
+        await rotator.pollAllQuotas();
+        assert.deepEqual(polledEmails, ["b@agy.test"]);
+
+        // 3. Explicit single-account poll still works for an idle account
+        polledEmails.length = 0;
+        await rotator.pollAccountQuota(rotator.accounts[2]);
+        assert.deepEqual(polledEmails, ["c@agy.test"]);
+
+        // 4. Non-quota-aware policies (timer-first) still poll all eligible AGY accounts
+        polledEmails.length = 0;
+        rotator.config.routingPolicy = "timer-first";
+        await rotator.pollAllQuotas();
+        assert.deepEqual(polledEmails, ["a@agy.test", "b@agy.test", "c@agy.test"]);
+      } finally {
+        antigravityAgyAdapter.fetchQuota = origFetchQuota;
+        antigravityAgyAdapter.ensureValidToken = origEnsureValidToken;
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+      }
     });
   });
 });
