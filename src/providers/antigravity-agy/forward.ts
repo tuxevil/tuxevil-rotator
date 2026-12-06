@@ -18,9 +18,17 @@ import {
 import { getAgyLanguageServerManager } from "./ls-manager.js";
 import {
   buildGetModelResponseRequest,
+  createDeferredGeminiSseResponseFromUnary,
   createGeminiSseResponseFromStream,
   createGeminiSseResponseFromUnary,
 } from "./translator.js";
+
+/**
+ * Wait briefly before flushing HTTP 200 SSE headers for unary `GetModelResponse`
+ * calls so fast validation/quota errors still return their exact pre-header status,
+ * while slow thinking generations (>5s) start SSE keepalives before proxy timeouts.
+ */
+export const AGY_UNARY_PREHEADER_GRACE_MS = 5_000;
 
 function mapRpcErrorToResponse(err: AgyRpcError): Response {
   const body = JSON.stringify({
@@ -38,6 +46,71 @@ function mapRpcErrorToResponse(err: AgyRpcError): Response {
   });
 }
 
+export async function forwardUnaryWithPreheaderGrace(params: {
+  rpcPromise: Promise<import("./ls-client.js").LsGetModelResponseResponse>;
+  endpoint: string;
+  model: string;
+  graceMs?: number;
+}): Promise<{ result: ForwardedResponse; completed: Promise<void> }> {
+  const { rpcPromise, endpoint, model } = params;
+  const graceMs = Math.max(0, params.graceMs ?? AGY_UNARY_PREHEADER_GRACE_MS);
+
+  type RaceOutcome =
+    | { kind: "ok"; res: import("./ls-client.js").LsGetModelResponseResponse }
+    | { kind: "err"; err: unknown }
+    | { kind: "pending" };
+
+  // Prevent unhandled rejections if the RPC settles after the grace timer wins.
+  void rpcPromise.catch(() => undefined);
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const outcome = await Promise.race<RaceOutcome>([
+    rpcPromise.then(
+      (res) => ({ kind: "ok", res }),
+      (err) => ({ kind: "err", err }),
+    ),
+    new Promise<RaceOutcome>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: "pending" }), graceMs);
+      timer.unref?.();
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+
+  if (outcome.kind === "ok") {
+    return {
+      result: {
+        endpoint,
+        response: createGeminiSseResponseFromUnary(outcome.res, model),
+      },
+      completed: Promise.resolve(),
+    };
+  }
+  if (outcome.kind === "err") {
+    if (outcome.err instanceof AgyRpcError) {
+      return {
+        result: {
+          endpoint,
+          response: mapRpcErrorToResponse(outcome.err),
+        },
+        completed: Promise.resolve(),
+      };
+    }
+    throw outcome.err;
+  }
+
+  let resolveCompleted!: () => void;
+  const completed = new Promise<void>((resolve) => {
+    resolveCompleted = resolve;
+  });
+  return {
+    result: {
+      endpoint,
+      response: createDeferredGeminiSseResponseFromUnary(rpcPromise, model, resolveCompleted),
+    },
+    completed,
+  };
+}
+
 export async function forwardAgyRequest(
   account: AccountRuntime,
   body: RequestBody,
@@ -46,7 +119,7 @@ export async function forwardAgyRequest(
 ): Promise<ForwardedResponse> {
   const lsManager = getAgyLanguageServerManager();
 
-  return lsManager.withHandle(account, async (handle) => {
+  return lsManager.withStreamHandle(account, async (handle) => {
     // Hydrate model enum mapping if not yet discovered.
     if (!agyModelCatalog.hasModel(body.model)) {
       const modelsRes = await getAvailableModels(handle, false, signal).catch(() => null);
@@ -76,35 +149,36 @@ export async function forwardAgyRequest(
             yield next.value;
           }
         };
+        let resolveCompleted!: () => void;
+        const completed = new Promise<void>((resolve) => {
+          resolveCompleted = resolve;
+        });
         return {
-          endpoint: handle.baseUrl,
-          response: createGeminiSseResponseFromStream(replay(), body.model),
+          result: {
+            endpoint: handle.baseUrl,
+            response: createGeminiSseResponseFromStream(replay(), body.model, resolveCompleted),
+          },
+          completed,
         };
       } catch (err) {
         if (err instanceof AgyRpcError) {
           return {
-            endpoint: handle.baseUrl,
-            response: mapRpcErrorToResponse(err),
+            result: {
+              endpoint: handle.baseUrl,
+              response: mapRpcErrorToResponse(err),
+            },
+            completed: Promise.resolve(),
           };
         }
         throw err;
       }
     }
 
-    try {
-      const res = await getModelResponse(handle, request, signal);
-      return {
-        endpoint: handle.baseUrl,
-        response: createGeminiSseResponseFromUnary(res, body.model),
-      };
-    } catch (err) {
-      if (err instanceof AgyRpcError) {
-        return {
-          endpoint: handle.baseUrl,
-          response: mapRpcErrorToResponse(err),
-        };
-      }
-      throw err;
-    }
+    const rpcPromise = getModelResponse(handle, request, signal);
+    return forwardUnaryWithPreheaderGrace({
+      rpcPromise,
+      endpoint: handle.baseUrl,
+      model: body.model,
+    });
   });
 }

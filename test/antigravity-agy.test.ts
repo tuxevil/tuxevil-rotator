@@ -54,6 +54,7 @@ import {
   createGeminiSseResponseFromStream,
   createGeminiSseResponseFromUnary,
 } from "../src/providers/antigravity-agy/translator.js";
+import { forwardUnaryWithPreheaderGrace } from "../src/providers/antigravity-agy/forward.js";
 import {
   parseAgyUsageCliOutput,
   parseRetrieveUserQuotaSummary,
@@ -1130,6 +1131,67 @@ describe("antigravity-agy provider", () => {
           }
         }
       }
+    });
+
+    it("flushes early HTTP 200 SSE headers on slow unary GetModelResponse while preserving fast pre-header errors", async () => {
+      // 1. Fast pre-header RPC error returns exact status (429) for rotation
+      const fastErr = await forwardUnaryWithPreheaderGrace({
+        rpcPromise: Promise.reject(new AgyRpcError("resource_exhausted", "rate limited")),
+        endpoint: "https://127.0.0.1:42000",
+        model: "gemini-4-neon-xhigh",
+        graceMs: 50,
+      });
+      assert.equal(fastErr.result.response.status, 429);
+      await fastErr.completed;
+
+      // 2. Slow unary RPC returns 200 text/event-stream immediately after graceMs so keepalives start
+      let settleSlow!: (res: { response: string; stopReason: string }) => void;
+      const slowRpc = new Promise<{ response: string; stopReason: string }>((resolve) => {
+        settleSlow = resolve;
+      });
+      const deferred = await forwardUnaryWithPreheaderGrace({
+        rpcPromise: slowRpc,
+        endpoint: "https://127.0.0.1:42000",
+        model: "gemini-4-neon-xhigh",
+        graceMs: 10,
+      });
+      assert.equal(deferred.result.response.status, 200);
+      assert.match(
+        deferred.result.response.headers.get("content-type") ?? "",
+        /text\/event-stream/,
+      );
+
+      let completedSettled = false;
+      void deferred.completed.then(() => {
+        completedSettled = true;
+      });
+      assert.equal(completedSettled, false);
+
+      setTimeout(() => {
+        settleSlow({ response: "Deferred tool reply", stopReason: "STOP_REASON_STOP" });
+      }, 20);
+      const sseBody = await deferred.result.response.text();
+      await deferred.completed;
+      assert.equal(completedSettled, true);
+      const acc = createGoogleStreamAccumulator();
+      acc.append(sseBody);
+      acc.final();
+      assert.equal(acc.getText(), "Deferred tool reply");
+
+      // 3. Late RPC failure after grace window errors the stream cleanly and still settles completed
+      let rejectLate!: (err: Error) => void;
+      const lateErrRpc = new Promise<{ response: string }>((_, reject) => {
+        rejectLate = reject;
+      });
+      const lateDeferred = await forwardUnaryWithPreheaderGrace({
+        rpcPromise: lateErrRpc,
+        endpoint: "https://127.0.0.1:42000",
+        model: "gemini-4-neon-xhigh",
+        graceMs: 10,
+      });
+      setTimeout(() => rejectLate(new AgyRpcError("unavailable", "upstream died")), 15);
+      await assert.rejects(() => lateDeferred.result.response.text(), /upstream died/);
+      await lateDeferred.completed;
     });
   });
 });

@@ -398,31 +398,79 @@ export class AgyLanguageServerManager {
     account: AccountConfig | AccountRuntime,
     fn: (handle: ManagedLsHandle, entry: AgyVaultAccountData) => Promise<T>,
   ): Promise<T> {
+    const { result, cleanupDone } = await this.runWithHandleLifetime(
+      account,
+      async (handle, entry) => ({
+        result: await fn(handle, entry),
+        completed: Promise.resolve(),
+      }),
+    );
+    await cleanupDone;
+    return result;
+  }
+
+  /**
+   * Like `withHandle`, but returns `result` as soon as the upstream stream headers
+   * are ready while keeping the handle's token absorption and keychain lock active
+   * until `completed` settles.
+   */
+  async withStreamHandle<T>(
+    account: AccountConfig | AccountRuntime,
+    fn: (
+      handle: ManagedLsHandle,
+      entry: AgyVaultAccountData,
+    ) => Promise<{ result: T; completed: Promise<void> }>,
+  ): Promise<T> {
+    const { result, cleanupDone } = await this.runWithHandleLifetime(account, fn);
+    void cleanupDone.catch(() => undefined);
+    return result;
+  }
+
+  private async runWithHandleLifetime<T>(
+    account: AccountConfig | AccountRuntime,
+    fn: (
+      handle: ManagedLsHandle,
+      entry: AgyVaultAccountData,
+    ) => Promise<{ result: T; completed: Promise<void> }>,
+  ): Promise<{ result: T; cleanupDone: Promise<void> }> {
     const entry = await this.resolveVaultEntry(account);
     const mode = resolveAgyAuthMode();
     if (mode === "keychain") {
-      return this.withKeychainHandle(entry, fn);
+      return this.withKeychainHandleLifetime(entry, fn);
     }
-    return this.withIsolatedFileHandle(entry, fn);
+    return this.withIsolatedFileHandleLifetime(entry, fn);
   }
 
-  private async withIsolatedFileHandle<T>(
+  private async withIsolatedFileHandleLifetime<T>(
     entry: AgyVaultAccountData,
-    fn: (handle: ManagedLsHandle, entry: AgyVaultAccountData) => Promise<T>,
-  ): Promise<T> {
+    fn: (
+      handle: ManagedLsHandle,
+      entry: AgyVaultAccountData,
+    ) => Promise<{ result: T; completed: Promise<void> }>,
+  ): Promise<{ result: T; cleanupDone: Promise<void> }> {
     this.ensureReaper();
     const handle = await this.getOrSpawnIsolatedWorker(entry);
     handle.lastUsedAt = Date.now();
-    try {
-      return await fn(handle, entry);
-    } finally {
-      handle.lastUsedAt = Date.now();
-      if (handle.geminiDir) {
-        const updated = await readIsolatedTokenFile(handle.geminiDir).catch(() => null);
-        if (updated) {
-          await this.vault.absorbRefreshedCredential(entry.sub, updated).catch(() => undefined);
+    const finalize = async (completed: Promise<void>): Promise<void> => {
+      try {
+        await completed;
+      } finally {
+        handle.lastUsedAt = Date.now();
+        if (handle.geminiDir) {
+          const updated = await readIsolatedTokenFile(handle.geminiDir).catch(() => null);
+          if (updated) {
+            await this.vault.absorbRefreshedCredential(entry.sub, updated).catch(() => undefined);
+          }
         }
       }
+    };
+    try {
+      const { result, completed } = await fn(handle, entry);
+      const cleanupDone = finalize(completed);
+      return { result, cleanupDone };
+    } catch (err) {
+      await finalize(Promise.resolve());
+      throw err;
     }
   }
 
@@ -507,16 +555,28 @@ export class AgyLanguageServerManager {
     }
   }
 
-  private async withKeychainHandle<T>(
+  private async withKeychainHandleLifetime<T>(
     entry: AgyVaultAccountData,
-    fn: (handle: ManagedLsHandle, entry: AgyVaultAccountData) => Promise<T>,
-  ): Promise<T> {
+    fn: (
+      handle: ManagedLsHandle,
+      entry: AgyVaultAccountData,
+    ) => Promise<{ result: T; completed: Promise<void> }>,
+  ): Promise<{ result: T; cleanupDone: Promise<void> }> {
     const prev = this.keychainLock;
     let release!: () => void;
     this.keychainLock = new Promise<void>((resolve) => {
       release = resolve;
     });
     await prev;
+    const releaseOnce = (() => {
+      let released = false;
+      return () => {
+        if (!released) {
+          released = true;
+          release();
+        }
+      };
+    })();
     try {
       this.ensureReaper();
       if (
@@ -547,26 +607,37 @@ export class AgyLanguageServerManager {
           forceFileStorage: false,
         });
       }
-      this.keychainHandle.lastUsedAt = Date.now();
-      const result = await fn(this.keychainHandle, entry);
-      this.keychainHandle.lastUsedAt = Date.now();
+      const handle = this.keychainHandle;
+      handle.lastUsedAt = Date.now();
 
-      // Sync any token renewal performed by language_server in keychain back into vault
-      try {
-        const store = new SystemKeychainStore({
-          service: KEYCHAIN_SERVICE,
-          account: KEYCHAIN_ACCOUNT,
-        });
-        const raw = await store.read();
-        if (raw) {
-          await this.vault.absorbRefreshedCredential(entry.sub, decodeAgyCredential(raw));
+      const finalize = async (completed: Promise<void>): Promise<void> => {
+        try {
+          await completed;
+        } finally {
+          handle.lastUsedAt = Date.now();
+          // Sync any token renewal performed by language_server in keychain back into vault
+          try {
+            const store = new SystemKeychainStore({
+              service: KEYCHAIN_SERVICE,
+              account: KEYCHAIN_ACCOUNT,
+            });
+            const raw = await store.read();
+            if (raw) {
+              await this.vault.absorbRefreshedCredential(entry.sub, decodeAgyCredential(raw));
+            }
+          } catch {
+            // best-effort sync
+          }
+          releaseOnce();
         }
-      } catch {
-        // best-effort sync
-      }
-      return result;
-    } finally {
-      release();
+      };
+
+      const { result, completed } = await fn(handle, entry);
+      const cleanupDone = finalize(completed);
+      return { result, cleanupDone };
+    } catch (err) {
+      releaseOnce();
+      throw err;
     }
   }
 

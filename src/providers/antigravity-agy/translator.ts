@@ -407,10 +407,10 @@ function safeParseToolArgs(argumentsJson?: string): Record<string, unknown> {
   }
 }
 
-export function createGeminiSseResponseFromUnary(
+function buildGeminiSseFrameFromUnary(
   res: LsGetModelResponseResponse,
   fallbackModel: string,
-): Response {
+): string {
   const parts: Array<Record<string, unknown>> = [];
 
   if (res.thinking) {
@@ -466,8 +466,58 @@ export function createGeminiSseResponseFromUnary(
     },
   };
 
-  const sseBody = `data: ${JSON.stringify(eventPayload)}\n\n`;
-  return new Response(sseBody, {
+  return `data: ${JSON.stringify(eventPayload)}\n\n`;
+}
+
+export function createGeminiSseResponseFromUnary(
+  res: LsGetModelResponseResponse,
+  fallbackModel: string,
+): Response {
+  return new Response(buildGeminiSseFrameFromUnary(res, fallbackModel), {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+    },
+  });
+}
+
+/**
+ * Wrap an in-flight unary `GetModelResponse` promise inside a streaming SSE
+ * Response so downstream proxies can flush HTTP 200 headers and SSE keepalives
+ * immediately while long-thinking tool calls finish.
+ */
+export function createDeferredGeminiSseResponseFromUnary(
+  rpcPromise: Promise<LsGetModelResponseResponse>,
+  fallbackModel: string,
+  onDone?: () => void,
+): Response {
+  const encoder = new TextEncoder();
+  let settled = false;
+  const markDone = () => {
+    if (!settled) {
+      settled = true;
+      onDone?.();
+    }
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      try {
+        const res = await rpcPromise;
+        controller.enqueue(encoder.encode(buildGeminiSseFrameFromUnary(res, fallbackModel)));
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      } finally {
+        markDone();
+      }
+    },
+    cancel() {
+      markDone();
+    },
+  });
+
+  return new Response(stream, {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
@@ -482,6 +532,13 @@ export function createGeminiSseResponseFromStream(
   onDone?: () => void,
 ): Response {
   const encoder = new TextEncoder();
+  let settled = false;
+  const markDone = () => {
+    if (!settled) {
+      settled = true;
+      onDone?.();
+    }
+  };
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       let emittedAny = false;
@@ -535,8 +592,11 @@ export function createGeminiSseResponseFromStream(
       } catch (err) {
         controller.error(err);
       } finally {
-        onDone?.();
+        markDone();
       }
+    },
+    cancel() {
+      markDone();
     },
   });
 
