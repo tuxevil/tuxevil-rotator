@@ -447,16 +447,17 @@ ${authUrl && sessionId ? `<h3 style="margin:24px 0 8px;font-size:18px;">Step 1 &
 </div>
 
 <div class="panel${activePanel === "panel-agy" ? " active" : ""}" id="panel-agy">
+<p style="color:#667085;margin:8px 0 0;">Sign in via <code>agy</code> CLI or import cc-switch <code>agy_accounts.json</code>.</p>
 <div id="agyDetectedBox" style="display:none;margin:16px 0;"></div>
 
 <h3 style="margin:24px 0 8px;font-size:18px;">Option A &mdash; Sign in with <code>agy</code> CLI</h3>
 <p>Starts a headless <code>agy acp --login</code> session on the server and associates the resulting credential with <strong>antigravity-agy</strong>.</p>
 <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:12px 0;">
   <button type="button" id="agyStartBtn" class="cta" style="cursor:pointer;border:none;font-family:inherit;font-size:16px;margin:0;">
-    Generate AGY Sign-In Link
+    Sign in with Google &nearr;
   </button>
   <a id="agyAuthLink" class="cta" href="#" target="_blank" rel="noopener" style="display:none;font-size:16px;margin:0;">
-    Open Google Sign-In &nearr;
+    Sign in with Google &nearr;
   </a>
 </div>
 <form id="agyPasteForm" style="display:none;margin-top:12px;">
@@ -666,6 +667,19 @@ async function loadAgyStatus() {
 void loadAgyStatus();
 
 if (agyStartBtn) agyStartBtn.addEventListener('click', async () => {
+  let preopened = null;
+  try {
+    preopened = window.open('about:blank', '_blank');
+    if (preopened) preopened.opener = null;
+  } catch {
+    preopened = null;
+  }
+  const closePreopened = () => {
+    if (preopened && !preopened.closed) {
+      try { preopened.close(); } catch {}
+    }
+  };
+  let startedOk = false;
   agyStartBtn.disabled = true;
   agyStartBtn.textContent = 'Starting AGY login...';
   showResult('<div class="note">Starting agy acp --login session...</div>');
@@ -679,12 +693,24 @@ if (agyStartBtn) agyStartBtn.addEventListener('click', async () => {
     });
     const data = await res.json();
     if (data.ok && data.authUrl && data.session) {
+      startedOk = true;
+      if (preopened && !preopened.closed) {
+        try {
+          preopened.location.href = data.authUrl;
+        } catch {
+          window.open(data.authUrl, '_blank', 'noopener,noreferrer');
+        }
+      } else {
+        window.open(data.authUrl, '_blank', 'noopener,noreferrer');
+      }
       agyAuthLink.href = data.authUrl;
       agyAuthLink.style.display = 'inline-flex';
+      agyStartBtn.style.display = 'none';
       agyPasteForm.session.value = data.session;
       agyPasteForm.style.display = 'block';
-      showResult('<div class="note">Open Google Sign-In, finish authentication, and paste the callback URL or code below.</div>');
+      showResult('<div class="note">Google Sign-In opened. Finish authentication and paste the callback URL or code below.</div>');
     } else {
+      closePreopened();
       const errDiv = document.createElement('div');
       errDiv.className = 'note error';
       errDiv.textContent = data.error || 'Could not start AGY login';
@@ -692,6 +718,7 @@ if (agyStartBtn) agyStartBtn.addEventListener('click', async () => {
       document.getElementById('result').appendChild(errDiv);
     }
   } catch (err) {
+    closePreopened();
     const errDiv = document.createElement('div');
     errDiv.className = 'note error';
     errDiv.textContent = 'Request failed: ' + err.message;
@@ -699,7 +726,9 @@ if (agyStartBtn) agyStartBtn.addEventListener('click', async () => {
     document.getElementById('result').appendChild(errDiv);
   } finally {
     agyStartBtn.disabled = false;
-    agyStartBtn.textContent = 'Generate AGY Sign-In Link';
+    if (!startedOk) {
+      agyStartBtn.textContent = 'Sign in with Google \u2197';
+    }
   }
 });
 

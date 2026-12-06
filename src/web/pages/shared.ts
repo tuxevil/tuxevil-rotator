@@ -21,7 +21,7 @@ export const ADD_ACCOUNT_PROVIDERS: ReadonlyArray<{
   {
     id: "antigravity-agy",
     label: "Antigravity AGY",
-    description: "Sign in via `agy` CLI or import cc-switch agy_accounts.json.",
+    description: "Sign in via agy CLI or import cc-switch agy_accounts.json.",
   },
   {
     id: "google-antigravity",

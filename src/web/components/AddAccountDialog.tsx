@@ -13,7 +13,46 @@ import {
   type AddAccountProviderId,
 } from "../pages/shared.js";
 
-type AgyMethod = "acp" | "json";
+function preopenAuthTab(): Window | null {
+  if (typeof window === "undefined" || typeof window.open !== "function") return null;
+  try {
+    const tab = window.open("about:blank", "_blank");
+    if (tab) {
+      try {
+        tab.opener = null;
+      } catch {
+        // ignore read-only opener in test DOMs
+      }
+    }
+    return tab ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function navigateAuthTab(tab: Window | null, url: string): void {
+  if (tab && !tab.closed) {
+    try {
+      tab.location.href = url;
+      return;
+    } catch {
+      // fall through to window.open(url)
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.open === "function") {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
+function closeAuthTab(tab: Window | null): void {
+  if (tab && !tab.closed) {
+    try {
+      tab.close();
+    } catch {
+      // ignore
+    }
+  }
+}
 
 interface AgyAcquisitionStatus {
   acpAvailable?: boolean;
@@ -32,7 +71,6 @@ export function AddAccountDialog(): JSX.Element {
   );
   const [showPicker, setShowPicker] = useState(!isLockedToProvider);
 
-  const [agyMethod, setAgyMethod] = useState<AgyMethod>("acp");
   const [agyStatus, setAgyStatus] = useState<AgyAcquisitionStatus | null>(null);
   const [authUrl, setAuthUrl] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -85,7 +123,6 @@ export function AddAccountDialog(): JSX.Element {
     if (!modal.open) return;
     setSelectedProvider(modal.preselectedProvider);
     setShowPicker(modal.preselectedProvider === null);
-    setAgyMethod("acp");
     setAgyStatus(null);
     resetFlowState();
   }, [modal.open, modal.preselectedProvider]);
@@ -147,7 +184,9 @@ export function AddAccountDialog(): JSX.Element {
 
   const startOAuthSession = async (
     provider: "antigravity-agy" | "google-antigravity" | "openai-codex",
+    openImmediately = false,
   ) => {
+    const preopened = openImmediately ? preopenAuthTab() : null;
     setBusy(true);
     setError(null);
     setSuccessMessage(null);
@@ -159,7 +198,11 @@ export function AddAccountDialog(): JSX.Element {
       setAuthUrl(res.authUrl);
       setSessionId(res.session);
       setRedirectUrl("");
+      if (openImmediately) {
+        navigateAuthTab(preopened, res.authUrl);
+      }
     } catch (err) {
+      closeAuthTab(preopened);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -364,6 +407,10 @@ export function AddAccountDialog(): JSX.Element {
 
         {selectedProvider === "antigravity-agy" && (
           <div class="form">
+            <p class="callout-hint">
+              Sign in via <code>agy</code> CLI or import cc-switch <code>agy_accounts.json</code>.
+            </p>
+
             {(agyStatus?.uncollectedLogin || agyStatus?.ccSwitchDetected) && (
               <div class="form">
                 {agyStatus.uncollectedLogin && (
@@ -413,53 +460,40 @@ export function AddAccountDialog(): JSX.Element {
               </div>
             )}
 
-            <div class="segmented" role="tablist" aria-label="Antigravity AGY import method">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={agyMethod === "acp"}
-                class={agyMethod === "acp" ? "is-active" : undefined}
-                onClick={() => {
-                  setAgyMethod("acp");
-                  setError(null);
-                }}
-              >
-                Sign in with AGY CLI
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={agyMethod === "json"}
-                class={agyMethod === "json" ? "is-active" : undefined}
-                onClick={() => {
-                  setAgyMethod("json");
-                  setError(null);
-                }}
-              >
-                Import cc-switch JSON
-              </button>
-            </div>
-
-            {agyMethod === "acp" ? (
-              <div class="form">
+            <div class="callout tone-neutral">
+              <div class="form" style="width:100%">
+                <strong>
+                  Option A &mdash; Sign in with <code>agy</code> CLI
+                </strong>
                 <div class="detail-actions">
-                  <Button
-                    type="button"
-                    variant="primary"
-                    disabled={busy}
-                    onClick={() => void startOAuthSession("antigravity-agy")}
-                  >
-                    {busy && !sessionId ? "Starting AGY sign-in…" : authUrl ? "New AGY Sign-In Link" : "Generate AGY Sign-In Link"}
-                  </Button>
-                  {authUrl && (
-                    <a
-                      class="btn btn-primary"
-                      href={authUrl}
-                      target="_blank"
-                      rel="noopener"
+                  {authUrl ? (
+                    <>
+                      <a
+                        class="btn btn-primary"
+                        href={authUrl}
+                        target="_blank"
+                        rel="noopener"
+                      >
+                        Sign in with Google &#8599;
+                      </a>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => void startOAuthSession("antigravity-agy", true)}
+                      >
+                        {busy && !sessionId ? "Starting AGY sign-in…" : "New Sign-In Link"}
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="primary"
+                      disabled={busy}
+                      onClick={() => void startOAuthSession("antigravity-agy", true)}
                     >
-                      Open Google Sign-In
-                    </a>
+                      {busy ? "Starting AGY sign-in…" : "Sign in with Google \u2197"}
+                    </Button>
                   )}
                 </div>
 
@@ -485,10 +519,17 @@ export function AddAccountDialog(): JSX.Element {
                   </form>
                 )}
               </div>
-            ) : (
-              <form class="form" onSubmit={(e) => void submitAgyJson(e)}>
+            </div>
+
+            <div class="callout tone-neutral">
+              <form class="form" style="width:100%" onSubmit={(e) => void submitAgyJson(e)}>
+                <strong>
+                  Option B &mdash; Import <code>cc-switch</code> JSON (<code>agy_accounts.json</code>)
+                </strong>
                 <label class="field">
-                  <span class="field-label">Upload `agy_accounts.json`</span>
+                  <span class="field-label">
+                    Upload <code>agy_accounts.json</code>
+                  </span>
                   <input
                     type="file"
                     accept="application/json,.json"
@@ -500,7 +541,7 @@ export function AddAccountDialog(): JSX.Element {
                   <textarea
                     id={agyJsonId}
                     class="input"
-                    rows={5}
+                    rows={4}
                     value={accountsJson}
                     placeholder='{"accounts": {"sub": {"email": "...", "credential": {"token": {"refresh_token": "..."}}}}}'
                     aria-describedby={error ? errorId : undefined}
@@ -513,7 +554,7 @@ export function AddAccountDialog(): JSX.Element {
                   </Button>
                 </div>
               </form>
-            )}
+            </div>
           </div>
         )}
 

@@ -140,42 +140,75 @@ describe("AddAccountDialog provider selection and preselection", () => {
       const heading = root.querySelector(".dialog-title")?.textContent?.trim();
       assert.equal(heading, "Add Antigravity AGY account");
 
-      const buttons = Array.from(root.querySelectorAll("button"));
-      const startBtn = buttons.find((b) => b.textContent?.includes("Generate AGY Sign-In Link"));
-      assert.ok(startBtn, "expected Generate AGY Sign-In Link button for antigravity-agy");
+      const originalWindowOpen = window.open;
+      const openedUrls: string[] = [];
+      window.open = ((url?: string) => {
+        if (url) openedUrls.push(String(url));
+        const fakeTab = {
+          closed: false,
+          opener: null as unknown,
+          location: {
+            set href(next: string) {
+              openedUrls.push(next);
+            },
+          },
+          close() {
+            fakeTab.closed = true;
+          },
+        };
+        return fakeTab as unknown as Window;
+      }) as typeof window.open;
 
-      await act(async () => {
-        startBtn.click();
-      });
+      try {
+        assert.match(root.textContent ?? "", /Sign in via agy CLI or import cc-switch agy_accounts\.json\./);
+        assert.match(root.textContent ?? "", /Option A — Sign in with agy CLI/);
+        assert.match(root.textContent ?? "", /Option B — Import cc-switch JSON \(agy_accounts\.json\)/);
 
-      const link = root.querySelector<HTMLAnchorElement>('a[href*="accounts.google.com"]');
-      assert.ok(link, "expected OAuth URL link after start");
+        const buttons = Array.from(root.querySelectorAll("button"));
+        const startBtn = buttons.find((b) => b.textContent?.includes("Sign in with Google \u2197"));
+        assert.ok(startBtn, "expected Sign in with Google ↗ button for antigravity-agy");
 
-      const textarea = root.querySelector<HTMLTextAreaElement>("textarea");
-      assert.ok(textarea, "expected callback textarea after start");
+        await act(async () => {
+          startBtn.click();
+        });
 
-      await act(async () => {
-        textarea.value = "https://antigravity.google/oauth-callback?state=s1&code=test-code";
-        textarea.dispatchEvent(new window.Event("input", { bubbles: true }) as unknown as Event);
-      });
+        assert.ok(
+          openedUrls.some((u) => u.includes("accounts.google.com/o/oauth2/auth?state=s1")),
+          `expected window.open to navigate immediately to OAuth URL, got: ${JSON.stringify(openedUrls)}`,
+        );
 
-      const form = root.querySelector("form");
-      assert.ok(form);
-      await act(async () => {
-        form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
-      });
+        const link = root.querySelector<HTMLAnchorElement>('a[href*="accounts.google.com"]');
+        assert.ok(link, "expected OAuth URL link after start");
+        assert.match(link.textContent ?? "", /Sign in with Google/);
 
-      assert.deepEqual(
-        calls.map((c) => ({ provider: c.provider, action: c.action })),
-        [
-          { provider: "antigravity-agy", action: "status" },
-          { provider: "antigravity-agy", action: "start" },
-          { provider: "antigravity-agy", action: "complete" },
-        ],
-      );
+        const textarea = root.querySelector<HTMLTextAreaElement>("textarea");
+        assert.ok(textarea, "expected callback textarea after start");
 
-      const statusNodes = Array.from(root.querySelectorAll('[role="status"]'));
-      assert.ok(statusNodes.some((n) => /new-agy@example\.com added to Antigravity AGY/.test(n.textContent ?? "")));
+        await act(async () => {
+          textarea.value = "https://antigravity.google/oauth-callback?state=s1&code=test-code";
+          textarea.dispatchEvent(new window.Event("input", { bubbles: true }) as unknown as Event);
+        });
+
+        const form = root.querySelector("form");
+        assert.ok(form);
+        await act(async () => {
+          form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+        });
+
+        assert.deepEqual(
+          calls.map((c) => ({ provider: c.provider, action: c.action })),
+          [
+            { provider: "antigravity-agy", action: "status" },
+            { provider: "antigravity-agy", action: "start" },
+            { provider: "antigravity-agy", action: "complete" },
+          ],
+        );
+
+        const statusNodes = Array.from(root.querySelectorAll('[role="status"]'));
+        assert.ok(statusNodes.some((n) => /new-agy@example\.com added to Antigravity AGY/.test(n.textContent ?? "")));
+      } finally {
+        window.open = originalWindowOpen;
+      }
     } finally {
       await act(() => {
         closeAddAccount();
