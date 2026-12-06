@@ -1,13 +1,17 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
-import { mkdtempSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serveCliLogin, handleCliLoginApi } from "../src/onboarding.js";
 import { removeAccountFromConfig } from "../src/account-store.js";
 import { AgyAccountVault } from "../src/providers/antigravity-agy/vault.js";
-import { ANTIGRAVITY_CODE_REDIRECT_URI } from "../src/providers/antigravity-agy/acp-login.js";
+import {
+  ANTIGRAVITY_CODE_REDIRECT_URI,
+  applyBrowserSuppression,
+  supportsAcpLogin,
+} from "../src/providers/antigravity-agy/acp-login.js";
 import type { AgyLoginStore } from "../src/providers/antigravity-agy/keychain.js";
 import type { AccountConfig } from "../src/types.js";
 
@@ -240,5 +244,84 @@ describe("CLI login Antigravity AGY and action=start flows", () => {
     assert.equal(aborted, false);
     assert.equal(recorder.length, 1);
     assert.equal(recorder[0].provider, "antigravity-agy");
+  });
+
+  it("suppresses host browser spawning and probes acp --help support", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-shim-"));
+    const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin" };
+    applyBrowserSuppression(env, "/usr/bin/agy", dir);
+    if (process.platform !== "win32") {
+      const opener = process.platform === "darwin" ? "open" : "xdg-open";
+      const shimDir = join(dir, "agy-no-browser");
+      assert.ok(existsSync(join(shimDir, opener)), "browser suppression shim script should exist");
+      assert.ok(env.PATH?.startsWith(`${shimDir}:`), "PATH should prioritize shim directory");
+    }
+
+    const fakeAgy = join(dir, "fake-agy");
+    writeFileSync(
+      fakeAgy,
+      "#!/bin/sh\nif [ \"$1\" = \"acp\" ] && [ \"$2\" = \"--help\" ]; then echo 'Usage: agy acp --login'; exit 0; fi\nexit 1\n",
+      "utf8",
+    );
+    chmodSync(fakeAgy, 0o755);
+    assert.equal(await supportsAcpLogin(fakeAgy), true);
+
+    const oldAgy = join(dir, "old-agy");
+    writeFileSync(oldAgy, "#!/bin/sh\necho 'no acp flag'\nexit 0\n", "utf8");
+    chmodSync(oldAgy, 0o755);
+    assert.equal(await supportsAcpLogin(oldAgy), false);
+  });
+
+  it("reports uncollected OS keychain login on status and imports it on import-current", async () => {
+    const vaultDir = mkdtempSync(join(tmpdir(), "agy-vault-kc-"));
+    const email = `agy-kc-${Date.now()}@example.com`;
+    createdEmails.push(email);
+    const payload = Buffer.from(JSON.stringify({ sub: "sub-kc-1", email })).toString("base64url");
+    const liveCred = JSON.stringify({
+      token: { refresh_token: "1//kc-rt", access_token: "ya29.kc" },
+      id_token: `hdr.${payload}.sig`,
+    });
+    const loginStore: AgyLoginStore = {
+      async read() { return liveCred; },
+      async write() {},
+      async delete() {},
+      async writeCredential() {},
+      async syncFallback() {},
+    };
+    const vault = new AgyAccountVault({
+      dataDir: vaultDir,
+      loginStore,
+      desktopUserDataDir: null,
+    });
+    const recorder: AccountConfig[] = [];
+    const rotator = {
+      async addOrUpdateAccount(entry: AccountConfig) {
+        recorder.push(entry);
+      },
+    };
+
+    const statusReq = mockReq({ provider: "antigravity-agy", action: "status" });
+    const { res: stRes, state: stState } = mockRes();
+    await handleCliLoginApi(statusReq, stRes, rotator, { agyVault: vault });
+    assert.equal(stState.statusCode, 200, stState.body);
+    const stPayload = JSON.parse(stState.body) as {
+      ok: boolean;
+      uncollectedLogin: { id: string; email?: string; label: string } | null;
+    };
+    assert.equal(stPayload.ok, true);
+    assert.equal(stPayload.uncollectedLogin?.email, email);
+    assert.equal((await vault.listAccounts()).length, 0, "status must never auto-import unseen logins");
+
+    const impReq = mockReq({ provider: "antigravity-agy", action: "import-current" });
+    const { res: impRes, state: impState } = mockRes();
+    await handleCliLoginApi(impReq, impRes, rotator, { agyVault: vault });
+    assert.equal(impState.statusCode, 200, impState.body);
+    const impPayload = JSON.parse(impState.body) as { ok: boolean; email: string; provider: string };
+    assert.equal(impPayload.ok, true);
+    assert.equal(impPayload.provider, "antigravity-agy");
+    assert.equal(impPayload.email, email);
+    assert.equal(recorder.length, 1);
+    assert.equal(recorder[0].provider, "antigravity-agy");
+    assert.equal((await vault.listAccounts()).length, 1);
   });
 });

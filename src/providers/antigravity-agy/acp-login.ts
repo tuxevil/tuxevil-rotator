@@ -6,13 +6,26 @@
 // - Strips SSH_* and AGY_CLI_FORCE_FILE_TOKEN_STORAGE so `agy` writes to OS keychain
 // - Restores prior OS keychain entry if login is cancelled or fails while empty
 
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync } from "node:fs";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { rotatorEnv } from "../../env.js";
+import { getConfigDir } from "../../paths.js";
 import { decodeAgyCredential, STANDALONE_TOKEN_FILENAME } from "./keychain.js";
 import type { AgyAccountVault, AgyVaultAccountData } from "./vault.js";
 
@@ -20,8 +33,170 @@ export const ANTIGRAVITY_CODE_REDIRECT_URI = "https://antigravity.google/oauth-c
 const MAX_AUTHORIZATION_URL_LEN = 16_384;
 const MAX_STATE_LEN = 512;
 const MAX_CODE_LEN = 2_048;
+const HELP_TIMEOUT_MS = 15_000;
 const LINK_WAIT_MS = 30_000;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
+
+const BROWSER_SHIM_DIRNAME = "agy-no-browser";
+const NOOP_OPENER_SCRIPT = "#!/bin/sh\nexit 0\n";
+
+interface ProbeCacheEntry {
+  mtimeMs: number;
+  size: number;
+  supported: boolean;
+}
+const acpLoginSupportCache = new Map<string, ProbeCacheEntry>();
+
+function killProcessTree(child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+    try {
+      process.kill(-child.pid, "SIGTERM");
+      return;
+    } catch {
+      // Fall back to direct child kill
+    }
+  }
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    // Process already gone
+  }
+}
+
+/**
+ * Prevent `agy acp --login` from popping open duplicate OS browser tabs via `open` / `xdg-open`
+ * (or `rundll32` on Windows), leaving URL opening strictly under UI/caller control.
+ * Mirrors cc-switch `agy_account/acp_login.rs::apply_browser_suppression`.
+ */
+export function applyBrowserSuppression(
+  env: NodeJS.ProcessEnv,
+  bin: string,
+  dataDir: string = getConfigDir(),
+): void {
+  if (process.platform === "win32") {
+    if (bin.toLowerCase().endsWith(".exe")) {
+      env.PATH = "";
+    }
+    return;
+  }
+
+  const opener = process.platform === "darwin" ? "open" : "xdg-open";
+  const currentPath = env.PATH ?? process.env.PATH ?? "";
+  try {
+    const shimDir = join(dataDir, BROWSER_SHIM_DIRNAME);
+    mkdirSync(shimDir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(shimDir, 0o700);
+    } catch {
+      // ignore on permissive fs
+    }
+
+    const scriptPath = join(shimDir, opener);
+    let alreadyValid = false;
+    try {
+      const stat = lstatSync(scriptPath);
+      if (stat.isFile() && (stat.mode & 0o777) === 0o700) {
+        alreadyValid = readFileSync(scriptPath, "utf8") === NOOP_OPENER_SCRIPT;
+      }
+    } catch {
+      alreadyValid = false;
+    }
+
+    if (!alreadyValid) {
+      const tmpPath = join(shimDir, `.${opener}.${process.pid}.${randomUUID()}.tmp`);
+      try {
+        writeFileSync(tmpPath, NOOP_OPENER_SCRIPT, { encoding: "utf8", mode: 0o700, flag: "wx" });
+        chmodSync(tmpPath, 0o700);
+        renameSync(tmpPath, scriptPath);
+      } catch (err) {
+        rmSync(tmpPath, { force: true });
+        throw err;
+      }
+    }
+
+    accessSync(scriptPath, fsConstants.X_OK);
+    const parts = currentPath.split(":").filter((dir) => dir.length > 0 && dir !== shimDir);
+    env.PATH = [shimDir, ...parts].join(":");
+    return;
+  } catch {
+    // If dataDir is mounted `noexec` or unwritable, filter opener dirs out of PATH instead.
+  }
+
+  const kept = currentPath
+    .split(":")
+    .filter((dir) => dir.startsWith("/") && !existsSync(join(dir, opener)));
+  env.PATH = kept.join(":");
+}
+
+/**
+ * Probe whether `agy` supports `acp --login` (`agy acp --help` contains `--login`).
+ * Cached per binary `(mtimeMs, size)`. Mirrors cc-switch `supports_acp_login`.
+ */
+export async function supportsAcpLogin(binPath?: string): Promise<boolean> {
+  const bin = binPath ?? findAgyBinary();
+  if (!bin || !existsSync(bin)) return false;
+
+  let fingerprint: { mtimeMs: number; size: number } | null = null;
+  try {
+    const st = lstatSync(bin);
+    fingerprint = { mtimeMs: st.mtimeMs, size: st.size };
+    const cached = acpLoginSupportCache.get(bin);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.supported;
+    }
+  } catch {
+    // proceed uncached
+  }
+
+  const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  delete env.GEMINI_API_KEY;
+  delete env.GOOGLE_GEMINI_BASE_URL;
+
+  const supported = await new Promise<boolean>((resolve) => {
+    let settled = false;
+    const child = spawn(bin, ["acp", "--help"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      cwd: homedir(),
+      detached: process.platform !== "win32",
+      env,
+    });
+    const chunks: string[] = [];
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d: string) => chunks.push(d));
+    child.stderr.on("data", (d: string) => chunks.push(d));
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      killProcessTree(child);
+      resolve(false);
+    }, HELP_TIMEOUT_MS);
+
+    child.once("error", () => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      resolve(false);
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      resolve(code === 0 && chunks.join("").includes("--login"));
+    });
+  });
+
+  if (fingerprint) {
+    acpLoginSupportCache.set(bin, {
+      mtimeMs: fingerprint.mtimeMs,
+      size: fingerprint.size,
+      supported,
+    });
+  }
+  return supported;
+}
 
 export interface ParsedAuthUrl {
   authorizationUrl: string;
@@ -204,6 +379,7 @@ export interface AgyAcpSession {
 async function spawnAgyLoginProcess(options?: {
   agyBin?: string;
   homeDir?: string;
+  dataDir?: string;
   fileTokenStorage?: boolean;
 }): Promise<{
   child: ChildProcessWithoutNullStreams;
@@ -232,17 +408,20 @@ async function spawnAgyLoginProcess(options?: {
     delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
   }
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+  applyBrowserSuppression(env, bin, options?.dataDir);
 
   const child = spawn(bin, ["acp", "--login"], {
     stdio: ["pipe", "pipe", "pipe"],
+    cwd: homedir(),
+    detached: process.platform !== "win32",
     env,
   });
 
   let killed = false;
   const cleanup = (): void => {
-    if (!killed && child.exitCode === null && child.signalCode === null) {
+    if (!killed) {
       killed = true;
-      child.kill("SIGTERM");
+      killProcessTree(child);
     }
   };
 
@@ -387,12 +566,15 @@ export async function runAcpLogin(
     timeoutMs?: number;
   },
 ): Promise<AgyVaultAccountData> {
-  const { restore } = await vault.prepareKeychainForLogin({ clearKeychain: true });
+  // Match cc-switch `start_login_acp`: stash/refresh live keychain before starting
+  // without wiping the active keychain entry up front; restore only if empty on failure.
+  const { restore } = await vault.prepareKeychainForLogin({ clearKeychain: false });
   let cleanupChild: (() => void) | undefined;
 
   try {
     const { child, parsedUrl, cleanup } = await spawnAgyLoginProcess({
       agyBin: options?.agyBin,
+      dataDir: vault.getDataDir(),
     });
     cleanupChild = cleanup;
 

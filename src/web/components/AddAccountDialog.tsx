@@ -15,6 +15,14 @@ import {
 
 type AgyMethod = "acp" | "json";
 
+interface AgyAcquisitionStatus {
+  acpAvailable?: boolean;
+  acpSupported?: boolean;
+  keychainAvailable?: boolean;
+  uncollectedLogin?: { id: string; email?: string; label: string } | null;
+  ccSwitchDetected?: { path: string; accountCount: number } | null;
+}
+
 export function AddAccountDialog(): JSX.Element {
   const modal = addAccountModal.value;
   const isLockedToProvider = modal.preselectedProvider !== null;
@@ -25,6 +33,7 @@ export function AddAccountDialog(): JSX.Element {
   const [showPicker, setShowPicker] = useState(!isLockedToProvider);
 
   const [agyMethod, setAgyMethod] = useState<AgyMethod>("acp");
+  const [agyStatus, setAgyStatus] = useState<AgyAcquisitionStatus | null>(null);
   const [authUrl, setAuthUrl] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [redirectUrl, setRedirectUrl] = useState("");
@@ -55,13 +64,76 @@ export function AddAccountDialog(): JSX.Element {
     setSuccessMessage(null);
   };
 
+  const refreshAgyStatus = async () => {
+    try {
+      const res = await api.cliLogin({ provider: "antigravity-agy", action: "status" });
+      if (res?.ok) {
+        setAgyStatus({
+          acpAvailable: res.acpAvailable,
+          acpSupported: res.acpSupported,
+          keychainAvailable: res.keychainAvailable,
+          uncollectedLogin: res.uncollectedLogin ?? null,
+          ccSwitchDetected: res.ccSwitchDetected ?? null,
+        });
+      }
+    } catch {
+      // ignore status probe failures
+    }
+  };
+
   useEffect(() => {
     if (!modal.open) return;
     setSelectedProvider(modal.preselectedProvider);
     setShowPicker(modal.preselectedProvider === null);
     setAgyMethod("acp");
+    setAgyStatus(null);
     resetFlowState();
   }, [modal.open, modal.preselectedProvider]);
+
+  useEffect(() => {
+    if (!modal.open || selectedProvider !== "antigravity-agy") return;
+    void refreshAgyStatus();
+  }, [modal.open, selectedProvider]);
+
+  const importCurrentAgy = async () => {
+    setBusy(true);
+    setError(null);
+    setSuccessMessage(null);
+    try {
+      const res = await api.cliLogin({ provider: "antigravity-agy", action: "import-current" });
+      const label = res.email || providerLabel("antigravity-agy");
+      const msg = `${label} ${res.isNew ? "added to" : "updated in"} ${providerLabel("antigravity-agy")}.`;
+      setSuccessMessage(msg);
+      toast(msg, "success");
+      void refreshSnapshot();
+      void refreshAgyStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const importLocalCcSwitch = async () => {
+    setBusy(true);
+    setError(null);
+    setSuccessMessage(null);
+    try {
+      const res = await api.cliLogin({ provider: "antigravity-agy", action: "import-cc-switch" });
+      const count = res.importedCount ?? res.emails?.length ?? 1;
+      const msg = `Imported ${count} ${providerLabel("antigravity-agy")} account${count === 1 ? "" : "s"}${
+        res.emails?.length ? ` (${res.emails.join(", ")})` : ""
+      }.`;
+      setSuccessMessage(msg);
+      toast(msg, "success");
+      void refreshSnapshot();
+      void refreshAgyStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const selectProvider = (provider: AddAccountProviderId) => {
     setSelectedProvider(provider);
@@ -292,6 +364,55 @@ export function AddAccountDialog(): JSX.Element {
 
         {selectedProvider === "antigravity-agy" && (
           <div class="form">
+            {(agyStatus?.uncollectedLogin || agyStatus?.ccSwitchDetected) && (
+              <div class="form">
+                {agyStatus.uncollectedLogin && (
+                  <div class="callout tone-info" role="status">
+                    <div>
+                      <strong>
+                        Active Antigravity sign-in detected:{" "}
+                        {agyStatus.uncollectedLogin.email || agyStatus.uncollectedLogin.label}
+                      </strong>
+                      <p class="callout-hint">
+                        Found in the OS keychain (same credential used by <code>agy</code> / Antigravity Desktop).
+                      </p>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="primary"
+                        disabled={busy}
+                        onClick={() => void importCurrentAgy()}
+                      >
+                        Import Current Antigravity Login
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {agyStatus.ccSwitchDetected && (
+                  <div class="callout tone-neutral">
+                    <div>
+                      <strong>
+                        Local cc-switch store detected ({agyStatus.ccSwitchDetected.accountCount} account
+                        {agyStatus.ccSwitchDetected.accountCount === 1 ? "" : "s"})
+                      </strong>
+                      <p class="callout-hint">
+                        Import existing Antigravity AGY accounts directly from <code>~/.cc-switch/agy_accounts.json</code>.
+                      </p>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => void importLocalCcSwitch()}
+                      >
+                        Import Local cc-switch Accounts
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div class="segmented" role="tablist" aria-label="Antigravity AGY import method">
               <button
                 type="button"

@@ -168,13 +168,14 @@ describe("AddAccountDialog provider selection and preselection", () => {
       assert.deepEqual(
         calls.map((c) => ({ provider: c.provider, action: c.action })),
         [
+          { provider: "antigravity-agy", action: "status" },
           { provider: "antigravity-agy", action: "start" },
           { provider: "antigravity-agy", action: "complete" },
         ],
       );
 
-      const status = root.querySelector('[role="status"]')?.textContent ?? "";
-      assert.match(status, /new-agy@example\.com added to Antigravity AGY/);
+      const statusNodes = Array.from(root.querySelectorAll('[role="status"]'));
+      assert.ok(statusNodes.some((n) => /new-agy@example\.com added to Antigravity AGY/.test(n.textContent ?? "")));
     } finally {
       await act(() => {
         closeAddAccount();
@@ -300,6 +301,66 @@ describe("AddAccountDialog provider selection and preselection", () => {
     } finally {
       mod.closeAddAccount();
       mod.render(null, root);
+      root.remove();
+    }
+  });
+
+  it("surfaces detected OS keychain login and imports it with one click", async () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    overview.value = null;
+
+    const actionsCalled: string[] = [];
+    api.cliLogin = (async (payload) => {
+      actionsCalled.push(String(payload.action ?? ""));
+      if (payload.action === "status") {
+        return {
+          ok: true,
+          provider: "antigravity-agy",
+          acpAvailable: true,
+          acpSupported: true,
+          keychainAvailable: true,
+          uncollectedLogin: { id: "sub-kc-1", email: "kc@example.com", label: "kc@example.com" },
+          ccSwitchDetected: null,
+        };
+      }
+      if (payload.action === "import-current") {
+        return {
+          ok: true,
+          provider: "antigravity-agy",
+          email: "kc@example.com",
+          isNew: true,
+        };
+      }
+      return { ok: true };
+    }) as typeof api.cliLogin;
+
+    try {
+      await act(async () => {
+        render(preact.createElement(AddAccountDialog, {}), root);
+        openAddAccount("antigravity-agy");
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+
+      assert.match(root.textContent ?? "", /kc@example\.com/);
+      const importBtn = Array.from(root.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Import Current Antigravity Login"),
+      );
+      assert.ok(importBtn, "expected Import Current Antigravity Login button");
+
+      await act(async () => {
+        importBtn.click();
+      });
+
+      assert.ok(actionsCalled.includes("import-current"));
+      assert.match(root.textContent ?? "", /kc@example\.com added to Antigravity AGY/);
+    } finally {
+      await act(() => {
+        closeAddAccount();
+        render(null, root);
+      });
       root.remove();
     }
   });

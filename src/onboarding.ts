@@ -447,6 +447,8 @@ ${authUrl && sessionId ? `<h3 style="margin:24px 0 8px;font-size:18px;">Step 1 &
 </div>
 
 <div class="panel${activePanel === "panel-agy" ? " active" : ""}" id="panel-agy">
+<div id="agyDetectedBox" style="display:none;margin:16px 0;"></div>
+
 <h3 style="margin:24px 0 8px;font-size:18px;">Option A &mdash; Sign in with <code>agy</code> CLI</h3>
 <p>Starts a headless <code>agy acp --login</code> session on the server and associates the resulting credential with <strong>antigravity-agy</strong>.</p>
 <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:12px 0;">
@@ -573,6 +575,96 @@ function showResult(html) {
 const agyStartBtn = document.getElementById('agyStartBtn');
 const agyAuthLink = document.getElementById('agyAuthLink');
 const agyPasteForm = document.getElementById('agyPasteForm');
+const agyDetectedBox = document.getElementById('agyDetectedBox');
+
+async function loadAgyStatus() {
+  if (!agyDetectedBox) return;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('token') || '';
+    const res = await fetch('/api/cli-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Rotator-Admin-Token': token } : {}) },
+      body: JSON.stringify({ provider: 'antigravity-agy', action: 'status' }),
+    });
+    const data = await res.json();
+    if (!data.ok) return;
+    agyDetectedBox.innerHTML = '';
+    if (data.uncollectedLogin) {
+      const box = document.createElement('div');
+      box.className = 'note';
+      const label = document.createElement('strong');
+      label.textContent = 'Detected current Antigravity login: ' + (data.uncollectedLogin.email || data.uncollectedLogin.label);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cta';
+      btn.style.cssText = 'cursor:pointer;border:none;font-family:inherit;font-size:14px;margin-top:10px;display:inline-flex;';
+      btn.textContent = 'Import Current Antigravity Login';
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          const r = await fetch('/api/cli-login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Rotator-Admin-Token': token } : {}) },
+            body: JSON.stringify({ provider: 'antigravity-agy', action: 'import-current' }),
+          });
+          const resData = await r.json();
+          if (resData.ok) {
+            showResult('<div class="note" style="border-left-color:var(--accent);background:rgba(30,107,82,0.12);"><strong>' + escapeHtml(resData.email || '') + '</strong> imported into <code>antigravity-agy</code>.</div>');
+            void loadAgyStatus();
+          } else {
+            showResult('<div class="note error">' + escapeHtml(resData.error || 'Import failed') + '</div>');
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      };
+      box.appendChild(label);
+      box.appendChild(document.createElement('br'));
+      box.appendChild(btn);
+      agyDetectedBox.appendChild(box);
+      agyDetectedBox.style.display = 'block';
+    }
+    if (data.ccSwitchDetected && data.ccSwitchDetected.accountCount > 0) {
+      const box = document.createElement('div');
+      box.className = 'note';
+      const label = document.createElement('strong');
+      label.textContent = 'Detected local cc-switch store (' + data.ccSwitchDetected.accountCount + ' account(s))';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cta';
+      btn.style.cssText = 'cursor:pointer;border:none;font-family:inherit;font-size:14px;margin-top:10px;display:inline-flex;';
+      btn.textContent = 'Import Local cc-switch Accounts';
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          const r = await fetch('/api/cli-login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Rotator-Admin-Token': token } : {}) },
+            body: JSON.stringify({ provider: 'antigravity-agy', action: 'import-cc-switch' }),
+          });
+          const resData = await r.json();
+          if (resData.ok) {
+            showResult('<div class="note" style="border-left-color:var(--accent);background:rgba(30,107,82,0.12);">Imported ' + (resData.importedCount || 0) + ' Antigravity AGY account(s).</div>');
+          } else {
+            showResult('<div class="note error">' + escapeHtml(resData.error || 'Import failed') + '</div>');
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      };
+      box.appendChild(label);
+      box.appendChild(document.createElement('br'));
+      box.appendChild(btn);
+      agyDetectedBox.appendChild(box);
+      agyDetectedBox.style.display = 'block';
+    }
+  } catch {
+    // ignore background status check failures
+  }
+}
+void loadAgyStatus();
+
 if (agyStartBtn) agyStartBtn.addEventListener('click', async () => {
   agyStartBtn.disabled = true;
   agyStartBtn.textContent = 'Starting AGY login...';
@@ -1265,6 +1357,111 @@ async function handleAgyCliLogin(
 ): Promise<void> {
   const vault = options?.agyVault ?? getAgyAccountVault();
   const action = body.action || "complete";
+
+  if (action === "status") {
+    try {
+      const status = await vault.getLiveAcquisitionStatus();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          ...status,
+        }),
+      );
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to inspect Antigravity AGY acquisition status.",
+        }),
+      );
+    }
+    return;
+  }
+
+  if (action === "import-current") {
+    try {
+      const vaultEntry = await vault.importCurrent();
+      const entry = vault.toAccountConfig(vaultEntry);
+      const { isNew } = await addAccountToConfig(entry);
+      await rotator.addOrUpdateAccount(entry);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          email: entry.email,
+          isNew,
+        }),
+      );
+    } catch (err) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Could not import current Antigravity keychain login.",
+        }),
+      );
+    }
+    return;
+  }
+
+  if (action === "import-cc-switch") {
+    try {
+      const { imported, skipped } = await vault.importFromCcSwitch();
+      if (imported.length === 0) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: "No valid Antigravity AGY accounts found in local cc-switch store.",
+          }),
+        );
+        return;
+      }
+      const addedEmails: string[] = [];
+      let isNewAny = false;
+      for (const vaultEntry of imported) {
+        const entry = vault.toAccountConfig(vaultEntry);
+        const { isNew } = await addAccountToConfig(entry);
+        if (isNew) isNewAny = true;
+        await rotator.addOrUpdateAccount(entry);
+        addedEmails.push(entry.email);
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          email: addedEmails[0],
+          emails: addedEmails,
+          importedCount: addedEmails.length,
+          skippedCount: skipped.length,
+          isNew: isNewAny,
+        }),
+      );
+    } catch (err) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to import local cc-switch accounts.",
+        }),
+      );
+    }
+    return;
+  }
 
   if (action === "start") {
     pruneCliSessions();

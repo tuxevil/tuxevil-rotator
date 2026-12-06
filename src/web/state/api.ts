@@ -235,7 +235,7 @@ export const api = {
 
   cliLogin: (payload: {
     provider: string;
-    action?: "start" | "complete" | "import-json";
+    action?: "status" | "start" | "complete" | "import-json" | "import-current" | "import-cc-switch";
     session?: string;
     redirectUrl?: string;
     accountsJson?: unknown;
@@ -254,6 +254,11 @@ export const api = {
       skippedCount?: number;
       projectId?: string;
       isNew?: boolean;
+      acpAvailable?: boolean;
+      acpSupported?: boolean;
+      keychainAvailable?: boolean;
+      uncollectedLogin?: { id: string; email?: string; label: string } | null;
+      ccSwitchDetected?: { path: string; accountCount: number } | null;
     }>("POST", "/api/cli-login", payload),
 };
 

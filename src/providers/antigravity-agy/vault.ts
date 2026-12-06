@@ -16,6 +16,7 @@ import { getConfigDir } from "../../paths.js";
 import { getCredential, getProviderProjectId } from "../credential-helpers.js";
 import {
   ANTIGRAVITY_AGY_PROVIDER_ID,
+  emailAccountId,
   identifyAgyCredential,
   isLoggedOutMetadata,
   liveEmailOf,
@@ -33,6 +34,7 @@ import {
   writeIsolatedTokenFile,
   type AgyLoginStore,
 } from "./keychain.js";
+import { findAgyBinary, supportsAcpLogin } from "./acp-login.js";
 import {
   UNRECOGNIZED_KEY,
   forgetStashedLogin,
@@ -766,6 +768,95 @@ export class AgyAccountVault {
    */
   getEffectiveProjectId(account: AccountConfig): string {
     return getProviderProjectId(account, ANTIGRAVITY_AGY_PROVIDER_ID);
+  }
+
+  /**
+   * Inspect local acquisition sources using cc-switch's exact rules:
+   * - Reads OS keychain safely (updating refreshed tokens of known accounts without
+   *   auto-importing unknown or dismissed accounts, surfacing `uncollectedLogin`)
+   * - Detects local `agy` binary + `supportsAcpLogin`
+   * - Detects local `~/.cc-switch/agy_accounts.json` if present
+   */
+  async getLiveAcquisitionStatus(options?: {
+    acpBin?: string | null;
+    checkAcpSupport?: boolean;
+    ccSwitchPath?: string;
+  }): Promise<{
+    acpAvailable: boolean;
+    acpSupported: boolean;
+    keychainAvailable: boolean;
+    uncollectedLogin: { id: string; email?: string; label: string } | null;
+    ccSwitchDetected: { path: string; accountCount: number } | null;
+  }> {
+    let keychainAvailable = isKeychainSupported();
+    let uncollectedLogin: { id: string; email?: string; label: string } | null = null;
+
+    if (keychainAvailable) {
+      try {
+        await this.mutex.run(async () => {
+          const store = await this.loadStore();
+          const { live } = await this.readLiveWithRaw(store);
+          if (live.kind === "known") {
+            const { id, changed } = absorbLiveIntoStore(store, live, false, false);
+            if (changed) {
+              await this.persist(store);
+            }
+            if (!id || !store.accounts[id]) {
+              const sub = live.claims.sub ?? emailAccountId(liveEmailOf(live.credential) ?? "unknown");
+              const email = live.claims.email ?? liveEmailOf(live.credential);
+              const label =
+                email ||
+                live.claims.name ||
+                `Google (${sub.slice(0, 6)})`;
+              uncollectedLogin = {
+                id: sub,
+                ...(email ? { email } : {}),
+                label,
+              };
+            }
+          }
+        });
+      } catch {
+        keychainAvailable = false;
+      }
+    }
+
+    const ccPath = options?.ccSwitchPath ?? join(homedir(), ".cc-switch", "agy_accounts.json");
+    let ccSwitchDetected: { path: string; accountCount: number } | null = null;
+    if (existsSync(ccPath)) {
+      try {
+        const parsed: unknown = JSON.parse(await readFile(ccPath, "utf8"));
+        if (isRecord(parsed) && isRecord(parsed.accounts)) {
+          let count = 0;
+          for (const rawEntry of Object.values(parsed.accounts)) {
+            if (isRecord(rawEntry) && isRecord(rawEntry.credential) && refreshTokenOf(rawEntry.credential)) {
+              count++;
+            }
+          }
+          if (count > 0) {
+            ccSwitchDetected = { path: ccPath, accountCount: count };
+          }
+        }
+      } catch {
+        // Ignore unreadable or invalid local cc-switch store
+      }
+    }
+
+    const bin = options?.acpBin !== undefined ? options.acpBin : findAgyBinary();
+    const acpAvailable = Boolean(bin);
+    const acpSupported = bin
+      ? options?.checkAcpSupport === false
+        ? true
+        : await supportsAcpLogin(bin)
+      : false;
+
+    return {
+      acpAvailable,
+      acpSupported,
+      keychainAvailable,
+      uncollectedLogin,
+      ccSwitchDetected,
+    };
   }
 }
 
