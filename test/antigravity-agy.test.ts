@@ -73,6 +73,8 @@ import {
   isAgyAutoInstallEnabled,
 } from "../src/providers/antigravity-agy/index.js";
 import { createGoogleStreamAccumulator } from "../src/providers/google-antigravity/forward.js";
+import { openAIToAntigravityBody } from "../src/providers/google-antigravity/translators.js";
+import { cacheThoughtSignature } from "../src/compat/cache.js";
 import { getProviderAdapter, isKnownProvider } from "../src/providers/registry.js";
 import { validateAccountConfig } from "../src/validators.js";
 import { normalizeAccountConfig } from "../src/config-normalize.js";
@@ -579,6 +581,76 @@ describe("antigravity-agy provider", () => {
       assert.equal(withTools.request.messages?.length, 3);
       assert.equal(withTools.request.messages?.[2]?.role, "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL");
       assert.equal(withTools.request.tools?.[0]?.name, "read_file");
+
+      // Multi-turn OpenAI Gemini tool conversation goes through applyAntigravityTwinPayload,
+      // which rewrites the trailing functionResponse turn to role="model". translator must
+      // emit ROLE_TOOL (not an empty ROLE_MODEL turn that language_server rejects with 400).
+      cacheThoughtSignature("call_ls_twin_1", "sig-xyz");
+      const twinGeminiToolBody = openAIToAntigravityBody({
+        model: "gemini-4-hydrogen-xhigh",
+        messages: [
+          { role: "user", content: "Check directory" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_ls_twin_1",
+                type: "function",
+                function: { name: "ls", arguments: '{"dir":"."}' },
+              },
+            ],
+          },
+          { role: "tool", tool_call_id: "call_ls_twin_1", content: "README.md\nsrc/" },
+        ],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "ls",
+              description: "List directory",
+              parameters: { type: "object", properties: { dir: { type: "string" } } },
+            },
+          },
+        ],
+      });
+      const builtFromTwin = buildGetModelResponseRequest(twinGeminiToolBody, "MODEL_GOOGLE_GEMINI_4_HYDROGEN_XHIGH");
+      assert.equal(builtFromTwin.canStream, false);
+      assert.deepEqual(
+        builtFromTwin.request.messages?.map((m) => m.role),
+        [
+          "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER",
+          "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL",
+          "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL",
+        ],
+      );
+      assert.equal(builtFromTwin.request.messages?.[1]?.toolCalls?.[0]?.name, "ls");
+      assert.equal(builtFromTwin.request.messages?.[1]?.toolCalls?.[0]?.thinkingSignature, "sig-xyz");
+      assert.equal(builtFromTwin.request.messages?.[2]?.toolCallId, "call_ls_twin_1");
+      assert.equal(builtFromTwin.request.messages?.[2]?.text, "README.md\nsrc/");
+
+      // A raw request ending on a pure model turn is guarded against InvalidArgument 400.
+      const trailingModelBuilt = buildGetModelResponseRequest(
+        {
+          project: "",
+          model: "gemini-4-hydrogen-high",
+          request: {
+            contents: [
+              { role: "user", parts: [{ text: "Hi" }] },
+              { role: "model", parts: [{ text: "Halfway reply" }] },
+            ],
+          },
+        },
+        "MODEL_GOOGLE_GEMINI_4_HYDROGEN_HIGH",
+      );
+      assert.deepEqual(
+        trailingModelBuilt.request.messages?.map((m) => m.role),
+        [
+          "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER",
+          "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL",
+          "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER",
+        ],
+      );
 
       const sseRes = createGeminiSseResponseFromUnary(
         {

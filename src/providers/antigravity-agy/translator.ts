@@ -126,10 +126,65 @@ function translateToolChoice(rawToolConfig: unknown): LsGetModelResponseToolChoi
   return undefined;
 }
 
+function extractFunctionResponseMessage(
+  part: Record<string, unknown>,
+  nextSyntheticId: () => number,
+): LsGetModelResponseMessage | null {
+  const fr = isRecord(part.functionResponse)
+    ? part.functionResponse
+    : isRecord(part.function_response)
+      ? part.function_response
+      : null;
+  if (!fr) return null;
+  const callId =
+    typeof fr.id === "string" && fr.id
+      ? fr.id
+      : typeof fr.name === "string" && fr.name
+        ? fr.name
+        : `call_${nextSyntheticId()}`;
+  const responseVal = fr.response;
+  const responseText =
+    typeof responseVal === "string"
+      ? responseVal
+      : isRecord(responseVal) &&
+          typeof responseVal.output === "string" &&
+          Object.keys(responseVal).length === 1
+        ? responseVal.output
+        : JSON.stringify(responseVal ?? {});
+  const isError =
+    isRecord(responseVal) &&
+    (responseVal.isError === true || typeof responseVal.error === "string");
+  return {
+    role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL",
+    toolCallId: callId,
+    text: responseText,
+    ...(isError ? { toolResultIsError: true } : {}),
+  };
+}
+
+function extractInlineMedia(part: Record<string, unknown>): LsGetModelResponseMedia | null {
+  const inline = isRecord(part.inlineData)
+    ? part.inlineData
+    : isRecord(part.inline_data)
+      ? part.inline_data
+      : null;
+  if (!inline || typeof inline.data !== "string") return null;
+  return {
+    mimeType:
+      typeof inline.mimeType === "string"
+        ? inline.mimeType
+        : typeof inline.mime_type === "string"
+          ? inline.mime_type
+          : "application/octet-stream",
+    inlineData: inline.data,
+  };
+}
+
 function translateContents(rawContents: unknown): LsGetModelResponseMessage[] {
   if (!Array.isArray(rawContents)) return [];
   const messages: LsGetModelResponseMessage[] = [];
   let syntheticCallCounter = 0;
+  const nextSyntheticId = () => ++syntheticCallCounter;
 
   for (const turn of rawContents) {
     if (!isRecord(turn)) continue;
@@ -142,9 +197,17 @@ function translateContents(rawContents: unknown): LsGetModelResponseMessage[] {
       let thinkingSignature: string | undefined;
       const toolCalls: LsGetModelResponseToolCall[] = [];
       const media: LsGetModelResponseMedia[] = [];
+      const toolMessages: LsGetModelResponseMessage[] = [];
 
       for (const part of parts) {
         if (!isRecord(part)) continue;
+        // applyAntigravityTwinPayload rewrites Gemini functionResponse turns to role="model"
+        // for v1internal parity; language_server still expects ROLE_TOOL messages for results.
+        const toolMsg = extractFunctionResponseMessage(part, nextSyntheticId);
+        if (toolMsg) {
+          toolMessages.push(toolMsg);
+          continue;
+        }
         if (typeof part.thoughtSignature === "string" && part.thoughtSignature) {
           thinkingSignature = part.thoughtSignature;
         }
@@ -156,15 +219,19 @@ function translateContents(rawContents: unknown): LsGetModelResponseMessage[] {
           textChunks.push(part.text);
           continue;
         }
-        if (isRecord(part.functionCall) && typeof part.functionCall.name === "string") {
-          const fc = part.functionCall;
+        const fc = isRecord(part.functionCall)
+          ? part.functionCall
+          : isRecord(part.function_call)
+            ? part.function_call
+            : null;
+        if (fc && typeof fc.name === "string") {
           const callId =
             typeof fc.id === "string" && fc.id
               ? fc.id
-              : `call_${++syntheticCallCounter}`;
+              : `call_${nextSyntheticId()}`;
           toolCalls.push({
             id: callId,
-            name: fc.name as string,
+            name: fc.name,
             argumentsJson: JSON.stringify(isRecord(fc.args) ? fc.args : {}),
             ...(typeof part.thoughtSignature === "string" && part.thoughtSignature
               ? { thinkingSignature: part.thoughtSignature }
@@ -172,25 +239,30 @@ function translateContents(rawContents: unknown): LsGetModelResponseMessage[] {
           });
           continue;
         }
-        if (isRecord(part.inlineData) && typeof part.inlineData.data === "string") {
-          media.push({
-            mimeType:
-              typeof part.inlineData.mimeType === "string"
-                ? part.inlineData.mimeType
-                : "application/octet-stream",
-            inlineData: part.inlineData.data,
-          });
+        const mediaItem = extractInlineMedia(part);
+        if (mediaItem) {
+          media.push(mediaItem);
         }
       }
 
-      messages.push({
-        role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL",
-        ...(textChunks.length > 0 ? { text: textChunks.join("") } : {}),
-        ...(thinkingChunks.length > 0 ? { thinking: thinkingChunks.join("") } : {}),
-        ...(thinkingSignature ? { thinkingSignature } : {}),
-        ...(toolCalls.length > 0 ? { toolCalls } : {}),
-        ...(media.length > 0 ? { media } : {}),
-      });
+      if (
+        textChunks.length > 0 ||
+        thinkingChunks.length > 0 ||
+        toolCalls.length > 0 ||
+        media.length > 0
+      ) {
+        messages.push({
+          role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL",
+          ...(textChunks.length > 0 ? { text: textChunks.join("") } : {}),
+          ...(thinkingChunks.length > 0 ? { thinking: thinkingChunks.join("") } : {}),
+          ...(thinkingSignature ? { thinkingSignature } : {}),
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
+          ...(media.length > 0 ? { media } : {}),
+        });
+      }
+      for (const tm of toolMessages) {
+        messages.push(tm);
+      }
       continue;
     }
 
@@ -202,42 +274,18 @@ function translateContents(rawContents: unknown): LsGetModelResponseMessage[] {
 
     for (const part of parts) {
       if (!isRecord(part)) continue;
-      if (isRecord(part.functionResponse)) {
-        const fr = part.functionResponse;
-        const callId =
-          typeof fr.id === "string" && fr.id
-            ? fr.id
-            : typeof fr.name === "string" && fr.name
-              ? fr.name
-              : `call_${++syntheticCallCounter}`;
-        const responseVal = fr.response;
-        const responseText =
-          typeof responseVal === "string"
-            ? responseVal
-            : JSON.stringify(responseVal ?? {});
-        const isError =
-          isRecord(responseVal) &&
-          (responseVal.isError === true || typeof responseVal.error === "string");
-        toolMessages.push({
-          role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL",
-          toolCallId: callId,
-          text: responseText,
-          ...(isError ? { toolResultIsError: true } : {}),
-        });
+      const toolMsg = extractFunctionResponseMessage(part, nextSyntheticId);
+      if (toolMsg) {
+        toolMessages.push(toolMsg);
         continue;
       }
       if (typeof part.text === "string") {
         textChunks.push(part.text);
         continue;
       }
-      if (isRecord(part.inlineData) && typeof part.inlineData.data === "string") {
-        media.push({
-          mimeType:
-            typeof part.inlineData.mimeType === "string"
-              ? part.inlineData.mimeType
-              : "application/octet-stream",
-          inlineData: part.inlineData.data,
-        });
+      const mediaItem = extractInlineMedia(part);
+      if (mediaItem) {
+        media.push(mediaItem);
       }
     }
 
@@ -251,6 +299,13 @@ function translateContents(rawContents: unknown): LsGetModelResponseMessage[] {
         ...(media.length > 0 ? { media } : {}),
       });
     }
+  }
+
+  if (messages.at(-1)?.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL") {
+    messages.push({
+      role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER",
+      text: "Continue",
+    });
   }
 
   return messages;
