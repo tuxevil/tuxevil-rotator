@@ -476,15 +476,29 @@ export class AgyAccountVault {
     });
   }
 
-  async importFromCcSwitch(sourcePath?: string): Promise<{
+  async absorbCredential(credential: Record<string, unknown>): Promise<AgyVaultAccountData> {
+    if (!refreshTokenOf(credential)) {
+      throw new Error("Antigravity credential is missing a refresh token.");
+    }
+    return this.mutex.run(async () => {
+      const store = await this.loadStore();
+      const claims = identifyAgyCredential(store, credential);
+      if (!claims?.sub) {
+        throw new Error("Unable to identify Antigravity account from credential.");
+      }
+      const entry = upsertVaultAccount(store, credential, claims);
+      await forgetStashedLogin(this.getStashPath(), entry.sub).catch(() => undefined);
+      await this.persist(store);
+      return entry;
+    });
+  }
+
+  async importFromCcSwitchObject(parsed: unknown): Promise<{
     imported: AgyVaultAccountData[];
     skipped: string[];
   }> {
-    const targetPath = sourcePath ?? join(homedir(), ".cc-switch", "agy_accounts.json");
-    const raw = await readFile(targetPath, "utf8");
-    const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed) || !isRecord(parsed.accounts)) {
-      throw new Error(`Invalid cc-switch agy_accounts.json format at ${targetPath}`);
+      throw new Error("Invalid cc-switch agy_accounts.json format (expected top-level accounts object).");
     }
     const rawAccounts = parsed.accounts;
 
@@ -535,6 +549,19 @@ export class AgyAccountVault {
       }
       return { imported, skipped };
     });
+  }
+
+  async importFromCcSwitch(sourcePath?: string): Promise<{
+    imported: AgyVaultAccountData[];
+    skipped: string[];
+  }> {
+    const targetPath = sourcePath ?? join(homedir(), ".cc-switch", "agy_accounts.json");
+    const raw = await readFile(targetPath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || !isRecord(parsed.accounts)) {
+      throw new Error(`Invalid cc-switch agy_accounts.json format at ${targetPath}`);
+    }
+    return this.importFromCcSwitchObject(parsed);
   }
 
   /**

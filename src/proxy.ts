@@ -3073,7 +3073,9 @@ export function startProxy(
     if (method === "GET" && pathname === "/login-cli") {
       if (!requireAdmin(req, res)) return;
       trackFeature("cliLogin");
-      serveCliLogin(res, rotator);
+      const initialProvider =
+        new URL(url, "http://localhost").searchParams.get("provider") || undefined;
+      serveCliLogin(res, rotator, initialProvider);
       return;
     }
 

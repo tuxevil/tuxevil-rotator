@@ -32,6 +32,13 @@ import {
   parseCodexIdentity,
   type CodexOAuthConfig,
 } from "./providers/openai-codex/oauth.js";
+import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
+import { getAgyAccountVault, type AgyAccountVault } from "./providers/antigravity-agy/vault.js";
+import {
+  startAgyAcpSession,
+  validateLoginResponse,
+  type AgyAcpSession,
+} from "./providers/antigravity-agy/acp-login.js";
 import type { AccountConfig, Config } from "./types.js";
 
 interface AccountSink {
@@ -53,7 +60,7 @@ interface PendingSession {
 const pendingSessions = new Map<string, PendingSession>();
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const SESSION_PRUNE_INTERVAL_MS = 5 * 60 * 1000;
-const MAX_CLI_LOGIN_BODY_BYTES = 64 * 1024;
+const MAX_CLI_LOGIN_BODY_BYTES = 512 * 1024;
 
 function escapeHtml(value: unknown): string {
   return String(value)
@@ -291,13 +298,14 @@ export function startHostedLogin(
 // user signs in and pastes the redirect URL back, server exchanges the code.
 
 interface CliLoginSession {
-  provider: "google-antigravity" | "openai-codex";
+  provider: "google-antigravity" | "openai-codex" | typeof ANTIGRAVITY_AGY_PROVIDER_ID;
   verifier: string;
   challenge: string;
   oauthState: string;
   authUrl: string;
   createdAt: number;
   codexConfig?: CodexOAuthConfig;
+  agySession?: AgyAcpSession;
 }
 
 const cliLoginSessions = new Map<string, CliLoginSession>();
@@ -307,33 +315,85 @@ function pruneCliSessions(): void {
   for (const [id, session] of cliLoginSessions.entries()) {
     if (session.createdAt < cutoff) {
       cliLoginSessions.delete(id);
+      if (session.agySession) {
+        void session.agySession.abort().catch(() => undefined);
+      }
     }
   }
 }
 
+function createGoogleCliSession(): { sessionId: string; authUrl: string } {
+  const { verifier, challenge } = generatePkce();
+  const oauthState = generateState();
+  const authUrl = buildAuthUrl(oauthState, challenge);
+  const sessionId = generateState();
+  cliLoginSessions.set(sessionId, {
+    provider: "google-antigravity",
+    verifier,
+    challenge,
+    oauthState,
+    authUrl,
+    createdAt: Date.now(),
+  });
+  return { sessionId, authUrl };
+}
+
+function createCodexCliSession(): { sessionId: string; authUrl: string } {
+  const codexConfig = getCodexOAuthConfig();
+  const codexFlow = createCodexAuthorizationFlow(codexConfig);
+  const sessionId = generateState();
+  cliLoginSessions.set(sessionId, {
+    provider: "openai-codex",
+    verifier: codexFlow.verifier,
+    challenge: "",
+    oauthState: codexFlow.state,
+    authUrl: codexFlow.url,
+    createdAt: Date.now(),
+    codexConfig,
+  });
+  return { sessionId, authUrl: codexFlow.url };
+}
+
+async function createAgyCliSession(
+  startSession: typeof startAgyAcpSession = startAgyAcpSession,
+): Promise<{ sessionId: string; authUrl: string }> {
+  const agySession = await startSession();
+  const sessionId = generateState();
+  cliLoginSessions.set(sessionId, {
+    provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+    verifier: "",
+    challenge: "",
+    oauthState: agySession.parsedUrl.state,
+    authUrl: agySession.authorizationUrl,
+    createdAt: Date.now(),
+    agySession,
+  });
+  return { sessionId, authUrl: agySession.authorizationUrl };
+}
+
+const PROVIDER_PANEL_MAP: Record<string, string> = {
+  "google-antigravity": "panel-google",
+  "antigravity-agy": "panel-agy",
+  "openai-codex": "panel-codex",
+  ollama: "panel-ollama",
+  "opencode-zen": "panel-zen",
+  typesafe: "panel-typesafe",
+};
+
 export function serveCliLogin(
   res: ServerResponse,
   configSource?: Pick<TypeSafeConfigSink, "getConfig">,
+  initialProvider?: string,
 ): void {
   pruneCliSessions();
+  const activePanel = (initialProvider && PROVIDER_PANEL_MAP[initialProvider]) || "panel-google";
   const currentTypeSafe = configSource?.getConfig().typesafeRouting;
   const typeSafeConfigured = Boolean(currentTypeSafe?.apiKey);
   const typeSafeModel = currentTypeSafe?.model || "jev-latest";
-  const { verifier, challenge } = generatePkce();
-  const oauthState = generateState();
   let authUrl: string | null = null;
   let sessionId: string | null = null;
   try {
-    authUrl = buildAuthUrl(oauthState, challenge);
-    sessionId = generateState();
-    cliLoginSessions.set(sessionId, {
-      provider: "google-antigravity",
-      verifier,
-      challenge,
-      oauthState,
-      authUrl,
-      createdAt: Date.now(),
-    });
+    ({ sessionId, authUrl } = createGoogleCliSession());
   } catch {
     // Google is optional for this provider-aware page. Codex and Ollama stay
     // available when Antigravity OAuth is not configured.
@@ -342,19 +402,7 @@ export function serveCliLogin(
   let codexAuthUrl: string | null = null;
   let codexSessionId: string | null = null;
   try {
-    const codexConfig = getCodexOAuthConfig();
-    const codexFlow = createCodexAuthorizationFlow(codexConfig);
-    codexSessionId = generateState();
-    codexAuthUrl = codexFlow.url;
-    cliLoginSessions.set(codexSessionId, {
-      provider: "openai-codex",
-      verifier: codexFlow.verifier,
-      challenge: "",
-      oauthState: codexFlow.state,
-      authUrl: codexFlow.url,
-      createdAt: Date.now(),
-      codexConfig,
-    });
+    ({ sessionId: codexSessionId, authUrl: codexAuthUrl } = createCodexCliSession());
   } catch {
     // Keep Google/Ollama login usable if an operator supplied malformed Codex
     // OAuth environment overrides.
@@ -368,14 +416,15 @@ export function serveCliLogin(
 <p>This page works like the CLI login. Pick a provider below and follow the steps to add an account to the rotator.</p>
 
 <div class="tabs">
-  <button class="tab active" data-panel="panel-google">Google (Antigravity)</button>
-  <button class="tab" data-panel="panel-codex">OpenAI Codex</button>
-  <button class="tab" data-panel="panel-ollama">Ollama Cloud</button>
-  <button class="tab" data-panel="panel-zen">OpenCode Zen</button>
-  <button class="tab" data-panel="panel-typesafe">TypeSafe Jev</button>
+  <button class="tab${activePanel === "panel-google" ? " active" : ""}" data-panel="panel-google">Google (Antigravity)</button>
+  <button class="tab${activePanel === "panel-agy" ? " active" : ""}" data-panel="panel-agy">Antigravity AGY</button>
+  <button class="tab${activePanel === "panel-codex" ? " active" : ""}" data-panel="panel-codex">OpenAI Codex</button>
+  <button class="tab${activePanel === "panel-ollama" ? " active" : ""}" data-panel="panel-ollama">Ollama Cloud</button>
+  <button class="tab${activePanel === "panel-zen" ? " active" : ""}" data-panel="panel-zen">OpenCode Zen</button>
+  <button class="tab${activePanel === "panel-typesafe" ? " active" : ""}" data-panel="panel-typesafe">TypeSafe Jev</button>
 </div>
 
-<div class="panel active" id="panel-google">
+<div class="panel${activePanel === "panel-google" ? " active" : ""}" id="panel-google">
 ${authUrl && sessionId ? `<h3 style="margin:24px 0 8px;font-size:18px;">Step 1 &mdash; Sign in with Google</h3>
 <p>Click the button below to open the Google sign-in page in a new tab:</p>
 <a class="cta" href="${escapeHtml(authUrl)}" target="_blank" rel="noopener" style="font-size:16px;">
@@ -397,7 +446,45 @@ ${authUrl && sessionId ? `<h3 style="margin:24px 0 8px;font-size:18px;">Step 1 &
 </form>` : `<div class="note error">Google OAuth is not configured for this server. Set ANTIGRAVITY_CLIENT_ID, ANTIGRAVITY_CLIENT_SECRET and ANTIGRAVITY_REDIRECT_URI to enable it.</div>`}
 </div>
 
-<div class="panel" id="panel-codex">
+<div class="panel${activePanel === "panel-agy" ? " active" : ""}" id="panel-agy">
+<h3 style="margin:24px 0 8px;font-size:18px;">Option A &mdash; Sign in with <code>agy</code> CLI</h3>
+<p>Starts a headless <code>agy acp --login</code> session on the server and associates the resulting credential with <strong>antigravity-agy</strong>.</p>
+<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:12px 0;">
+  <button type="button" id="agyStartBtn" class="cta" style="cursor:pointer;border:none;font-family:inherit;font-size:16px;margin:0;">
+    Generate AGY Sign-In Link
+  </button>
+  <a id="agyAuthLink" class="cta" href="#" target="_blank" rel="noopener" style="display:none;font-size:16px;margin:0;">
+    Open Google Sign-In &nearr;
+  </a>
+</div>
+<form id="agyPasteForm" style="display:none;margin-top:12px;">
+  <input type="hidden" name="session" value="" />
+  <label for="agyRedirectUrl">Paste the callback URL or authorization code</label>
+  <textarea id="agyRedirectUrl" name="redirectUrl" rows="3" placeholder="https://antigravity.google/oauth-callback?state=...&code=... or authorization code" style="
+    width:100%;font-family:'IBM Plex Mono',monospace;font-size:13px;
+    padding:12px 14px;border-radius:12px;border:1px solid rgba(31,42,31,0.15);
+    background:rgba(31,42,31,0.03);resize:vertical;margin-top:8px;
+  "></textarea>
+  <button type="submit" class="cta" style="cursor:pointer;border:none;font-family:inherit;font-size:16px;margin-top:12px;">
+    Connect Antigravity AGY Account
+  </button>
+</form>
+
+<h3 style="margin:28px 0 8px;font-size:18px;">Option B &mdash; Import <code>cc-switch</code> JSON (<code>agy_accounts.json</code>)</h3>
+<form id="agyJsonForm" style="margin-top:8px;">
+  <label for="agyJsonText">Paste <code>agy_accounts.json</code> contents</label>
+  <textarea id="agyJsonText" name="accountsJson" rows="4" placeholder='{"accounts": {"sub": {"email": "...", "credential": {"token": {"refresh_token": "..."}}}}}' style="
+    width:100%;font-family:'IBM Plex Mono',monospace;font-size:13px;
+    padding:12px 14px;border-radius:12px;border:1px solid rgba(31,42,31,0.15);
+    background:rgba(31,42,31,0.03);resize:vertical;margin-top:8px;
+  "></textarea>
+  <button type="submit" class="cta" style="cursor:pointer;border:none;font-family:inherit;font-size:16px;margin-top:12px;">
+    Import AGY Accounts JSON
+  </button>
+</form>
+</div>
+
+<div class="panel${activePanel === "panel-codex" ? " active" : ""}" id="panel-codex">
 ${codexAuthUrl && codexSessionId ? `<h3 style="margin:24px 0 8px;font-size:18px;">Step 1 &mdash; Sign in with ChatGPT</h3>
 <p>Open the OpenAI sign-in page in a new tab. Codex OAuth will return to the loopback URL configured for the Codex CLI.</p>
 <a class="cta" href="${escapeHtml(codexAuthUrl)}" target="_blank" rel="noopener" style="font-size:16px;">
@@ -419,7 +506,7 @@ ${codexAuthUrl && codexSessionId ? `<h3 style="margin:24px 0 8px;font-size:18px;
 </form>` : `<div class="note error">Codex OAuth is not available because its configuration is invalid. Check the CODEX_OAUTH_* environment variables and reload this page.</div>`}
 </div>
 
-<div class="panel" id="panel-ollama">
+<div class="panel${activePanel === "panel-ollama" ? " active" : ""}" id="panel-ollama">
 <p>Paste an Ollama Cloud API key to add the account to this rotator. The key is validated against ollama.com before saving.</p>
 <p class="mono">Create a key at https://ollama.com/settings/keys</p>
 <form id="keyForm" style="margin-top:12px;">
@@ -433,7 +520,7 @@ ${codexAuthUrl && codexSessionId ? `<h3 style="margin:24px 0 8px;font-size:18px;
 </form>
 </div>
 
-<div class="panel" id="panel-zen">
+<div class="panel${activePanel === "panel-zen" ? " active" : ""}" id="panel-zen">
 <p>Paste an OpenCode Zen API key to add the account to this rotator. The key is validated against opencode.ai/zen before saving.</p>
 <p class="mono">Create a key at https://opencode.ai/zen</p>
 <form id="zenForm" style="margin-top:12px;">
@@ -447,7 +534,7 @@ ${codexAuthUrl && codexSessionId ? `<h3 style="margin:24px 0 8px;font-size:18px;
 </form>
 </div>
 
-<div class="panel" id="panel-typesafe">
+<div class="panel${activePanel === "panel-typesafe" ? " active" : ""}" id="panel-typesafe">
 <p>Configure TypeSafe Jev for optional <code>model: "auto"</code> routing. The key is stored encrypted with the rotator configuration in PostgreSQL when a database is configured.</p>
 <p class="mono">${typeSafeConfigured ? "A Jev key is already configured. Leave the key field empty to keep it." : "No Jev key is configured yet."}</p>
 <form id="typesafeForm" style="margin-top:12px;">
@@ -482,6 +569,132 @@ document.querySelectorAll('.tab').forEach((tab) => {
 function showResult(html) {
   document.getElementById('result').innerHTML = html;
 }
+
+const agyStartBtn = document.getElementById('agyStartBtn');
+const agyAuthLink = document.getElementById('agyAuthLink');
+const agyPasteForm = document.getElementById('agyPasteForm');
+if (agyStartBtn) agyStartBtn.addEventListener('click', async () => {
+  agyStartBtn.disabled = true;
+  agyStartBtn.textContent = 'Starting AGY login...';
+  showResult('<div class="note">Starting agy acp --login session...</div>');
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('token') || '';
+    const res = await fetch('/api/cli-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Rotator-Admin-Token': token } : {}) },
+      body: JSON.stringify({ provider: 'antigravity-agy', action: 'start' }),
+    });
+    const data = await res.json();
+    if (data.ok && data.authUrl && data.session) {
+      agyAuthLink.href = data.authUrl;
+      agyAuthLink.style.display = 'inline-flex';
+      agyPasteForm.session.value = data.session;
+      agyPasteForm.style.display = 'block';
+      showResult('<div class="note">Open Google Sign-In, finish authentication, and paste the callback URL or code below.</div>');
+    } else {
+      const errDiv = document.createElement('div');
+      errDiv.className = 'note error';
+      errDiv.textContent = data.error || 'Could not start AGY login';
+      document.getElementById('result').innerHTML = '';
+      document.getElementById('result').appendChild(errDiv);
+    }
+  } catch (err) {
+    const errDiv = document.createElement('div');
+    errDiv.className = 'note error';
+    errDiv.textContent = 'Request failed: ' + err.message;
+    document.getElementById('result').innerHTML = '';
+    document.getElementById('result').appendChild(errDiv);
+  } finally {
+    agyStartBtn.disabled = false;
+    agyStartBtn.textContent = 'Generate AGY Sign-In Link';
+  }
+});
+
+if (agyPasteForm) agyPasteForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = agyPasteForm.querySelector('button[type=submit]');
+  const redirectUrl = agyPasteForm.redirectUrl.value.trim();
+  const session = agyPasteForm.session.value;
+  if (!redirectUrl) { showResult('<div class="note error">Please paste the callback URL or authorization code.</div>'); return; }
+  btn.disabled = true;
+  btn.textContent = 'Connecting...';
+  showResult('<div class="note">Completing Antigravity AGY login...</div>');
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('token') || '';
+    const res = await fetch('/api/cli-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Rotator-Admin-Token': token } : {}) },
+      body: JSON.stringify({ provider: 'antigravity-agy', action: 'complete', session, redirectUrl }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      showResult('<div class="note" style="border-left-color:var(--accent);background:rgba(30,107,82,0.12);"><strong id="agyResultEmail"></strong> ' + (data.isNew ? 'added' : 'updated') + ' in <code>antigravity-agy</code>.</div>');
+      document.getElementById('agyResultEmail').textContent = data.email || '';
+    } else {
+      const errDiv = document.createElement('div');
+      errDiv.className = 'note error';
+      errDiv.textContent = data.error || 'Unknown error';
+      document.getElementById('result').innerHTML = '';
+      document.getElementById('result').appendChild(errDiv);
+    }
+  } catch (err) {
+    const errDiv = document.createElement('div');
+    errDiv.className = 'note error';
+    errDiv.textContent = 'Request failed: ' + err.message;
+    document.getElementById('result').innerHTML = '';
+    document.getElementById('result').appendChild(errDiv);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Connect Antigravity AGY Account';
+  }
+});
+
+const agyJsonForm = document.getElementById('agyJsonForm');
+if (agyJsonForm) agyJsonForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = agyJsonForm.querySelector('button[type=submit]');
+  const accountsJson = agyJsonForm.accountsJson.value.trim();
+  if (!accountsJson) { showResult('<div class="note error">Please paste cc-switch agy_accounts.json content.</div>'); return; }
+  btn.disabled = true;
+  btn.textContent = 'Importing...';
+  showResult('<div class="note">Importing Antigravity AGY accounts...</div>');
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('token') || '';
+    const res = await fetch('/api/cli-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { 'X-Rotator-Admin-Token': token } : {}) },
+      body: JSON.stringify({ provider: 'antigravity-agy', action: 'import-json', accountsJson }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      const div = document.createElement('div');
+      div.className = 'note';
+      div.style.borderLeftColor = 'var(--accent)';
+      div.style.background = 'rgba(30,107,82,0.12)';
+      div.textContent = 'Imported ' + (data.importedCount || 0) + ' Antigravity AGY account(s)' + (data.emails && data.emails.length ? ': ' + data.emails.join(', ') : '') + '.';
+      document.getElementById('result').innerHTML = '';
+      document.getElementById('result').appendChild(div);
+    } else {
+      const errDiv = document.createElement('div');
+      errDiv.className = 'note error';
+      errDiv.textContent = data.error || 'Import failed';
+      document.getElementById('result').innerHTML = '';
+      document.getElementById('result').appendChild(errDiv);
+    }
+  } catch (err) {
+    const errDiv = document.createElement('div');
+    errDiv.className = 'note error';
+    errDiv.textContent = 'Request failed: ' + err.message;
+    document.getElementById('result').innerHTML = '';
+    document.getElementById('result').appendChild(errDiv);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Import AGY Accounts JSON';
+  }
+});
 
 const googleForm = document.getElementById('pasteForm');
 if (googleForm) googleForm.addEventListener('submit', async (e) => {
@@ -708,11 +921,17 @@ export async function handleCliLoginApi(
   req: IncomingMessage,
   res: ServerResponse,
   rotator: AccountSink,
+  options?: {
+    startAgySession?: typeof startAgyAcpSession;
+    agyVault?: AgyAccountVault;
+  },
 ): Promise<void> {
   let body: {
     provider?: string;
+    action?: string;
     session?: string;
     redirectUrl?: string;
+    accountsJson?: unknown;
     email?: string;
     apiKey?: string;
     model?: string;
@@ -727,8 +946,10 @@ export async function handleCliLoginApi(
     }
     body = parsed as {
       provider?: string;
+      action?: string;
       session?: string;
       redirectUrl?: string;
+      accountsJson?: unknown;
       email?: string;
       apiKey?: string;
       model?: string;
@@ -744,6 +965,11 @@ export async function handleCliLoginApi(
   }
 
   const provider = body.provider || "google-antigravity";
+
+  if (provider === ANTIGRAVITY_AGY_PROVIDER_ID) {
+    await handleAgyCliLogin(body, res, rotator, options);
+    return;
+  }
 
   if (provider === "ollama") {
     await handleOllamaCliLogin(body, res, rotator);
@@ -782,6 +1008,34 @@ export async function handleCliLoginApi(
   if (provider !== "google-antigravity") {
     res.writeHead(400, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: false, error: `Unknown provider "${provider}"` }));
+    return;
+  }
+
+  if (body.action === "start") {
+    pruneCliSessions();
+    try {
+      const { sessionId, authUrl } = createGoogleCliSession();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          provider: "google-antigravity",
+          session: sessionId,
+          authUrl,
+        }),
+      );
+    } catch (err) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Google OAuth is not configured on this server.",
+        }),
+      );
+    }
     return;
   }
 
@@ -995,11 +1249,223 @@ async function handleTypeSafeCliLogin(
   }));
 }
 
+async function handleAgyCliLogin(
+  body: {
+    action?: string;
+    session?: string;
+    redirectUrl?: string;
+    accountsJson?: unknown;
+  },
+  res: ServerResponse,
+  rotator: AccountSink,
+  options?: {
+    startAgySession?: typeof startAgyAcpSession;
+    agyVault?: AgyAccountVault;
+  },
+): Promise<void> {
+  const vault = options?.agyVault ?? getAgyAccountVault();
+  const action = body.action || "complete";
+
+  if (action === "start") {
+    pruneCliSessions();
+    try {
+      const { sessionId, authUrl } = await createAgyCliSession(
+        options?.startAgySession ?? startAgyAcpSession,
+      );
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          session: sessionId,
+          authUrl,
+        }),
+      );
+    } catch (err) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Could not start `agy acp --login` session.",
+        }),
+      );
+    }
+    return;
+  }
+
+  if (action === "import-json") {
+    let parsed: unknown = body.accountsJson;
+    if (typeof parsed === "string") {
+      try {
+        parsed = JSON.parse(parsed);
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Invalid JSON in accountsJson." }));
+        return;
+      }
+    }
+    try {
+      const { imported, skipped } = await vault.importFromCcSwitchObject(parsed);
+      if (imported.length === 0) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: "No valid Antigravity AGY accounts found in the uploaded JSON.",
+          }),
+        );
+        return;
+      }
+      const addedEmails: string[] = [];
+      let isNewAny = false;
+      for (const vaultEntry of imported) {
+        const entry = vault.toAccountConfig(vaultEntry);
+        const { isNew } = await addAccountToConfig(entry);
+        if (isNew) isNewAny = true;
+        await rotator.addOrUpdateAccount(entry);
+        addedEmails.push(entry.email);
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          email: addedEmails[0],
+          emails: addedEmails,
+          importedCount: addedEmails.length,
+          skippedCount: skipped.length,
+          isNew: isNewAny,
+        }),
+      );
+    } catch (err) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to import AGY JSON accounts.",
+        }),
+      );
+    }
+    return;
+  }
+
+  if (action !== "complete") {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: `Unknown antigravity-agy action "${action}"` }));
+    return;
+  }
+
+  const sessionId = body.session;
+  const redirectUrl = body.redirectUrl;
+  if (
+    typeof sessionId !== "string" ||
+    typeof redirectUrl !== "string" ||
+    sessionId.length === 0 ||
+    redirectUrl.trim().length === 0 ||
+    sessionId.length > 256 ||
+    redirectUrl.length > 8 * 1024
+  ) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: false,
+        error: "Missing session or authorization code / callback URL.",
+      }),
+    );
+    return;
+  }
+
+  pruneCliSessions();
+  const session = cliLoginSessions.get(sessionId);
+  if (!session || session.provider !== ANTIGRAVITY_AGY_PROVIDER_ID || !session.agySession) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: false,
+        error: "Session expired or invalid. Generate a new AGY sign-in link and try again.",
+      }),
+    );
+    return;
+  }
+
+  if (!validateLoginResponse(session.agySession.parsedUrl, redirectUrl)) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: false,
+        error:
+          "Invalid authorization code or callback URL (must match the sign-in state and redirect URI).",
+      }),
+    );
+    return;
+  }
+
+  cliLoginSessions.delete(sessionId);
+
+  try {
+    const vaultEntry = await session.agySession.complete(redirectUrl, vault);
+    const entry = vault.toAccountConfig(vaultEntry);
+    const { isNew } = await addAccountToConfig(entry);
+    await rotator.addOrUpdateAccount(entry);
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+        email: entry.email,
+        isNew,
+      }),
+    );
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(`[cli-login] AGY login failed: ${detail.replace(/\s+/g, " ").slice(0, 300)}`);
+    res.writeHead(500, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: false,
+        error: detail || "Unable to complete Antigravity AGY login.",
+      }),
+    );
+  }
+}
+
 async function handleCodexCliLogin(
-  body: { session?: string; redirectUrl?: string },
+  body: { action?: string; session?: string; redirectUrl?: string },
   res: ServerResponse,
   rotator: AccountSink,
 ): Promise<void> {
+  if (body.action === "start") {
+    pruneCliSessions();
+    try {
+      const { sessionId, authUrl } = createCodexCliSession();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          provider: "openai-codex",
+          session: sessionId,
+          authUrl,
+        }),
+      );
+    } catch (err) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Codex OAuth is not available on this server.",
+        }),
+      );
+    }
+    return;
+  }
+
   const sessionId = body.session;
   const redirectUrl = body.redirectUrl;
   if (

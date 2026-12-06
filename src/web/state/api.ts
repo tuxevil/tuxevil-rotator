@@ -232,6 +232,29 @@ export const api = {
         endDate: q.endDate,
       })}`,
     ),
+
+  cliLogin: (payload: {
+    provider: string;
+    action?: "start" | "complete" | "import-json";
+    session?: string;
+    redirectUrl?: string;
+    accountsJson?: unknown;
+    email?: string;
+    apiKey?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      error?: string;
+      provider?: string;
+      session?: string;
+      authUrl?: string;
+      email?: string;
+      emails?: string[];
+      importedCount?: number;
+      skippedCount?: number;
+      projectId?: string;
+      isNew?: boolean;
+    }>("POST", "/api/cli-login", payload),
 };
 
 export type BenchmarkEvent =

@@ -369,7 +369,7 @@ function ProvidersPanel({ state, providers }: { state: ModelCatalogResponse; pro
                         { label: "Move up", icon: "arrowUp", disabled: summary.rank === 0, onSelect: () => reorder(moveProvider(order, provider.id, -1)) },
                         { label: "Move down", icon: "arrowDown", disabled: summary.rank === order.length - 1, onSelect: () => reorder(moveProvider(order, provider.id, 1)) },
                         "separator",
-                        { label: "Add account", icon: "plus", onSelect: openAddAccount },
+                        { label: "Add account", icon: "plus", onSelect: () => openAddAccount(provider.id) },
                       ]}
                     />
                   </td>
@@ -722,12 +722,12 @@ function ProviderDetail({
         <p>{STATE_TEXT[summary.state](summary)}</p>
         <div class="detail-actions">
           {(summary.state === "needs-sign-in" || summary.state === "not-connected") && (
-            <Button variant="primary" icon="login" onClick={openAddAccount}>
+            <Button variant="primary" icon="login" onClick={() => openAddAccount(provider.id)}>
               {summary.state === "needs-sign-in" ? "Sign in again" : "Add account"}
             </Button>
           )}
           {summary.state !== "not-connected" && (
-            <Button icon="plus" onClick={openAddAccount}>
+            <Button icon="plus" onClick={() => openAddAccount(provider.id)}>
               Add account
             </Button>
           )}

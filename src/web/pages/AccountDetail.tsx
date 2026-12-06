@@ -106,7 +106,9 @@ export function AccountDetail({ email, onClose }: { email: string; onClose: () =
 
       {account.lastError && <ErrorBlock message={account.lastError} />}
 
-      {account.authWarning && <AuthWarningBlock warning={account.authWarning} />}
+      {account.authWarning && (
+        <AuthWarningBlock warning={account.authWarning} provider={account.provider ?? providerIds(account)[0]} />
+      )}
 
       <ProviderProblems account={account} />
 
@@ -200,7 +202,13 @@ function TierSelect({ account }: { account: DashboardAccount }): JSX.Element {
   );
 }
 
-function AuthWarningBlock({ warning }: { warning: NonNullable<DashboardAccount["authWarning"]> }): JSX.Element {
+function AuthWarningBlock({
+  warning,
+  provider,
+}: {
+  warning: NonNullable<DashboardAccount["authWarning"]>;
+  provider?: string;
+}): JSX.Element {
   return (
     <section class="callout tone-warn" role="status">
       <Icon name="warning" size={16} />
@@ -213,7 +221,7 @@ function AuthWarningBlock({ warning }: { warning: NonNullable<DashboardAccount["
           {warning.rules.inferenceTrafficMigration ? " · enable-inference-traffic-migration active" : ""}
           {warning.rules.missingAicodeScope ? " · missing aicode scope" : ""}.
         </p>
-        <Button size="sm" variant="primary" onClick={openAddAccount}>
+        <Button size="sm" variant="primary" onClick={() => openAddAccount(provider)}>
           Re-authenticate
         </Button>
       </div>

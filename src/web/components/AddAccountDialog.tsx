@@ -1,0 +1,558 @@
+import type { JSX } from "preact";
+import { useEffect, useId, useState } from "preact/hooks";
+import { Dialog } from "./overlays.js";
+import { Button } from "./ui.js";
+import { api } from "../state/api.js";
+import { toast } from "../state/actions.js";
+import { overview, refreshSnapshot } from "../state/store.js";
+import { providerLabel } from "../lib/status.js";
+import {
+  ADD_ACCOUNT_PROVIDERS,
+  addAccountModal,
+  closeAddAccount,
+  type AddAccountProviderId,
+} from "../pages/shared.js";
+
+type AgyMethod = "acp" | "json";
+
+export function AddAccountDialog(): JSX.Element {
+  const modal = addAccountModal.value;
+  const isLockedToProvider = modal.preselectedProvider !== null;
+
+  const [selectedProvider, setSelectedProvider] = useState<AddAccountProviderId | null>(
+    modal.preselectedProvider,
+  );
+  const [showPicker, setShowPicker] = useState(!isLockedToProvider);
+
+  const [agyMethod, setAgyMethod] = useState<AgyMethod>("acp");
+  const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [redirectUrl, setRedirectUrl] = useState("");
+  const [accountsJson, setAccountsJson] = useState("");
+  const [email, setEmail] = useState("");
+  const [apiKey, setApiKey] = useState("");
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+
+  const errorId = useId();
+  const statusId = useId();
+  const callbackId = useId();
+  const agyJsonId = useId();
+  const emailId = useId();
+  const apiKeyId = useId();
+
+  const resetFlowState = () => {
+    setAuthUrl(null);
+    setSessionId(null);
+    setRedirectUrl("");
+    setAccountsJson("");
+    setEmail("");
+    setApiKey("");
+    setBusy(false);
+    setError(null);
+    setSuccessMessage(null);
+  };
+
+  useEffect(() => {
+    if (!modal.open) return;
+    setSelectedProvider(modal.preselectedProvider);
+    setShowPicker(modal.preselectedProvider === null);
+    setAgyMethod("acp");
+    resetFlowState();
+  }, [modal.open, modal.preselectedProvider]);
+
+  const selectProvider = (provider: AddAccountProviderId) => {
+    setSelectedProvider(provider);
+    resetFlowState();
+  };
+
+  const handleClose = () => {
+    resetFlowState();
+    closeAddAccount();
+  };
+
+  const startOAuthSession = async (
+    provider: "antigravity-agy" | "google-antigravity" | "openai-codex",
+  ) => {
+    setBusy(true);
+    setError(null);
+    setSuccessMessage(null);
+    try {
+      const res = await api.cliLogin({ provider, action: "start" });
+      if (!res.authUrl || !res.session) {
+        throw new Error(res.error || "Server did not return a sign-in URL.");
+      }
+      setAuthUrl(res.authUrl);
+      setSessionId(res.session);
+      setRedirectUrl("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitOAuthCallback = async (
+    event: Event,
+    provider: "antigravity-agy" | "google-antigravity" | "openai-codex",
+  ) => {
+    event.preventDefault();
+    const trimmed = redirectUrl.trim();
+    if (!sessionId) {
+      setError("Generate a sign-in link first before submitting the callback.");
+      return;
+    }
+    if (!trimmed) {
+      setError("Paste the callback URL or authorization code before connecting.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setSuccessMessage(null);
+    try {
+      const res = await api.cliLogin({
+        provider,
+        ...(provider === "antigravity-agy" ? { action: "complete" as const } : {}),
+        session: sessionId,
+        redirectUrl: trimmed,
+      });
+      const label = res.email || providerLabel(provider);
+      const msg = `${label} ${res.isNew ? "added to" : "updated in"} ${providerLabel(provider)}.`;
+      setSuccessMessage(msg);
+      toast(msg, "success");
+      setAuthUrl(null);
+      setSessionId(null);
+      setRedirectUrl("");
+      void refreshSnapshot();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitAgyJson = async (event: Event) => {
+    event.preventDefault();
+    const trimmed = accountsJson.trim();
+    if (!trimmed) {
+      setError("Paste or select a cc-switch agy_accounts.json file first.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setSuccessMessage(null);
+    try {
+      const res = await api.cliLogin({
+        provider: "antigravity-agy",
+        action: "import-json",
+        accountsJson: trimmed,
+      });
+      const count = res.importedCount ?? res.emails?.length ?? 1;
+      const msg = `Imported ${count} ${providerLabel("antigravity-agy")} account${count === 1 ? "" : "s"}${
+        res.emails?.length ? ` (${res.emails.join(", ")})` : ""
+      }.`;
+      setSuccessMessage(msg);
+      toast(msg, "success");
+      setAccountsJson("");
+      void refreshSnapshot();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitApiKey = async (event: Event, provider: "ollama" | "opencode-zen") => {
+    event.preventDefault();
+    const trimmedKey = apiKey.trim();
+    if (!trimmedKey) {
+      setError("Enter an API key to validate and connect this account.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setSuccessMessage(null);
+    try {
+      const res = await api.cliLogin({
+        provider,
+        email: email.trim(),
+        apiKey: trimmedKey,
+      });
+      const label = res.email || providerLabel(provider);
+      const msg = `${label} ${res.isNew ? "added to" : "updated in"} ${providerLabel(provider)}.`;
+      setSuccessMessage(msg);
+      toast(msg, "success");
+      setApiKey("");
+      setEmail("");
+      void refreshSnapshot();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleJsonFile = async (event: Event) => {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setAccountsJson(text);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not read the selected JSON file.");
+    } finally {
+      input.value = "";
+    }
+  };
+
+  const hostedGoogle = Boolean(overview.value?.hostedOAuthConfigured);
+  const activeMeta = selectedProvider
+    ? ADD_ACCOUNT_PROVIDERS.find((p) => p.id === selectedProvider) ?? null
+    : null;
+
+  const title =
+    selectedProvider && !showPicker
+      ? `Add ${providerLabel(selectedProvider)} account`
+      : "Add account";
+
+  const description =
+    selectedProvider && !showPicker && activeMeta
+      ? activeMeta.description
+      : "Choose which provider to associate the new account with.";
+
+  return (
+    <Dialog
+      open={modal.open}
+      onClose={handleClose}
+      title={title}
+      description={description}
+      size="md"
+      footer={
+        <>
+          {selectedProvider && (
+            <a
+              class="btn btn-ghost"
+              href={`/login-cli?provider=${encodeURIComponent(selectedProvider)}`}
+              target="_blank"
+              rel="noopener"
+            >
+              Open full login page
+            </a>
+          )}
+          <Button type="button" variant={successMessage ? "primary" : "ghost"} onClick={handleClose}>
+            {successMessage ? "Done" : "Cancel"}
+          </Button>
+        </>
+      }
+    >
+      <div class="form">
+        {!showPicker && selectedProvider && (
+          <div class="field-label-row">
+            <span class="field-label">
+              Provider: <strong>{providerLabel(selectedProvider)}</strong>
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => setShowPicker(true)}
+            >
+              Change provider
+            </Button>
+          </div>
+        )}
+
+        {showPicker && (
+          <fieldset class="radio-cards">
+            <legend class="field-label">Provider</legend>
+            {ADD_ACCOUNT_PROVIDERS.map((p) => {
+              const checked = selectedProvider === p.id;
+              return (
+                <label key={p.id} class={`radio-card${checked ? " is-checked" : ""}`}>
+                  <input
+                    type="radio"
+                    name="add-account-provider"
+                    value={p.id}
+                    checked={checked}
+                    onChange={() => selectProvider(p.id)}
+                  />
+                  <span>
+                    <strong>{p.label}</strong>
+                    <span class="radio-card-text">{p.description}</span>
+                  </span>
+                </label>
+              );
+            })}
+          </fieldset>
+        )}
+
+        {selectedProvider === "antigravity-agy" && (
+          <div class="form">
+            <div class="segmented" role="tablist" aria-label="Antigravity AGY import method">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={agyMethod === "acp"}
+                class={agyMethod === "acp" ? "is-active" : undefined}
+                onClick={() => {
+                  setAgyMethod("acp");
+                  setError(null);
+                }}
+              >
+                Sign in with AGY CLI
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={agyMethod === "json"}
+                class={agyMethod === "json" ? "is-active" : undefined}
+                onClick={() => {
+                  setAgyMethod("json");
+                  setError(null);
+                }}
+              >
+                Import cc-switch JSON
+              </button>
+            </div>
+
+            {agyMethod === "acp" ? (
+              <div class="form">
+                <div class="detail-actions">
+                  <Button
+                    type="button"
+                    variant="primary"
+                    disabled={busy}
+                    onClick={() => void startOAuthSession("antigravity-agy")}
+                  >
+                    {busy && !sessionId ? "Starting AGY sign-in…" : authUrl ? "New AGY Sign-In Link" : "Generate AGY Sign-In Link"}
+                  </Button>
+                  {authUrl && (
+                    <a
+                      class="btn btn-primary"
+                      href={authUrl}
+                      target="_blank"
+                      rel="noopener"
+                    >
+                      Open Google Sign-In
+                    </a>
+                  )}
+                </div>
+
+                {sessionId && (
+                  <form class="form" onSubmit={(e) => void submitOAuthCallback(e, "antigravity-agy")}>
+                    <label class="field" htmlFor={callbackId}>
+                      <span class="field-label">Callback URL or authorization code</span>
+                      <textarea
+                        id={callbackId}
+                        class="input"
+                        rows={3}
+                        value={redirectUrl}
+                        placeholder="https://antigravity.google/oauth-callback?state=...&code=... or authorization code"
+                        aria-describedby={error ? errorId : undefined}
+                        onInput={(e) => setRedirectUrl((e.target as HTMLTextAreaElement).value)}
+                      />
+                    </label>
+                    <div>
+                      <Button type="submit" variant="primary" disabled={busy}>
+                        {busy ? "Connecting…" : "Connect Antigravity AGY Account"}
+                      </Button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            ) : (
+              <form class="form" onSubmit={(e) => void submitAgyJson(e)}>
+                <label class="field">
+                  <span class="field-label">Upload `agy_accounts.json`</span>
+                  <input
+                    type="file"
+                    accept="application/json,.json"
+                    onChange={(e) => void handleJsonFile(e)}
+                  />
+                </label>
+                <label class="field" htmlFor={agyJsonId}>
+                  <span class="field-label">Or paste JSON contents</span>
+                  <textarea
+                    id={agyJsonId}
+                    class="input"
+                    rows={5}
+                    value={accountsJson}
+                    placeholder='{"accounts": {"sub": {"email": "...", "credential": {"token": {"refresh_token": "..."}}}}}'
+                    aria-describedby={error ? errorId : undefined}
+                    onInput={(e) => setAccountsJson((e.target as HTMLTextAreaElement).value)}
+                  />
+                </label>
+                <div>
+                  <Button type="submit" variant="primary" disabled={busy}>
+                    {busy ? "Importing…" : "Import AGY Accounts"}
+                  </Button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+
+        {selectedProvider === "google-antigravity" && (
+          <div class="form">
+            <div class="detail-actions">
+              {hostedGoogle && (
+                <a
+                  class="btn btn-primary"
+                  href="/auth/antigravity/start"
+                  target="_blank"
+                  rel="noopener"
+                >
+                  Continue with Google
+                </a>
+              )}
+              <Button
+                type="button"
+                variant={hostedGoogle ? "ghost" : "primary"}
+                disabled={busy}
+                onClick={() => void startOAuthSession("google-antigravity")}
+              >
+                {busy && !sessionId ? "Generating link…" : authUrl ? "New Manual Link" : "Generate Manual Sign-In Link"}
+              </Button>
+              {authUrl && (
+                <a
+                  class="btn btn-primary"
+                  href={authUrl}
+                  target="_blank"
+                  rel="noopener"
+                >
+                  Open Google Sign-In
+                </a>
+              )}
+            </div>
+
+            {sessionId && (
+              <form class="form" onSubmit={(e) => void submitOAuthCallback(e, "google-antigravity")}>
+                <label class="field" htmlFor={callbackId}>
+                  <span class="field-label">Google redirect URL</span>
+                  <textarea
+                    id={callbackId}
+                    class="input"
+                    rows={3}
+                    value={redirectUrl}
+                    placeholder="http://localhost:51121/oauth-callback?..."
+                    aria-describedby={error ? errorId : undefined}
+                    onInput={(e) => setRedirectUrl((e.target as HTMLTextAreaElement).value)}
+                  />
+                </label>
+                <div>
+                  <Button type="submit" variant="primary" disabled={busy}>
+                    {busy ? "Connecting…" : "Connect Google Account"}
+                  </Button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+
+        {selectedProvider === "openai-codex" && (
+          <div class="form">
+            <div class="detail-actions">
+              <Button
+                type="button"
+                variant="primary"
+                disabled={busy}
+                onClick={() => void startOAuthSession("openai-codex")}
+              >
+                {busy && !sessionId ? "Generating link…" : authUrl ? "New Codex Link" : "Generate Codex Sign-In Link"}
+              </Button>
+              {authUrl && (
+                <a
+                  class="btn btn-primary"
+                  href={authUrl}
+                  target="_blank"
+                  rel="noopener"
+                >
+                  Open OpenAI Sign-In
+                </a>
+              )}
+            </div>
+
+            {sessionId && (
+              <form class="form" onSubmit={(e) => void submitOAuthCallback(e, "openai-codex")}>
+                <label class="field" htmlFor={callbackId}>
+                  <span class="field-label">Codex callback URL</span>
+                  <textarea
+                    id={callbackId}
+                    class="input"
+                    rows={3}
+                    value={redirectUrl}
+                    placeholder="http://localhost:1455/auth/callback?..."
+                    aria-describedby={error ? errorId : undefined}
+                    onInput={(e) => setRedirectUrl((e.target as HTMLTextAreaElement).value)}
+                  />
+                </label>
+                <div>
+                  <Button type="submit" variant="primary" disabled={busy}>
+                    {busy ? "Connecting…" : "Connect Codex Account"}
+                  </Button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+
+        {(selectedProvider === "ollama" || selectedProvider === "opencode-zen") && (
+          <form class="form" onSubmit={(e) => void submitApiKey(e, selectedProvider)}>
+            <label class="field" htmlFor={emailId}>
+              <span class="field-label">Account identifier (email or label, optional)</span>
+              <input
+                id={emailId}
+                class="input"
+                type="text"
+                autocomplete="off"
+                value={email}
+                placeholder="me@example.com"
+                onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
+              />
+            </label>
+            <label class="field" htmlFor={apiKeyId}>
+              <span class="field-label">
+                {selectedProvider === "ollama" ? "Ollama API key" : "OpenCode Zen API key"}
+              </span>
+              <input
+                id={apiKeyId}
+                class="input"
+                type="password"
+                autocomplete="off"
+                required
+                value={apiKey}
+                placeholder={selectedProvider === "ollama" ? "ollama-..." : "sk-..."}
+                aria-describedby={error ? errorId : undefined}
+                onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
+              />
+            </label>
+            <div>
+              <Button type="submit" variant="primary" disabled={busy}>
+                {busy ? "Validating…" : `Connect ${providerLabel(selectedProvider)} Account`}
+              </Button>
+            </div>
+          </form>
+        )}
+
+        <div id={statusId} role="status" aria-live="polite">
+          {error && (
+            <p id={errorId} class="form-error">
+              {error}
+            </p>
+          )}
+          {successMessage && (
+            <div class="callout tone-ok">
+              <div>
+                <strong>{successMessage}</strong>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </Dialog>
+  );
+}

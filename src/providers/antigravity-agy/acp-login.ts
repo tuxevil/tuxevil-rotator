@@ -6,10 +6,14 @@
 // - Strips SSH_* and AGY_CLI_FORCE_FILE_TOKEN_STORAGE so `agy` writes to OS keychain
 // - Restores prior OS keychain entry if login is cancelled or fails while empty
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { rotatorEnv } from "../../env.js";
+import { decodeAgyCredential, STANDALONE_TOKEN_FILENAME } from "./keychain.js";
 import type { AgyAccountVault, AgyVaultAccountData } from "./vault.js";
 
 export const ANTIGRAVITY_CODE_REDIRECT_URI = "https://antigravity.google/oauth-callback";
@@ -33,6 +37,7 @@ export function findAgyBinary(): string | null {
     process.platform === "win32"
       ? ["agy.exe", "agy.cmd", "antigravity.exe"]
       : [
+          join(homedir(), ".local", "bin", "agy"),
           "/opt/homebrew/bin/agy",
           "/usr/local/bin/agy",
           "/usr/bin/agy",
@@ -189,22 +194,28 @@ export function validateLoginResponse(
   return value;
 }
 
-export async function runAcpLogin(
-  vault: AgyAccountVault,
-  options?: {
-    agyBin?: string;
-    promptUser?: (authUrl: string) => Promise<string>;
-    timeoutMs?: number;
-  },
-): Promise<AgyVaultAccountData> {
+export interface AgyAcpSession {
+  authorizationUrl: string;
+  parsedUrl: ParsedAuthUrl;
+  complete(rawResponse: string, vault: AgyAccountVault): Promise<AgyVaultAccountData>;
+  abort(): Promise<void>;
+}
+
+async function spawnAgyLoginProcess(options?: {
+  agyBin?: string;
+  homeDir?: string;
+  fileTokenStorage?: boolean;
+}): Promise<{
+  child: ChildProcessWithoutNullStreams;
+  parsedUrl: ParsedAuthUrl;
+  cleanup: () => void;
+}> {
   const bin = options?.agyBin ?? findAgyBinary();
   if (!bin) {
     throw new Error(
-      "Could not find the `agy` CLI binary. Install Antigravity CLI or set ANTIGRAVITY_AGY_CLI_BIN, or import an existing login via `--provider antigravity-agy --import-keychain`.",
+      "Could not find the `agy` CLI binary. Install Antigravity CLI or set ANTIGRAVITY_AGY_CLI_BIN, or import `cc-switch` agy_accounts.json.",
     );
   }
-
-  const { restore } = await vault.prepareKeychainForLogin({ clearKeychain: true });
 
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.GEMINI_API_KEY;
@@ -212,7 +223,14 @@ export async function runAcpLogin(
   delete env.SSH_CONNECTION;
   delete env.SSH_CLIENT;
   delete env.SSH_TTY;
-  delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+  if (options?.homeDir) {
+    env.HOME = options.homeDir;
+  }
+  if (options?.fileTokenStorage) {
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+  } else {
+    delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+  }
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
 
   const child = spawn(bin, ["acp", "--login"], {
@@ -220,9 +238,8 @@ export async function runAcpLogin(
     env,
   });
 
-  const timeoutMs = options?.timeoutMs ?? LOGIN_TIMEOUT_MS;
   let killed = false;
-  const cleanupChild = (): void => {
+  const cleanup = (): void => {
     if (!killed && child.exitCode === null && child.signalCode === null) {
       killed = true;
       child.kill("SIGTERM");
@@ -263,41 +280,137 @@ export async function runAcpLogin(
     // Drain remaining stdout/stderr so child never blocks on pipe backpressure.
     child.stdout.resume();
     child.stderr.resume();
+    return { child, parsedUrl, cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+async function submitAgyLoginCode(
+  child: ChildProcessWithoutNullStreams,
+  parsedUrl: ParsedAuthUrl,
+  rawResponse: string,
+  timeoutMs: number,
+  cleanup: () => void,
+): Promise<void> {
+  const validated = validateLoginResponse(parsedUrl, rawResponse);
+  if (!validated) {
+    throw new Error(
+      "Invalid authorization code or callback URL (must match the sign-in state and redirect URI).",
+    );
+  }
+
+  child.stdin.write(`${validated}\n`, "utf8");
+  child.stdin.end();
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out waiting for `agy acp --login` to finish."));
+    }, timeoutMs);
+
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`agy acp --login failed with exit code ${String(code)}`));
+    });
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+/**
+ * Start a headless `agy acp --login` session in an isolated temporary HOME
+ * using file-backed token storage, suitable for browser/dashboard onboarding.
+ */
+export async function startAgyAcpSession(options?: {
+  agyBin?: string;
+  timeoutMs?: number;
+}): Promise<AgyAcpSession> {
+  const tempHome = await mkdtemp(join(tmpdir(), "rotator-agy-login-"));
+  let cleaned = false;
+  let childRef: {
+    child: ChildProcessWithoutNullStreams;
+    parsedUrl: ParsedAuthUrl;
+    cleanup: () => void;
+  };
+  try {
+    childRef = await spawnAgyLoginProcess({
+      agyBin: options?.agyBin,
+      homeDir: tempHome,
+      fileTokenStorage: true,
+    });
+  } catch (err) {
+    await rm(tempHome, { recursive: true, force: true }).catch(() => undefined);
+    throw err;
+  }
+
+  const cleanupTemp = async (): Promise<void> => {
+    if (cleaned) return;
+    cleaned = true;
+    childRef.cleanup();
+    await rm(tempHome, { recursive: true, force: true }).catch(() => undefined);
+  };
+
+  return {
+    authorizationUrl: childRef.parsedUrl.authorizationUrl,
+    parsedUrl: childRef.parsedUrl,
+    async complete(rawResponse: string, vault: AgyAccountVault): Promise<AgyVaultAccountData> {
+      try {
+        await submitAgyLoginCode(
+          childRef.child,
+          childRef.parsedUrl,
+          rawResponse,
+          options?.timeoutMs ?? LOGIN_TIMEOUT_MS,
+          childRef.cleanup,
+        );
+        const tokenPath = join(tempHome, ".gemini", STANDALONE_TOKEN_FILENAME);
+        const raw = await readFile(tokenPath, "utf8");
+        const credential = decodeAgyCredential(raw);
+        return await vault.absorbCredential(credential);
+      } finally {
+        await cleanupTemp();
+      }
+    },
+    abort: cleanupTemp,
+  };
+}
+
+export async function runAcpLogin(
+  vault: AgyAccountVault,
+  options?: {
+    agyBin?: string;
+    promptUser?: (authUrl: string) => Promise<string>;
+    timeoutMs?: number;
+  },
+): Promise<AgyVaultAccountData> {
+  const { restore } = await vault.prepareKeychainForLogin({ clearKeychain: true });
+  let cleanupChild: (() => void) | undefined;
+
+  try {
+    const { child, parsedUrl, cleanup } = await spawnAgyLoginProcess({
+      agyBin: options?.agyBin,
+    });
+    cleanupChild = cleanup;
 
     const rawResponse = options?.promptUser
       ? await options.promptUser(parsedUrl.authorizationUrl)
       : await defaultTerminalPrompt(parsedUrl.authorizationUrl);
 
-    const validated = validateLoginResponse(parsedUrl, rawResponse);
-    if (!validated) {
-      throw new Error(
-        "Invalid authorization code or callback URL (must match the sign-in state and redirect URI).",
-      );
-    }
-
-    child.stdin.write(`${validated}\n`, "utf8");
-    child.stdin.end();
-
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        cleanupChild();
-        reject(new Error("Timed out waiting for `agy acp --login` to finish."));
-      }, timeoutMs);
-
-      child.once("exit", (code) => {
-        clearTimeout(timer);
-        if (code === 0) resolve();
-        else reject(new Error(`agy acp --login failed with exit code ${String(code)}`));
-      });
-      child.once("error", (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
+    await submitAgyLoginCode(
+      child,
+      parsedUrl,
+      rawResponse,
+      options?.timeoutMs ?? LOGIN_TIMEOUT_MS,
+      cleanup,
+    );
 
     return await vault.finalizeLiveKeychainLogin();
   } catch (err) {
-    cleanupChild();
+    cleanupChild?.();
     await vault.restoreKeychainIfEmpty(restore).catch(() => undefined);
     throw err;
   }

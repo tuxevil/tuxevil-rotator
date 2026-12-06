@@ -25,6 +25,7 @@ import { accountPath, BASE, navigate, query, route } from "./state/router.js";
 import { NAV, PAGE_TITLES, type NavItem } from "./nav.js";
 import { Icon, LogoMark } from "./components/icons.js";
 import { ConfirmHost, Drawer, Menu, Popover, ToastHost } from "./components/overlays.js";
+import { AddAccountDialog } from "./components/AddAccountDialog.js";
 import { CommandPalette, MOD_KEY } from "./components/command.js";
 import { AsyncButton, Button, Link, Spinner } from "./components/ui.js";
 import { OverviewPage } from "./pages/Overview.js";
@@ -178,6 +179,7 @@ function Shell(): JSX.Element {
       <Drawer open={Boolean(drawerEmail) && Boolean(overview.value)} onClose={closeDrawer} label="Account details">
         {drawerEmail && overview.value && <AccountDetail email={drawerEmail} onClose={closeDrawer} />}
       </Drawer>
+      <AddAccountDialog />
       <CommandPalette />
       <ConfirmHost />
       <ToastHost />
