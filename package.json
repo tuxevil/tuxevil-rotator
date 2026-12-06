@@ -26,6 +26,8 @@
   "files": [
     "bin/",
     "src/",
+    "scripts/install-agy-binaries.sh",
+    "scripts/install-agy-binaries.ps1",
     "plugins/",
     "tools/telemetry-receiver/",
     "CHANGELOG.md",

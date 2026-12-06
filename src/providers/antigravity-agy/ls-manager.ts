@@ -18,6 +18,7 @@ import { PassThrough } from "node:stream";
 import { rotatorEnv } from "../../env.js";
 import { logger } from "../../logger.js";
 import type { AccountConfig, AccountRuntime } from "../../types.js";
+import { ensureAgyBinaries } from "./ensure-binaries.js";
 import {
   KEYCHAIN_ACCOUNT,
   KEYCHAIN_SERVICE,
@@ -54,27 +55,26 @@ export function resolveLanguageServerBinary(): string | null {
   if (override && existsSync(override)) return override;
 
   const home = homedir();
+  const localAppData = process.env.LOCALAPPDATA || join(home, "AppData", "Local");
   const candidates =
     process.platform === "darwin"
       ? [
           "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
           join(home, "Applications/Antigravity.app/Contents/Resources/bin/language_server"),
+          join(home, ".local/share/antigravity/resources/bin/language_server"),
+          join(home, ".local/share/antigravity/bin/language_server"),
         ]
       : process.platform === "win32"
         ? [
-            join(
-              process.env.LOCALAPPDATA || join(home, "AppData", "Local"),
-              "Programs",
-              "Antigravity",
-              "resources",
-              "bin",
-              "language_server.exe",
-            ),
+            join(localAppData, "Programs", "Antigravity", "resources", "bin", "language_server.exe"),
+            join(localAppData, "antigravity-ls", "resources", "bin", "language_server.exe"),
+            join(localAppData, "antigravity-ls", "language_server.exe"),
           ]
         : [
             "/usr/share/antigravity/resources/bin/language_server",
             "/opt/Antigravity/resources/bin/language_server",
             join(home, ".local/share/antigravity/resources/bin/language_server"),
+            join(home, ".local/share/antigravity/bin/language_server"),
           ];
 
   for (const candidate of candidates) {
@@ -442,7 +442,12 @@ export class AgyLanguageServerManager {
     if (inflight) return inflight;
 
     const startPromise = (async () => {
-      const binaryPath = resolveLanguageServerBinary();
+      let binaryPath = resolveLanguageServerBinary();
+      if (!binaryPath) {
+        binaryPath = (
+          await ensureAgyBinaries({ requireLanguageServer: true, requireAgy: false })
+        ).languageServerPath;
+      }
       if (!binaryPath) {
         throw new Error(
           "Antigravity.app language_server binary not found. Install Antigravity.app or set ANTIGRAVITY_AGY_LS_BIN.",
@@ -525,7 +530,12 @@ export class AgyLanguageServerManager {
 
       if (!this.keychainHandle || this.keychainHandle.exited) {
         await this.vault.switchKeychainTo(entry.sub);
-        const binaryPath = resolveLanguageServerBinary();
+        let binaryPath = resolveLanguageServerBinary();
+        if (!binaryPath) {
+          binaryPath = (
+            await ensureAgyBinaries({ requireLanguageServer: true, requireAgy: false })
+          ).languageServerPath;
+        }
         if (!binaryPath) {
           throw new Error(
             "Antigravity.app language_server binary not found. Install Antigravity.app or set ANTIGRAVITY_AGY_LS_BIN.",

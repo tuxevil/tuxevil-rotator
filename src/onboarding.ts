@@ -33,6 +33,7 @@ import {
   type CodexOAuthConfig,
 } from "./providers/openai-codex/oauth.js";
 import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
+import { ensureAgyBinaries } from "./providers/antigravity-agy/ensure-binaries.js";
 import { getAgyAccountVault, type AgyAccountVault } from "./providers/antigravity-agy/vault.js";
 import {
   startAgyAcpSession,
@@ -1045,6 +1046,7 @@ export async function handleCliLoginApi(
   options?: {
     startAgySession?: typeof startAgyAcpSession;
     agyVault?: AgyAccountVault;
+    ensureAgyBinaries?: typeof ensureAgyBinaries;
   },
 ): Promise<void> {
   let body: {
@@ -1382,10 +1384,36 @@ async function handleAgyCliLogin(
   options?: {
     startAgySession?: typeof startAgyAcpSession;
     agyVault?: AgyAccountVault;
+    ensureAgyBinaries?: typeof ensureAgyBinaries;
   },
 ): Promise<void> {
   const vault = options?.agyVault ?? getAgyAccountVault();
   const action = body.action || "complete";
+  const shouldAutoEnsure =
+    Boolean(options?.ensureAgyBinaries) ||
+    (!options?.agyVault && !options?.startAgySession);
+  const ensureBinariesIfNeeded = async (): Promise<boolean> => {
+    if (!shouldAutoEnsure) return true;
+    try {
+      await (options?.ensureAgyBinaries ?? ensureAgyBinaries)({
+        requireLanguageServer: true,
+        requireAgy: true,
+      });
+      return true;
+    } catch (err) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to verify or install Antigravity AGY binaries (`language_server` / `agy`).",
+        }),
+      );
+      return false;
+    }
+  };
 
   if (action === "status") {
     try {
@@ -1414,6 +1442,7 @@ async function handleAgyCliLogin(
   }
 
   if (action === "import-current") {
+    if (!(await ensureBinariesIfNeeded())) return;
     try {
       const vaultEntry = await vault.importCurrent();
       const entry = vault.toAccountConfig(vaultEntry);
@@ -1444,6 +1473,7 @@ async function handleAgyCliLogin(
   }
 
   if (action === "import-cc-switch") {
+    if (!(await ensureBinariesIfNeeded())) return;
     try {
       const { imported, skipped } = await vault.importFromCcSwitch();
       if (imported.length === 0) {
@@ -1493,6 +1523,7 @@ async function handleAgyCliLogin(
   }
 
   if (action === "start") {
+    if (!(await ensureBinariesIfNeeded())) return;
     pruneCliSessions();
     try {
       const { sessionId, authUrl } = await createAgyCliSession(
@@ -1523,6 +1554,7 @@ async function handleAgyCliLogin(
   }
 
   if (action === "import-json") {
+    if (!(await ensureBinariesIfNeeded())) return;
     let parsed: unknown = body.accountsJson;
     if (typeof parsed === "string") {
       try {

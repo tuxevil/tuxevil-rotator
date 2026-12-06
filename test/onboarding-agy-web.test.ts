@@ -405,4 +405,65 @@ describe("CLI login Antigravity AGY and action=start flows", () => {
     assert.equal(account.email, email);
     assert.equal((account.credential.token as { refresh_token?: string })?.refresh_token, "1//bare-rt");
   });
+
+  it("verifies/installs AGY binaries on demand during account association and surfaces errors", async () => {
+    const vaultDir = mkdtempSync(join(tmpdir(), "agy-vault-ensure-"));
+    const vault = new AgyAccountVault({
+      dataDir: vaultDir,
+      loginStore: memoryLoginStore,
+      desktopUserDataDir: null,
+    });
+    const email = `agy-ensure-${Date.now()}@example.com`;
+    createdEmails.push(email);
+
+    let ensureCalls = 0;
+    const reqOk = mockReq({
+      provider: "antigravity-agy",
+      action: "import-json",
+      accountsJson: JSON.stringify({
+        accounts: {
+          "sub-ens-1": {
+            sub: "sub-ens-1",
+            email,
+            credential: { token: { refresh_token: "1//ens-rt" } },
+          },
+        },
+      }),
+    });
+    const { res: okRes, state: okState } = mockRes();
+    await handleCliLoginApi(
+      reqOk,
+      okRes,
+      { async addOrUpdateAccount() {} },
+      {
+        agyVault: vault,
+        ensureAgyBinaries: async () => {
+          ensureCalls++;
+          return {
+            installed: true,
+            languageServerPath: "/tmp/language_server",
+            agyPath: "/tmp/agy",
+          };
+        },
+      },
+    );
+    assert.equal(okState.statusCode, 200, okState.body);
+    assert.equal(ensureCalls, 1);
+
+    const reqFail = mockReq({ provider: "antigravity-agy", action: "start" });
+    const { res: failRes, state: failState } = mockRes();
+    await handleCliLoginApi(
+      reqFail,
+      failRes,
+      { async addOrUpdateAccount() {} },
+      {
+        agyVault: vault,
+        ensureAgyBinaries: async () => {
+          throw new Error("installer network unreachable");
+        },
+      },
+    );
+    assert.equal(failState.statusCode, 400);
+    assert.match(failState.body, /installer network unreachable/);
+  });
 });

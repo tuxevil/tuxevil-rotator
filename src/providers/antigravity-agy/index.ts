@@ -153,5 +153,11 @@ export {
   runAgyLogin,
   validateAgyCredentials,
 } from "./login.js";
+export {
+  ensureAgyBinaries,
+  getAgyInstallScriptPath,
+  type EnsureAgyBinariesOptions,
+  type EnsureAgyBinariesResult,
+} from "./ensure-binaries.js";
 export { agyModelCatalog, parseAgyCliModelsOutput } from "./catalog.js";
 export { getAgyAccountVault, AgyAccountVault } from "./vault.js";

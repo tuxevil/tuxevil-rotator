@@ -209,9 +209,16 @@ export function findAgyBinary(): string | null {
   const override = rotatorEnv("AGY_CLI_BIN") || process.env.ANTIGRAVITY_AGY_CLI_BIN?.trim();
   if (override && existsSync(override)) return override;
 
+  const localAppData = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
   const candidates =
     process.platform === "win32"
-      ? ["agy.exe", "agy.cmd", "antigravity.exe"]
+      ? [
+          join(localAppData, "agy", "bin", "agy.exe"),
+          join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
+          "agy.exe",
+          "agy.cmd",
+          "antigravity.exe",
+        ]
       : [
           join(homedir(), ".local", "bin", "agy"),
           "/opt/homebrew/bin/agy",

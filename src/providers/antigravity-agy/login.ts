@@ -2,16 +2,31 @@ import type { AccountConfig } from "../../types.js";
 import type { CredentialValidationResult } from "../adapter.js";
 import { getCredential } from "../credential-helpers.js";
 import { runAcpLogin } from "./acp-login.js";
+import { ensureAgyBinaries } from "./ensure-binaries.js";
 import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./identity.js";
 import { getAgyAccountVault } from "./vault.js";
 
-export async function runAgyLogin(): Promise<AccountConfig> {
+export interface AgyLoginOptions {
+  ensureBinaries?: typeof ensureAgyBinaries;
+}
+
+export async function runAgyLogin(options?: AgyLoginOptions): Promise<AccountConfig> {
+  await (options?.ensureBinaries ?? ensureAgyBinaries)({
+    requireLanguageServer: true,
+    requireAgy: true,
+  });
   const vault = getAgyAccountVault();
   const entry = await runAcpLogin(vault);
   return vault.toAccountConfig(entry);
 }
 
-export async function importAgyKeychainLogin(): Promise<AccountConfig> {
+export async function importAgyKeychainLogin(
+  options?: AgyLoginOptions,
+): Promise<AccountConfig> {
+  await (options?.ensureBinaries ?? ensureAgyBinaries)({
+    requireLanguageServer: true,
+    requireAgy: true,
+  });
   const vault = getAgyAccountVault();
   const entry = await vault.importCurrent();
   return vault.toAccountConfig(entry);
@@ -19,7 +34,12 @@ export async function importAgyKeychainLogin(): Promise<AccountConfig> {
 
 export async function importCcSwitchAgyAccounts(
   sourcePath?: string,
+  options?: AgyLoginOptions,
 ): Promise<{ accounts: AccountConfig[]; skipped: string[] }> {
+  await (options?.ensureBinaries ?? ensureAgyBinaries)({
+    requireLanguageServer: true,
+    requireAgy: true,
+  });
   const vault = getAgyAccountVault();
   const result = await vault.importFromCcSwitch(sourcePath);
   return {

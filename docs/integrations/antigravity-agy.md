@@ -4,9 +4,19 @@
 
 ## Quick path
 
-1. Install Antigravity (`language_server`) — on headless Linux servers, extract only the `language_server` binary.
-2. Add or import accounts (`--provider antigravity-agy` via `agy acp --login`, OS keychain, or `cc-switch`).
+1. Connect an account via the dashboard (**Add account -> Antigravity AGY**) or CLI (`tuxevil-rotator login --provider antigravity-agy ...`) — `ensureAgyBinaries` automatically verifies `language_server` and `agy` on demand and installs/extracts whichever binary is missing on Linux, macOS, or Windows.
+2. *(Optional manual install)* Use `scripts/install-agy-binaries.sh` (Linux/macOS) or `scripts/install-agy-binaries.ps1` (Windows), or see [Extracting only `language_server`](#extracting-only-language_server-without-full-ideelectron-install) below.
 3. Verify quota discovery and models on `/dashboard` or `GET /v1/models` (`owned_by: "antigravity-agy"`).
+
+## On-demand automatic installation (`scripts/install-agy-binaries.*`)
+
+Whenever you associate an Antigravity AGY account — through CLI (`tuxevil-rotator login --provider antigravity-agy`, `--import-keychain`, or `--import-cc-switch`) or the WebUI (`/dashboard` **Add account** / `/login-cli`: `start`, `import-current`, `import-cc-switch`, `import-json`) — `ensureAgyBinaries` checks whether both `language_server` and `agy` already exist locally:
+
+- **Both present:** returns immediately without running any script.
+- **Either missing:** runs the OS-native script once (single-flight lock; passes `--ls-only`/`--agy-only` or `-LsOnly`/`-AgyOnly` when only one binary is missing):
+  - **Linux & macOS:** [`scripts/install-agy-binaries.sh`](../../scripts/install-agy-binaries.sh) installs `agy` to `~/.local/bin/agy` and extracts only `language_server` from the official `.tar.gz` (Linux `x64`/`arm64`) or `.dmg` via `hdiutil` (macOS `arm64`/`x64`) into `~/.local/share/antigravity/resources/bin/language_server`.
+  - **Windows:** [`scripts/install-agy-binaries.ps1`](../../scripts/install-agy-binaries.ps1) installs `agy.exe` to `%LOCALAPPDATA%\agy\bin\agy.exe` and extracts `language_server.exe` via `7z` to `%LOCALAPPDATA%\antigravity-ls\resources\bin\language_server.exe` (or runs the silent NSIS `/S` installer when `7z` is unavailable).
+- **Opt-out:** set `TUXEVIL_ROTATOR_AGY_AUTO_INSTALL=false` (or `ANTIGRAVITY_AGY_AUTO_INSTALL=0`) in air-gapped environments.
 
 ## Architecture overview
 
@@ -169,6 +179,7 @@ In `keychain` mode (`TUXEVIL_ROTATOR_AGY_AUTH_MODE=keychain`):
 | `TUXEVIL_ROTATOR_AGY_LS_BIN` / `ANTIGRAVITY_AGY_LS_BIN` | auto-detected | Explicit path to the `language_server` executable |
 | `TUXEVIL_ROTATOR_AGY_CLI_BIN` / `ANTIGRAVITY_AGY_CLI_BIN` | auto-detected / `PATH` | Explicit path to the `agy` CLI executable |
 | `TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION` | macOS `Info.plist` or `2.38.0` | IDE version reported to `language_server --override_ide_version` |
+| `TUXEVIL_ROTATOR_AGY_AUTO_INSTALL` / `ANTIGRAVITY_AGY_AUTO_INSTALL` | `true` | Set to `false` / `0` to disable automatic on-demand installation of missing `language_server`/`agy` binaries during account association |
 | `ANTIGRAVITY_AGY_MAX_WORKERS` | `4` | Maximum concurrent isolated `language_server` worker processes in `file` mode |
 
 ## Verification checklist

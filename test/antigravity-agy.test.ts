@@ -65,7 +65,11 @@ import {
   extractModelsFromGetAvailableModelsResponse,
   parseAgyCliModelsOutput,
 } from "../src/providers/antigravity-agy/catalog.js";
-import { antigravityAgyAdapter } from "../src/providers/antigravity-agy/index.js";
+import {
+  antigravityAgyAdapter,
+  ensureAgyBinaries,
+  getAgyInstallScriptPath,
+} from "../src/providers/antigravity-agy/index.js";
 import { createGoogleStreamAccumulator } from "../src/providers/google-antigravity/forward.js";
 import { getProviderAdapter, isKnownProvider } from "../src/providers/registry.js";
 import { validateAccountConfig } from "../src/validators.js";
@@ -840,6 +844,74 @@ describe("antigravity-agy provider", () => {
           rotator.stateSaveTimer = null;
         }
       }
+    });
+
+    it("resolves cross-OS installer scripts and runs them on demand only when language_server or agy is missing", async () => {
+      assert.equal(existsSync(getAgyInstallScriptPath("linux")), true);
+      assert.equal(existsSync(getAgyInstallScriptPath("darwin")), true);
+      assert.equal(existsSync(getAgyInstallScriptPath("win32")), true);
+
+      // Fast-path when both binaries exist: installer must not run
+      let scriptCalls = 0;
+      const alreadyPresent = await ensureAgyBinaries({
+        platform: "linux",
+        checkLs: () => "/usr/local/bin/language_server",
+        checkAgy: () => "/usr/local/bin/agy",
+        runScript: async () => {
+          scriptCalls++;
+        },
+      });
+      assert.equal(alreadyPresent.installed, false);
+      assert.equal(scriptCalls, 0);
+
+      // Missing both on Linux -> runs install-agy-binaries.sh with full install (no -only flag)
+      let lsReady = false;
+      let agyReady = false;
+      const recordedCalls: Array<{ script: string; args: string[]; platform: string }> = [];
+      const installedBoth = await ensureAgyBinaries({
+        platform: "linux",
+        autoInstall: true,
+        checkLs: () => (lsReady ? "/home/user/.local/share/antigravity/resources/bin/language_server" : null),
+        checkAgy: () => (agyReady ? "/home/user/.local/bin/agy" : null),
+        runScript: async (script, args, platform) => {
+          recordedCalls.push({ script, args, platform });
+          lsReady = true;
+          agyReady = true;
+        },
+      });
+      assert.equal(installedBoth.installed, true);
+      assert.equal(recordedCalls.length, 1);
+      assert.match(recordedCalls[0].script, /scripts\/install-agy-binaries\.sh$/);
+      assert.deepEqual(recordedCalls[0].args, []);
+
+      // Missing only language_server on Windows -> passes -LsOnly to install-agy-binaries.ps1
+      let winLsReady = false;
+      const winCalls: Array<{ script: string; args: string[]; platform: string }> = [];
+      const installedWin = await ensureAgyBinaries({
+        platform: "win32",
+        autoInstall: true,
+        checkLs: () => (winLsReady ? "C:\\Users\\u\\AppData\\Local\\antigravity-ls\\resources\\bin\\language_server.exe" : null),
+        checkAgy: () => "C:\\Users\\u\\AppData\\Local\\agy\\bin\\agy.exe",
+        runScript: async (script, args, platform) => {
+          winCalls.push({ script, args, platform });
+          winLsReady = true;
+        },
+      });
+      assert.equal(installedWin.installed, true);
+      assert.match(winCalls[0].script, /scripts[\\/]install-agy-binaries\.ps1$/);
+      assert.deepEqual(winCalls[0].args, ["-LsOnly"]);
+
+      // Disabled auto-install fails clearly
+      await assert.rejects(
+        () =>
+          ensureAgyBinaries({
+            platform: "darwin",
+            autoInstall: false,
+            checkLs: () => null,
+            checkAgy: () => null,
+          }),
+        /auto-install is disabled/,
+      );
     });
   });
 });
