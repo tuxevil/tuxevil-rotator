@@ -676,14 +676,15 @@ export class AgyAccountVault {
   }
 
   /**
-   * Write the account's credential into an isolated per-account `--gemini_dir`
-   * so `language_server` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` runs without
-   * mutating the global OS keychain.
+   * Write the account's credential into an isolated per-account HOME/.gemini
+   * so `language_server` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, `HOME=homeDir`,
+   * and `--gemini_dir geminiDir` runs without reading or mutating the host keychain
+   * or `~/.gemini/jetski-standalone-oauth-token`.
    */
   async prepareIsolatedGeminiDir(
     accountId: string,
     baseDir?: string,
-  ): Promise<{ geminiDir: string; tokenFilePath: string; entry: AgyVaultAccountData }> {
+  ): Promise<{ homeDir: string; geminiDir: string; tokenFilePath: string; entry: AgyVaultAccountData }> {
     return this.mutex.run(async () => {
       const store = await this.loadStore();
       const entry = store.accounts[accountId];
@@ -695,9 +696,11 @@ export class AgyAccountVault {
       }
       const root = baseDir ?? join(this.getDataDir(), "agy-profiles");
       const safeDirName = createHash("sha256").update(accountId).digest("hex").slice(0, 24);
-      const geminiDir = join(root, safeDirName);
+      const homeDir = join(root, safeDirName);
+      const geminiDir = join(homeDir, ".gemini");
       const tokenFilePath = await writeIsolatedTokenFile(geminiDir, entry.credential);
-      return { geminiDir, tokenFilePath, entry };
+      await clearDesktopUserScopeIn(join(homeDir, ".config", "antigravity")).catch(() => undefined);
+      return { homeDir, geminiDir, tokenFilePath, entry };
     });
   }
 

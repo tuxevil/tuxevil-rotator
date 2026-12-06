@@ -381,6 +381,19 @@ export interface LsGetAuthStatusResponse {
   authResult?: LsAuthResult;
 }
 
+export interface LsGetUserStatusResponse {
+  userStatus?: {
+    email?: string;
+    name?: string;
+    planStatus?: {
+      planInfo?: {
+        teamsTier?: string;
+        planName?: string;
+      };
+    };
+  };
+}
+
 export interface LsModelOption {
   model?: string | number;
   displayName?: string;
@@ -549,6 +562,13 @@ export function getAuthStatus(
   signal?: AbortSignal,
 ): Promise<LsGetAuthStatusResponse> {
   return callUnaryRpc(handle, "GetAuthStatus", {}, { signal, timeoutMs: 15_000 });
+}
+
+export function getUserStatus(
+  handle: LsConnectionHandle,
+  signal?: AbortSignal,
+): Promise<LsGetUserStatusResponse> {
+  return callUnaryRpc(handle, "GetUserStatus", {}, { signal, timeoutMs: 15_000 });
 }
 
 export function listAvailableModels(

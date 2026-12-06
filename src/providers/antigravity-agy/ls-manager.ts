@@ -146,6 +146,7 @@ export interface ManagedLsHandle extends LsConnectionHandle {
 function buildLsChildEnv(opts: {
   csrfToken: string;
   forceFileStorage: boolean;
+  homeDir?: string;
 }): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.GEMINI_API_KEY;
@@ -165,6 +166,11 @@ function buildLsChildEnv(opts: {
   env.AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP = "1";
   if (opts.forceFileStorage) {
     env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+    // language_server reads jetski-standalone-oauth-token from $HOME/.gemini/
+    // rather than --gemini_dir, so each isolated worker must have its own HOME.
+    if (opts.homeDir) {
+      env.HOME = opts.homeDir;
+    }
   } else {
     delete env.SSH_CONNECTION;
     delete env.SSH_CLIENT;
@@ -177,6 +183,7 @@ function buildLsChildEnv(opts: {
 export async function spawnLanguageServerProcess(opts: {
   binaryPath: string;
   accountId: string;
+  homeDir?: string;
   geminiDir?: string;
   forceFileStorage: boolean;
   ideVersion?: string;
@@ -194,6 +201,7 @@ export async function spawnLanguageServerProcess(opts: {
   const env = buildLsChildEnv({
     csrfToken,
     forceFileStorage: opts.forceFileStorage,
+    homeDir: opts.homeDir,
   });
 
   const child: ChildProcess = spawn(opts.binaryPath, args, {
@@ -441,7 +449,7 @@ export class AgyLanguageServerManager {
         );
       }
       await this.evictIfFull();
-      const { geminiDir } = await this.vault.prepareIsolatedGeminiDir(entry.sub);
+      const { homeDir, geminiDir } = await this.vault.prepareIsolatedGeminiDir(entry.sub);
       lsLogger.log(
         "info",
         `Starting isolated language_server for ${entry.email ?? entry.sub}`,
@@ -449,6 +457,7 @@ export class AgyLanguageServerManager {
       const handle = await spawnLanguageServerProcess({
         binaryPath,
         accountId: entry.sub,
+        homeDir,
         geminiDir,
         forceFileStorage: true,
       });

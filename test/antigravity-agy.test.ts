@@ -304,6 +304,7 @@ describe("antigravity-agy provider", () => {
       );
 
       const isolated = await vault.prepareIsolatedGeminiDir("sub-a");
+      assert.equal(isolated.geminiDir, join(isolated.homeDir, ".gemini"));
       const isoRead = await readIsolatedTokenFile(isolated.geminiDir);
       assert.deepEqual(isoRead, credA);
     });

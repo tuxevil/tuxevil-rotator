@@ -18,6 +18,7 @@ import {
   AgyRpcError,
   getAuthStatus,
   getAvailableModels,
+  getUserStatus,
   retrieveUserQuotaSummary,
   type LsRetrieveUserQuotaSummaryResponse,
 } from "./ls-client.js";
@@ -366,18 +367,24 @@ export async function fetchAgyQuota(
           );
           return;
         }
-        const tier = inferTierFromAuthStatus(authResult.licenseType);
-        if (tier) {
-          account.config.tier = tier;
-          account.config.type =
-            tier === "pro" || tier === "ultra" || tier === "plus" ? "pro" : "free";
-        }
       }
 
-      const [modelsRes, quotaRes] = await Promise.all([
+      const [userStatusRes, modelsRes, quotaRes] = await Promise.all([
+        !authResult?.licenseType ? getUserStatus(handle).catch(() => null) : Promise.resolve(null),
         getAvailableModels(handle, false).catch(() => null),
         retrieveUserQuotaSummary(handle).catch(() => null),
       ]);
+
+      const rawTier =
+        authResult?.licenseType ||
+        userStatusRes?.userStatus?.planStatus?.planInfo?.teamsTier ||
+        userStatusRes?.userStatus?.planStatus?.planInfo?.planName;
+      const tier = inferTierFromAuthStatus(rawTier);
+      if (tier) {
+        account.config.tier = tier;
+        account.config.type =
+          tier === "pro" || tier === "ultra" || tier === "plus" ? "pro" : "free";
+      }
 
       if (modelsRes) {
         const entries = extractModelsFromGetAvailableModelsResponse(modelsRes);
