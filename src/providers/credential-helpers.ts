@@ -92,6 +92,7 @@ export function getProviderProxyUrl(
 
 export const PROVIDER_ORDER: string[] = [
   "google-antigravity",
+  "antigravity-agy",
   "ollama",
   "opencode-zen",
   "openai-codex",
@@ -99,9 +100,10 @@ export const PROVIDER_ORDER: string[] = [
 
 export const PROVIDER_ORDER_RANK: Record<string, number> = {
   "google-antigravity": 1,
-  ollama: 2,
-  "opencode-zen": 3,
-  "openai-codex": 4,
+  "antigravity-agy": 2,
+  ollama: 3,
+  "opencode-zen": 4,
+  "openai-codex": 5,
 };
 
 // Ollama Cloud currently exposes one account-wide usage pool. Keep the old
@@ -128,6 +130,7 @@ export function isSafePoolKey(poolKey: unknown): poolKey is string {
 }
 
 export function getProviderIdForPoolKey(poolKey: string): string {
+  if (poolKey.startsWith("agy:") || poolKey === "antigravity-agy") return "antigravity-agy";
   if (poolKey.startsWith("codex:") || poolKey.startsWith("openai-codex")) return "openai-codex";
   if (poolKey.startsWith("opencode-zen:") || poolKey === "opencode-zen") return "opencode-zen";
   if (isOllamaQuotaPoolKey(poolKey)) return "ollama";

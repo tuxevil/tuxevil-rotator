@@ -26,6 +26,7 @@ export const DEFAULT_PROVIDER_ORDER: readonly string[] = [
   "opencode-zen",
   "openai-codex",
   "ollama",
+  "antigravity-agy",
   "google-antigravity",
 ];
 
@@ -34,6 +35,7 @@ export interface ModelCatalogSource {
   getConfig?(): Config;
   getOllamaModels?(): string[];
   getCodexModels?(): string[];
+  getAgyModels?(): string[];
   /** Whether an in-service account can use the provider right now. */
   hasActiveProvider?(providerId: string): boolean;
 }
@@ -118,6 +120,7 @@ function listFor(source: ModelCatalogSource, settings: ModelSettings): CatalogMo
   const context = {
     ollamaModels: source.getOllamaModels?.() ?? [],
     codexModels: source.getCodexModels?.() ?? [],
+    agyModels: source.getAgyModels?.() ?? [],
   };
   const out: CatalogModel[] = [];
   for (const providerId of settings.order) {
@@ -203,6 +206,7 @@ export function resolveModelRoute(source: ModelCatalogSource, model: string): Mo
       findProviderForModel(model, {
         ollamaModels: new Set(source.getOllamaModels?.() ?? []),
         codexModels: new Set(source.getCodexModels?.() ?? []),
+        agyModels: new Set(source.getAgyModels?.() ?? []),
       })?.id ?? (getEffortRoutingRule(model) ? "google-antigravity" : null);
     if (ownerId && isTurnedOff(settings, catalog, ownerId, model)) {
       return { kind: "off", providerIds: [ownerId] };

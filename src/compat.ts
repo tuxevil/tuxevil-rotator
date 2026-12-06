@@ -54,6 +54,7 @@ import {
   getEffectiveAntigravityModels,
   type CompatModelEntry,
 } from "./providers/google-antigravity/catalog.js";
+import { agyModelCatalog } from "./providers/antigravity-agy/catalog.js";
 import {
   DEFAULT_MODEL_SPECS,
   setModelSpecsOverride,
@@ -297,6 +298,18 @@ function buildAllAutoRoutingCandidates(
       reasoning: false,
       responses: true,
       family: "ollama-cloud",
+    });
+  }
+  for (const modelId of rotator.getAgyModels?.() ?? []) {
+    const entry = agyModelCatalog.getModel(modelId);
+    catalog.push({
+      providerId: "antigravity-agy",
+      modelId,
+      contextWindow: entry?.contextWindow ?? 1_048_576,
+      multimodal: entry?.supportsImages ?? true,
+      tools: true,
+      reasoning: true,
+      family: "antigravity-agy",
     });
   }
   for (const model of servableOpenCodeZenModels(rotator)) {
@@ -3007,6 +3020,30 @@ export function buildOpenAIModelCatalog(
         tool_calling: true,
       },
     });
+  }
+  if (hasActiveProvider("antigravity-agy")) {
+    for (const modelId of rotator?.getAgyModels?.() ?? []) {
+      if (!served("antigravity-agy")(modelId)) continue;
+      const entry = agyModelCatalog.getModel(modelId);
+      const ctx = entry?.contextWindow ?? 1_048_576;
+      catalog.push({
+        id: modelId,
+        object: "model",
+        created: 0,
+        owned_by: "antigravity-agy",
+        context_window: ctx,
+        max_model_len: ctx,
+        meta: {
+          context_length: ctx,
+          family: "antigravity-agy",
+          provider: "antigravity-agy",
+          quota_pool: entry?.quotaPool,
+          multimodal: entry?.supportsImages ?? true,
+          tool_calling: true,
+          reasoning: true,
+        },
+      });
+    }
   }
   if (hasActiveProvider(OPENCODE_ZEN_PROVIDER_ID)) {
     for (const spec of servableOpenCodeZenModels(rotator)) {

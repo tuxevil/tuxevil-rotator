@@ -49,6 +49,7 @@ import {
   normalizeAccountConfig,
 } from "./account-store.js";
 import { isHostedOAuthConfigured } from "./providers/google-antigravity/oauth.js";
+import { agyModelCatalog } from "./providers/antigravity-agy/catalog.js";
 import { buildAccountAuthWarning } from "./providers/google-antigravity/aicode-eligibility.js";
 import {
   GOOGLE_KICKSTART_ENV,
@@ -327,6 +328,7 @@ export class AccountRotator {
   private requestLog: StatusResponse["requestLog"] = [];
   private ollamaModels = new Set<string>();
   private codexModels = new Set<string>(getCodexModels().map((model) => model.id));
+  private agyModels = new Set<string>();
   private readonly usagePredictor = new UsagePredictor();
   private lastOllamaCatalogFetch = 0;
   private lastCodexCatalogFetch = 0;
@@ -457,6 +459,42 @@ export class AccountRotator {
 
   getCodexModels(): string[] {
     return [...this.codexModels];
+  }
+
+  setAgyModels(models: string[]): void {
+    this.agyModels = new Set(models.map((m) => m.trim()).filter(Boolean));
+    this.requestWaiterDrain();
+  }
+
+  getAgyModels(): string[] {
+    return [...this.agyModels];
+  }
+
+  async primeAgyCatalog(): Promise<void> {
+    const accounts = this.accounts.filter(
+      (candidate) =>
+        hasCredential(candidate.config, "antigravity-agy") &&
+        !candidate.disabled &&
+        !candidate.flagged &&
+        !candidate.invalidProviders?.["antigravity-agy"] &&
+        !this.isProviderOffForAccount(candidate, "antigravity-agy"),
+    );
+    if (accounts.length === 0) return;
+    try {
+      await getProviderAdapter("antigravity-agy").fetchQuota(accounts[0], {
+        log: () => {},
+        markFlagged: () => {},
+        reportQuotaPollFlag: () => {},
+        markProviderInvalid: (acc, providerId, reason) =>
+          this.markProviderInvalid(acc, providerId, reason),
+        setProviderCooldown: (acc, providerId, durationMs) =>
+          this.setProviderCooldown(acc, providerId, durationMs),
+      });
+      const ids = agyModelCatalog.getModelIds();
+      if (ids.length > 0) this.setAgyModels(ids);
+    } catch {
+      // Startup priming for antigravity-agy is best-effort.
+    }
   }
 
   primeCodexCatalog(): Promise<void> {
@@ -1297,6 +1335,10 @@ export class AccountRotator {
           if (account.flagged) break;
           if (pid === DEFAULT_PROVIDER) {
             this.migratePersistedQuotaStateKeys();
+          }
+          if (pid === "antigravity-agy") {
+            const ids = agyModelCatalog.getModelIds();
+            if (ids.length > 0) this.setAgyModels(ids);
           }
           quotaPublished = true;
         } catch {
@@ -4812,6 +4854,7 @@ export class AccountRotator {
     const context = {
       ollamaModels: this.ollamaModels,
       codexModels: this.codexModels,
+      agyModels: this.agyModels,
     };
     const adapter = provider
       ? getProviderAdapter(provider)
@@ -5241,6 +5284,7 @@ export class AccountRotator {
       hostedOAuthConfigured: isHostedOAuthConfigured(),
       ollamaModels: this.getOllamaModels(),
       codexModels: this.getCodexModels(),
+      agyModels: this.getAgyModels(),
       modelCatalogRevision: getModelCatalogRevision(this),
       predictions: this.getPredictionSummary(),
     };

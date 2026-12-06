@@ -189,6 +189,7 @@ export function providerAdapterForModel(
     const context = {
       ollamaModels: new Set(rotator?.getOllamaModels?.() ?? []),
       codexModels: new Set(rotator?.getCodexModels?.() ?? []),
+      agyModels: new Set(rotator?.getAgyModels?.() ?? []),
     };
     const effortRoutingKind = classifyEffortRoutingModel(model);
     if (effortRoutingKind && context.ollamaModels.has(model)) {
@@ -1610,6 +1611,7 @@ export async function withRotation<T>(
   const providerId = body.providerId ?? routedProviderId(rotator, model) ?? findProviderForModel(model, {
     ollamaModels: new Set(rotator.getOllamaModels?.() ?? []),
     codexModels: new Set(rotator.getCodexModels?.() ?? []),
+    agyModels: new Set(rotator.getAgyModels?.() ?? []),
   })?.id;
   const policyModel = requiresAntigravityAccessPolicy(model) || body.displayModel?.toLowerCase() === "auto"
     ? model

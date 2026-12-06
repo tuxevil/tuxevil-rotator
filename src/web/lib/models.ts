@@ -15,6 +15,7 @@ import { canServe, providerIds, quotaProvider } from "./status.js";
 /** Two-letter marks and hues for provider monograms. */
 export const PROVIDER_MARKS: Record<string, { mark: string; hue: number }> = {
   "google-antigravity": { mark: "AG", hue: 215 },
+  "antigravity-agy": { mark: "AY", hue: 195 },
   "openai-codex": { mark: "CX", hue: 165 },
   ollama: { mark: "OL", hue: 28 },
   "opencode-zen": { mark: "ZN", hue: 280 },
@@ -271,6 +272,8 @@ export function formatContextWindow(tokens: number | null): string {
 const POOL_NAMES: Record<string, string> = {
   claude: "Claude",
   gemini: "Gemini",
+  "agy:claude": "AGY Claude",
+  "agy:gemini": "AGY Gemini",
   monthly: "Monthly",
   session: "Session",
   weekly: "Weekly",

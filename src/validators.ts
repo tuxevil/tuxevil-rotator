@@ -96,6 +96,10 @@ export function validateAccountConfig(value: unknown, path = "account"): Validat
 				if (cred.providerAccountId !== undefined && !isNonEmptyString(cred.providerAccountId)) {
 					errors.push(`${cpath}.providerAccountId must be a non-empty string when provided`);
 				}
+			} else if (cred.provider === "antigravity-agy") {
+				if (!isNonEmptyString(cred.refreshToken) && !isNonEmptyString(cred.providerAccountId)) {
+					errors.push(`${cpath}.refreshToken or providerAccountId must be a non-empty string`);
+				}
 			} else {
 				if (!isNonEmptyString(cred.refreshToken)) errors.push(`${cpath}.refreshToken must be a non-empty string`);
 				if (!isNonEmptyString(cred.projectId)) errors.push(`${cpath}.projectId must be a non-empty string`);
@@ -108,6 +112,10 @@ export function validateAccountConfig(value: unknown, path = "account"): Validat
 		} else if (provider === "openai-codex") {
 			if (!isNonEmptyString(value.codexRefreshToken ?? value.refreshToken)) {
 				errors.push(`${path}.codexRefreshToken or refreshToken must be a non-empty string`);
+			}
+		} else if (provider === "antigravity-agy") {
+			if (!isNonEmptyString(value.refreshToken)) {
+				errors.push(`${path}.refreshToken must be a non-empty string`);
 			}
 		} else {
 			if (!isNonEmptyString(value.refreshToken)) errors.push(`${path}.refreshToken must be a non-empty string`);

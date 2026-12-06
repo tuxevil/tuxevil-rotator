@@ -851,6 +851,7 @@ export interface StatusResponse {
   routingDiagnostics: Record<string, RoutingModelDiagnostics>;
   ollamaModels: string[];
   codexModels?: string[];
+  agyModels?: string[];
   // Present only when at least one account carries an ollama credential.
   modelTierAccess?: Record<string, ModelTierAccess>;
   predictions: Record<string, ExhaustionPrediction>;

@@ -8,6 +8,7 @@
 
 import type { ProviderAdapter } from "./adapter.js";
 import { googleAntigravityAdapter } from "./google-antigravity/index.js";
+import { antigravityAgyAdapter } from "./antigravity-agy/index.js";
 import { ollamaAdapter } from "./ollama/index.js";
 import { openaiCodexAdapter } from "./openai-codex/index.js";
 import { opencodeZenAdapter } from "./opencode-zen/index.js";
@@ -38,6 +39,7 @@ export {
 
 const PROVIDERS: Record<string, ProviderAdapter> = {
   "google-antigravity": googleAntigravityAdapter,
+  "antigravity-agy": antigravityAgyAdapter,
   ollama: ollamaAdapter,
   "openai-codex": openaiCodexAdapter,
   "opencode-zen": opencodeZenAdapter,
@@ -66,6 +68,7 @@ export function findProviderForModel(
   context?: {
     ollamaModels?: Set<string>;
     codexModels?: Set<string>;
+    agyModels?: Set<string>;
     providerId?: string;
   },
 ): ProviderAdapter | null {
@@ -77,7 +80,7 @@ export function findProviderForModel(
     }
   }
   // Check non-default explicit providers first to prevent Google fallback overlap
-  for (const adapter of [opencodeZenAdapter, openaiCodexAdapter, ollamaAdapter, googleAntigravityAdapter]) {
+  for (const adapter of [opencodeZenAdapter, openaiCodexAdapter, ollamaAdapter, antigravityAgyAdapter, googleAntigravityAdapter]) {
     if (adapter.ownsModel?.(model, context)) {
       return adapter;
     }

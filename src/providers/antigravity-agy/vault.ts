@@ -314,12 +314,13 @@ export class AgyAccountVault {
     if (!raw) {
       return { raw: null, live: { kind: "none" } };
     }
-    let decoded: Record<string, unknown> | null = null;
-    try {
-      decoded = decodeAgyCredential(raw);
-    } catch {
-      decoded = null;
-    }
+    const decoded = (() => {
+      try {
+        return decodeAgyCredential(raw);
+      } catch {
+        return null;
+      }
+    })();
     if (decoded && isLoggedOutMetadata(decoded)) {
       return { raw: null, live: { kind: "none" } };
     }
@@ -485,13 +486,14 @@ export class AgyAccountVault {
     if (!isRecord(parsed) || !isRecord(parsed.accounts)) {
       throw new Error(`Invalid cc-switch agy_accounts.json format at ${targetPath}`);
     }
+    const rawAccounts = parsed.accounts;
 
     return this.mutex.run(async () => {
       const store = await this.loadStore();
       const imported: AgyVaultAccountData[] = [];
       const skipped: string[] = [];
 
-      for (const [subKey, rawEntry] of Object.entries(parsed.accounts)) {
+      for (const [subKey, rawEntry] of Object.entries(rawAccounts)) {
         if (!isRecord(rawEntry) || !isRecord(rawEntry.credential)) {
           skipped.push(subKey);
           continue;

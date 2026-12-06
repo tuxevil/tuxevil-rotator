@@ -1,0 +1,683 @@
+import { describe, it, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import * as http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+
+import {
+  ANTIGRAVITY_AGY_PROVIDER_ID,
+  emailAccountId,
+  identifyAgyCredential,
+  isLoggedOutMetadata,
+  parseIdTokenClaims,
+} from "../src/providers/antigravity-agy/identity.js";
+import {
+  DESKTOP_CREDENTIAL_SCOPE_FILENAME,
+  GO_KEYRING_PREFIX,
+  clearDesktopUserScopeIn,
+  decodeAgyCredential,
+  encodeAgyCredential,
+  readIsolatedTokenFile,
+  syncFallbackTokenFile,
+  writeIsolatedTokenFile,
+  type AgyLoginStore,
+} from "../src/providers/antigravity-agy/keychain.js";
+import {
+  UNRECOGNIZED_KEY,
+  forgetStashedLogin,
+  getStashedRaw,
+  putStashedLogin,
+} from "../src/providers/antigravity-agy/stash.js";
+import { AgyAccountVault } from "../src/providers/antigravity-agy/vault.js";
+import {
+  parseAuthorizationUrl,
+  validateLoginResponse,
+} from "../src/providers/antigravity-agy/acp-login.js";
+import {
+  LS_API_SERVER_URL,
+  LS_CLOUD_CODE_ENDPOINT,
+  PORT_PATTERN,
+  buildBaseLsArgs,
+} from "../src/providers/antigravity-agy/ls-manager.js";
+import {
+  AgyRpcError,
+  callServerStreamRpc,
+  callUnaryRpc,
+  encodeConnectEnvelope,
+} from "../src/providers/antigravity-agy/ls-client.js";
+import {
+  buildGetModelResponseRequest,
+  createGeminiSseResponseFromStream,
+  createGeminiSseResponseFromUnary,
+} from "../src/providers/antigravity-agy/translator.js";
+import {
+  parseAgyUsageCliOutput,
+  parseRetrieveUserQuotaSummary,
+} from "../src/providers/antigravity-agy/quota.js";
+import {
+  AGY_QUOTA_POOL_CLAUDE,
+  AGY_QUOTA_POOL_GEMINI,
+  agyModelCatalog,
+  extractModelsFromGetAvailableModelsResponse,
+  parseAgyCliModelsOutput,
+} from "../src/providers/antigravity-agy/catalog.js";
+import { antigravityAgyAdapter } from "../src/providers/antigravity-agy/index.js";
+import { createGoogleStreamAccumulator } from "../src/providers/google-antigravity/forward.js";
+import { getProviderAdapter, isKnownProvider } from "../src/providers/registry.js";
+import { validateAccountConfig } from "../src/validators.js";
+import { normalizeAccountConfig } from "../src/config-normalize.js";
+import { resolveModelRoute, type ModelCatalogSource } from "../src/model-catalog.js";
+import type { Config } from "../src/types.js";
+
+function fakeIdToken(claims: Record<string, unknown>): string {
+  const payload = Buffer.from(JSON.stringify(claims), "utf8")
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+  return `e30.${payload}.sig`;
+}
+
+class MemoryLoginStore implements AgyLoginStore {
+  raw: string | null = null;
+  fallbackSynced: Array<Record<string, unknown>> = [];
+  failNextReadback = false;
+
+  async read(): Promise<string | null> {
+    if (this.failNextReadback) {
+      this.failNextReadback = false;
+      return null;
+    }
+    return this.raw;
+  }
+
+  async write(value: string): Promise<void> {
+    this.raw = value;
+  }
+
+  async delete(): Promise<void> {
+    this.raw = null;
+  }
+
+  async writeCredential(credential: Record<string, unknown>): Promise<void> {
+    this.raw = encodeAgyCredential(credential, "darwin");
+  }
+
+  async syncFallback(credential: Record<string, unknown>): Promise<void> {
+    this.fallbackSynced.push(credential);
+  }
+}
+
+describe("antigravity-agy provider", () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(join(tmpdir(), "agy-provider-test-"));
+    agyModelCatalog.clearForTest();
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  describe("identity & keychain", () => {
+    it("decodes JWT id_token claims and identifies agy 1.5 email-only credentials", () => {
+      const token = fakeIdToken({ sub: "sub-123", email: "Alice@Example.com", name: "Alice" });
+      assert.deepEqual(parseIdTokenClaims(token), {
+        sub: "sub-123",
+        email: "Alice@Example.com",
+        name: "Alice",
+      });
+      assert.equal(parseIdTokenClaims(fakeIdToken({ email: "no-sub@example.com" })), null);
+      assert.equal(emailAccountId(" Alice@Example.COM "), "email:alice@example.com");
+
+      assert.equal(isLoggedOutMetadata({ writer_id: "agy", auth_method: "consumer" }), true);
+      assert.equal(isLoggedOutMetadata({ token: {} }), true);
+      assert.equal(
+        isLoggedOutMetadata({ token: { refresh_token: "rt-1" } }),
+        false,
+      );
+
+      const store = {
+        accounts: {
+          "sub-1": {
+            sub: "sub-1",
+            email: "bob@example.com",
+            credential: { token: { refresh_token: "rt-bob" } },
+          },
+        },
+        dismissed: [] as string[],
+        dismissed_emails: {} as Record<string, string>,
+      };
+
+      // Matches stored account by refresh_token even when agy 1.5 omits id_token
+      assert.equal(
+        identifyAgyCredential(store, {
+          token: { refresh_token: "rt-bob" },
+          id_token_email: "BOB@example.com",
+        })?.sub,
+        "sub-1",
+      );
+
+      // Falls back to email:<lowercase> for unknown agy 1.5 credentials
+      assert.deepEqual(
+        identifyAgyCredential(store, {
+          token: { refresh_token: "rt-new" },
+          id_token_email: "Carol@Example.com",
+        }),
+        { sub: "email:carol@example.com", email: "Carol@Example.com" },
+      );
+    });
+
+    it("encodes and decodes go-keyring base64 and slims oversized Windows credentials", () => {
+      const cred = {
+        token: { access_token: "at", refresh_token: "rt" },
+        auth_method: "consumer",
+        id_token: fakeIdToken({ sub: "1", email: "a@example.com", pad: "x".repeat(3000) }),
+      };
+
+      const macEncoded = encodeAgyCredential(cred, "darwin");
+      assert.ok(macEncoded.startsWith(GO_KEYRING_PREFIX));
+      assert.deepEqual(decodeAgyCredential(macEncoded), cred);
+
+      const winEncoded = encodeAgyCredential(cred, "win32");
+      assert.ok(!winEncoded.startsWith(GO_KEYRING_PREFIX));
+      assert.ok(Buffer.byteLength(winEncoded, "utf8") <= 2560);
+      const slim = decodeAgyCredential(winEncoded);
+      assert.equal(slim.id_token, undefined);
+      assert.equal(slim.id_token_email, "a@example.com");
+    });
+
+    it("syncs fallback file only when it already exists, clears desktop scope, and writes isolated token", async () => {
+      const fallbackPath = join(tmpDir, "jetski-standalone-oauth-token");
+      await syncFallbackTokenFile(fallbackPath, { token: { refresh_token: "rt-1" } });
+      assert.equal(existsSync(fallbackPath), false);
+
+      await writeFile(fallbackPath, "{}", "utf8");
+      await syncFallbackTokenFile(fallbackPath, { token: { refresh_token: "rt-2" } });
+      const synced = JSON.parse(await readFile(fallbackPath, "utf8")) as { token: { refresh_token: string } };
+      assert.equal(synced.token.refresh_token, "rt-2");
+
+      const desktopDir = join(tmpDir, "desktop");
+      await writeFile(join(tmpDir, DESKTOP_CREDENTIAL_SCOPE_FILENAME), "scope", "utf8");
+      await clearDesktopUserScopeIn(tmpDir);
+      assert.equal(existsSync(join(tmpDir, DESKTOP_CREDENTIAL_SCOPE_FILENAME)), false);
+      await clearDesktopUserScopeIn(desktopDir); // ENOENT is a no-op
+
+      const profileDir = join(tmpDir, "profile-1");
+      await writeIsolatedTokenFile(profileDir, { token: { refresh_token: "rt-iso" } });
+      const loaded = await readIsolatedTokenFile(profileDir);
+      assert.deepEqual(loaded, { token: { refresh_token: "rt-iso" } });
+    });
+  });
+
+  describe("stash & vault", () => {
+    it("stashes logins fail-closed and reads legacy single-entry format", async () => {
+      const stashPath = join(tmpDir, "agy-login-stash.json");
+      await putStashedLogin(stashPath, "sub-1", "raw-1");
+      assert.equal(await getStashedRaw(stashPath, "sub-1"), "raw-1");
+      await forgetStashedLogin(stashPath, "sub-1");
+      assert.equal(await getStashedRaw(stashPath, "sub-1"), null);
+
+      await writeFile(stashPath, JSON.stringify({ raw: "legacy-raw", saved_at: 123 }), "utf8");
+      assert.equal(await getStashedRaw(stashPath, UNRECOGNIZED_KEY), "legacy-raw");
+
+      await writeFile(stashPath, "{corrupt json", "utf8");
+      await assert.rejects(() => putStashedLogin(stashPath, "sub-2", "raw-2"), /cannot be parsed/);
+    });
+
+    it("imports keychain, imports cc-switch store, stashes unmanaged login, and switches safely", async () => {
+      const store = new MemoryLoginStore();
+      const desktopDir = join(tmpDir, "desktop");
+      const vault = new AgyAccountVault({
+        dataDir: tmpDir,
+        loginStore: store,
+        desktopUserDataDir: desktopDir,
+      });
+
+      const credA = {
+        token: { access_token: "at-a", refresh_token: "rt-a" },
+        id_token: fakeIdToken({ sub: "sub-a", email: "a@example.com", name: "User A" }),
+      };
+      store.raw = encodeAgyCredential(credA, "darwin");
+
+      const importedA = await vault.importCurrent();
+      assert.equal(importedA.sub, "sub-a");
+      assert.equal(importedA.email, "a@example.com");
+
+      // Import second account from cc-switch agy_accounts.json
+      const ccSwitchPath = join(tmpDir, "cc-switch-agy.json");
+      const credB = {
+        token: { access_token: "at-b", refresh_token: "rt-b" },
+        id_token_email: "b@example.com",
+      };
+      await writeFile(
+        ccSwitchPath,
+        JSON.stringify({
+          version: 1,
+          accounts: {
+            "sub-b": {
+              sub: "sub-b",
+              email: "b@example.com",
+              credential: credB,
+              authenticated_at: 1700000000,
+              requires_reauth: false,
+            },
+            bad: { sub: "bad", credential: {} },
+          },
+        }),
+        "utf8",
+      );
+
+      const importedCc = await vault.importFromCcSwitch(ccSwitchPath);
+      assert.equal(importedCc.imported.length, 1);
+      assert.deepEqual(importedCc.skipped, ["bad"]);
+
+      // Simulate an unmanaged login sitting in keychain before switch
+      const unmanagedCred = {
+        token: { refresh_token: "rt-unmanaged" },
+        id_token_email: "unmanaged@example.com",
+      };
+      const unmanagedRaw = encodeAgyCredential(unmanagedCred, "darwin");
+      store.raw = unmanagedRaw;
+
+      await writeFile(join(desktopDir, DESKTOP_CREDENTIAL_SCOPE_FILENAME), "cached-scope", "utf8").catch(
+        async () => {
+          const { mkdir } = await import("node:fs/promises");
+          await mkdir(desktopDir, { recursive: true });
+          await writeFile(join(desktopDir, DESKTOP_CREDENTIAL_SCOPE_FILENAME), "cached-scope", "utf8");
+        },
+      );
+
+      const switched = await vault.switchKeychainTo("sub-b");
+      assert.equal(switched.sub, "sub-b");
+      assert.deepEqual(decodeAgyCredential(store.raw!), credB);
+      assert.equal(store.fallbackSynced.length, 1);
+      assert.equal(existsSync(join(desktopDir, DESKTOP_CREDENTIAL_SCOPE_FILENAME)), false);
+      assert.equal(
+        await getStashedRaw(vault.getStashPath(), "email:unmanaged@example.com"),
+        unmanagedRaw,
+      );
+
+      const isolated = await vault.prepareIsolatedGeminiDir("sub-a");
+      const isoRead = await readIsolatedTokenFile(isolated.geminiDir);
+      assert.deepEqual(isoRead, credA);
+    });
+  });
+
+  describe("acp login validation", () => {
+    it("strictly validates authorization URLs and pasted codes/callbacks", () => {
+      const validUrl =
+        "https://accounts.google.com/o/oauth2/auth?client_id=abc&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=xyz123";
+      const parsed = parseAuthorizationUrl(validUrl);
+      assert.ok(parsed);
+      assert.equal(parsed.state, "xyz123");
+
+      assert.equal(parseAuthorizationUrl("https://evil.example/o/oauth2/auth?state=x&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code"), null);
+      assert.equal(parseAuthorizationUrl("https://accounts.google.com/o/oauth2/auth?state=x&redirect_uri=http://localhost&response_type=code"), null);
+
+      assert.equal(validateLoginResponse(parsed, "4/0AeanS0-code_123"), "4/0AeanS0-code_123");
+      assert.equal(
+        validateLoginResponse(
+          parsed,
+          "https://antigravity.google/oauth-callback?state=xyz123&code=my-auth-code",
+        ),
+        "https://antigravity.google/oauth-callback?state=xyz123&code=my-auth-code",
+      );
+      assert.equal(
+        validateLoginResponse(
+          parsed,
+          "https://antigravity.google/oauth-callback?state=WRONG&code=my-auth-code",
+        ),
+        null,
+      );
+      assert.equal(validateLoginResponse(parsed, "bad code with spaces"), null);
+    });
+  });
+
+  describe("language_server args & Connect-RPC client", () => {
+    it("builds Antigravity.app-identical baseLsArgs and parses PORT_PATTERN", () => {
+      const args = buildBaseLsArgs({
+        ideVersion: "2.38.0",
+        httpsServerPort: 0,
+        appDataDir: "antigravity",
+        geminiDir: "/tmp/agy-1",
+      });
+      assert.deepEqual(args, [
+        "--standalone",
+        "--override_ide_name",
+        "antigravity",
+        "--subclient_type",
+        "hub",
+        "--override_ide_version",
+        "2.38.0",
+        "--override_user_agent_name",
+        "antigravity",
+        "--https_server_port",
+        "0",
+        "--app_data_dir",
+        "antigravity",
+        "--api_server_url",
+        LS_API_SERVER_URL,
+        "--cloud_code_endpoint",
+        LS_CLOUD_CODE_ENDPOINT,
+        "--gemini_dir",
+        "/tmp/agy-1",
+      ]);
+
+      const match = PORT_PATTERN.exec("listening on loopback port at 54321 for HTTPS");
+      assert.equal(match?.[1], "54321");
+    });
+
+    it("performs unary Connect-RPC and gzipped server-streaming envelopes over loopback", async () => {
+      const { privateKey: _priv, publicKey: _pub } = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+      });
+      // Use loopback HTTP server to exercise framing, CSRF header, and error mapping
+      const server = http.createServer((req, res) => {
+        const csrf = req.headers["x-codeium-csrf-token"];
+        if (csrf !== "test-csrf") {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(JSON.stringify({ code: "permission_denied", message: "bad csrf" }));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          if (req.url?.endsWith("/GetAuthStatus")) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ authResult: { hasValidAuth: true, projectId: "p-1" } }));
+            return;
+          }
+          if (req.url?.endsWith("/RetrieveUserQuotaSummary")) {
+            res.writeHead(429, { "content-type": "application/json" });
+            res.end(JSON.stringify({ code: "resource_exhausted", message: "quota exceeded" }));
+            return;
+          }
+          if (req.url?.endsWith("/StreamModelResponse")) {
+            const reqBuf = Buffer.concat(chunks);
+            assert.equal(reqBuf.readUInt8(0), 0x00);
+            const reqJson = JSON.parse(reqBuf.subarray(5, 5 + reqBuf.readUInt32BE(1)).toString("utf8")) as {
+              model: string;
+            };
+            assert.equal(reqJson.model, "MODEL_TEST");
+
+            const frame1 = encodeConnectEnvelope({ deltaThinking: "hmm " });
+            const gzPayload = gzipSync(Buffer.from(JSON.stringify({ deltaText: "hello", stopReason: "STOP_REASON_INCOMPLETE" }), "utf8"));
+            const frame2 = Buffer.allocUnsafe(5 + gzPayload.length);
+            frame2.writeUInt8(0x01, 0);
+            frame2.writeUInt32BE(gzPayload.length, 1);
+            gzPayload.copy(frame2, 5);
+
+            const endPayload = Buffer.from("{}", "utf8");
+            const endFrame = Buffer.allocUnsafe(5 + endPayload.length);
+            endFrame.writeUInt8(0x02, 0);
+            endFrame.writeUInt32BE(endPayload.length, 1);
+            endPayload.copy(endFrame, 5);
+
+            res.writeHead(200, { "content-type": "application/connect+json" });
+            res.end(Buffer.concat([frame1, frame2, endFrame]));
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const addr = server.address() as { port: number };
+      const handle = { baseUrl: `http://127.0.0.1:${addr.port}`, csrfToken: "test-csrf" };
+
+      try {
+        const auth = await callUnaryRpc<unknown, { authResult: { hasValidAuth: boolean } }>(
+          handle,
+          "GetAuthStatus",
+          {},
+        );
+        assert.equal(auth.authResult.hasValidAuth, true);
+
+        await assert.rejects(
+          () => callUnaryRpc(handle, "RetrieveUserQuotaSummary", {}),
+          (err: unknown) => err instanceof AgyRpcError && err.httpStatus === 429,
+        );
+
+        const frames: Array<{ deltaThinking?: string; deltaText?: string }> = [];
+        for await (const f of callServerStreamRpc<unknown, { deltaThinking?: string; deltaText?: string }>(
+          handle,
+          "StreamModelResponse",
+          { model: "MODEL_TEST" },
+        )) {
+          frames.push(f);
+        }
+        assert.deepEqual(frames, [
+          { deltaThinking: "hmm " },
+          { deltaText: "hello", stopReason: "STOP_REASON_INCOMPLETE" },
+        ]);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+  });
+
+  describe("translator, quota, catalog & routing", () => {
+    it("routes tool-bearing requests to GetModelResponse and streams plain requests via StreamModelResponse", async () => {
+      const plain = buildGetModelResponseRequest(
+        {
+          project: "",
+          model: "gemini-4-hydrogen-high",
+          request: {
+            systemInstruction: { parts: [{ text: "Be concise" }] },
+            contents: [{ role: "user", parts: [{ text: "Hi" }] }],
+          },
+        },
+        "MODEL_GEMINI_4",
+      );
+      assert.equal(plain.canStream, true);
+      assert.equal(plain.request.systemPrompt, "Be concise");
+      assert.equal(plain.request.thinkingLevel, "GET_MODEL_RESPONSE_THINKING_LEVEL_HIGH");
+
+      const withTools = buildGetModelResponseRequest(
+        {
+          project: "",
+          model: "claude-sonnet-5-5-medium",
+          request: {
+            contents: [
+              { role: "user", parts: [{ text: "Read foo" }] },
+              {
+                role: "model",
+                parts: [{ functionCall: { id: "c1", name: "read_file", args: { path: "foo" } } }],
+              },
+              {
+                role: "user",
+                parts: [{ functionResponse: { id: "c1", name: "read_file", response: { ok: true } } }],
+              },
+            ],
+            tools: [
+              {
+                functionDeclarations: [
+                  { name: "read_file", description: "Reads file", parameters: { type: "object" } },
+                ],
+              },
+            ],
+            toolConfig: { functionCallingConfig: { mode: "AUTO" } },
+          },
+        },
+        "MODEL_CLAUDE_5_5",
+      );
+      assert.equal(withTools.canStream, false);
+      assert.equal(withTools.request.messages?.length, 3);
+      assert.equal(withTools.request.messages?.[2]?.role, "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL");
+      assert.equal(withTools.request.tools?.[0]?.name, "read_file");
+
+      const sseRes = createGeminiSseResponseFromUnary(
+        {
+          thinking: "thought...",
+          thinkingSignature: "sig-1",
+          response: "Done!",
+          toolCalls: [{ id: "c2", name: "ls", argumentsJson: '{"dir":"."}' }],
+          stopReason: "STOP_REASON_FUNCTION_CALL",
+          usage: { inputTokens: 12, outputTokens: 8, thinkingOutputTokens: 3, cacheReadTokens: 4 },
+        },
+        "claude-sonnet-5-5-medium",
+      );
+      const sseText = await sseRes.text();
+      const acc = createGoogleStreamAccumulator();
+      const usage = acc.append(sseText);
+      acc.final();
+      assert.equal(acc.getText(), "Done!");
+      assert.deepEqual(usage, { inputTokens: 12, outputTokens: 8, cachedTokens: 4 });
+
+      const streamRes = createGeminiSseResponseFromStream(
+        (async function* () {
+          yield { deltaThinking: "plan " };
+          yield { deltaText: "hello ", stopReason: "STOP_REASON_UNSPECIFIED" };
+          yield { deltaText: "world", stopReason: "STOP_REASON_INCOMPLETE" };
+        })(),
+        "gemini-4-hydrogen-high",
+      );
+      const streamText = await streamRes.text();
+      const acc2 = createGoogleStreamAccumulator();
+      acc2.append(streamText);
+      acc2.final();
+      assert.equal(acc2.getText(), "hello world");
+    });
+
+    it("parses RetrieveUserQuotaSummary and agy usage JSON into agy:gemini and agy:claude pools", () => {
+      const summaryRows = parseRetrieveUserQuotaSummary(
+        {
+          response: {
+            groups: [
+              {
+                displayName: "Gemini Models",
+                buckets: [
+                  { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.8, resetTime: "2026-12-06T00:00:00Z" },
+                  { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0.9, resetTime: "2026-12-12T00:00:00Z" },
+                ],
+              },
+              {
+                displayName: "Claude and GPT models",
+                buckets: [
+                  { bucketId: "3p-5h", window: "5h", remainingFraction: 0.25, resetTime: "2026-12-06T00:00:00Z" },
+                ],
+              },
+            ],
+          },
+        },
+        Date.parse("2026-12-05T22:00:00Z"),
+      );
+      assert.equal(summaryRows.length, 2);
+      const gem = summaryRows.find((r) => r.modelKey === AGY_QUOTA_POOL_GEMINI);
+      const claude = summaryRows.find((r) => r.modelKey === AGY_QUOTA_POOL_CLAUDE);
+      assert.equal(gem?.providerId, ANTIGRAVITY_AGY_PROVIDER_ID);
+      assert.equal(gem?.percentRemaining, 80);
+      assert.equal(gem?.windows?.length, 2);
+      assert.equal(claude?.percentRemaining, 25);
+
+      const cliUsage = parseAgyUsageCliOutput(
+        JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    { id: "gemini-5h", window: "5h", remaining_fraction: 0.5, reset_time: "2026-12-06T00:00:00Z" },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+      );
+      assert.equal(cliUsage.length, 1);
+      assert.equal(cliUsage[0]?.modelKey, AGY_QUOTA_POOL_GEMINI);
+      assert.equal(cliUsage[0]?.percentRemaining, 50);
+    });
+
+    it("registers antigravity-agy adapter, parses agy models output, validates config, and routes discovered models", () => {
+      assert.equal(isKnownProvider(ANTIGRAVITY_AGY_PROVIDER_ID), true);
+      assert.equal(getProviderAdapter(ANTIGRAVITY_AGY_PROVIDER_ID), antigravityAgyAdapter);
+
+      const parsed = parseAgyCliModelsOutput(
+        "gemini-4-neon-high             Gemini 4 Neon (High)\nclaude-sonnet-5-5-medium       Claude Sonnet 5.5 (Medium)\n",
+      );
+      assert.equal(parsed.length, 2);
+      agyModelCatalog.updateModels(parsed);
+      assert.equal(antigravityAgyAdapter.getPoolKey?.("claude-sonnet-5-5-medium"), AGY_QUOTA_POOL_CLAUDE);
+      assert.equal(antigravityAgyAdapter.getPoolKey?.("gemini-4-neon-high"), AGY_QUOTA_POOL_GEMINI);
+
+      const account = {
+        email: "agy-user@example.com",
+        provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+        credentials: [
+          {
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            providerAccountId: "sub-agy-1",
+            refreshToken: "rt-agy-1",
+          },
+        ],
+      };
+      assert.equal(validateAccountConfig(account).ok, true);
+
+      const flatNormalized = normalizeAccountConfig({
+        email: "flat@example.com",
+        provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+        refreshToken: "rt-flat",
+      });
+      assert.equal(flatNormalized.credentials?.[0]?.provider, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+      const catalogSource: ModelCatalogSource = {
+        getConfig: () => ({ accounts: [] } as unknown as Config),
+        getAgyModels: () => ["gemini-4-neon-high", "claude-sonnet-5-5-medium"],
+        hasActiveProvider: (id) => id === ANTIGRAVITY_AGY_PROVIDER_ID,
+      };
+      assert.deepEqual(resolveModelRoute(catalogSource, "gemini-4-neon-high"), {
+        kind: "provider",
+        providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+        modelId: "gemini-4-neon-high",
+      });
+    });
+
+    it("extracts GetAvailableModels entries into agyModelCatalog with enum, contextWindow, supportsImages, and quota pools", () => {
+      const entries = extractModelsFromGetAvailableModelsResponse({
+        response: {
+          models: {
+            "gemini-4-neon-high": {
+              displayName: "Gemini 4 Neon (High)",
+              model: "MODEL_GOOGLE_GEMINI_4_NEON_HIGH",
+              supportsImages: true,
+              maxTokens: 1_048_576,
+            },
+            "claude-sonnet-5-5-medium": {
+              displayName: "Claude Sonnet 5.5 (Medium)",
+              model: 1024,
+              supportsImages: true,
+              maxTokens: 200_000,
+            },
+          },
+        },
+      });
+      assert.equal(entries.length, 2);
+      const gemini = entries.find((e) => e.id === "gemini-4-neon-high");
+      const claude = entries.find((e) => e.id === "claude-sonnet-5-5-medium");
+      assert.equal(gemini?.modelEnum, "MODEL_GOOGLE_GEMINI_4_NEON_HIGH");
+      assert.equal(gemini?.displayName, "Gemini 4 Neon (High)");
+      assert.equal(gemini?.contextWindow, 1_048_576);
+      assert.equal(gemini?.supportsImages, true);
+      assert.equal(gemini?.quotaPool, AGY_QUOTA_POOL_GEMINI);
+
+      assert.equal(claude?.modelEnum, 1024);
+      assert.equal(claude?.contextWindow, 200_000);
+      assert.equal(claude?.quotaPool, AGY_QUOTA_POOL_CLAUDE);
+
+      agyModelCatalog.updateModels(entries);
+      assert.equal(agyModelCatalog.resolveModelEnum("gemini-4-neon-high"), "MODEL_GOOGLE_GEMINI_4_NEON_HIGH");
+      assert.equal(agyModelCatalog.resolveModelEnum("claude-sonnet-5-5-medium"), 1024);
+    });
+  });
+});

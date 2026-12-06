@@ -49,7 +49,7 @@ describe("model routing", () => {
   it("keeps the historical order by default and follows providerOrder when set", () => {
     // Ollama lists an id OpenCode Zen also lists.
     const shared = { ollama: ["big-pickle"] };
-    assert.deepEqual([...DEFAULT_PROVIDER_ORDER], ["opencode-zen", "openai-codex", "ollama", "google-antigravity"]);
+    assert.deepEqual([...DEFAULT_PROVIDER_ORDER], ["opencode-zen", "openai-codex", "ollama", "antigravity-agy", "google-antigravity"]);
     assert.equal((resolveModelRoute(source({}, shared), "big-pickle") as { providerId: string }).providerId, "opencode-zen");
     const reordered = source({ providerOrder: ["ollama"] }, shared);
     assert.equal((resolveModelRoute(reordered, "big-pickle") as { providerId: string }).providerId, "ollama");
@@ -149,6 +149,7 @@ describe("model settings", () => {
       "ollama",
       "opencode-zen",
       "openai-codex",
+      "antigravity-agy",
       "google-antigravity",
     ]);
   });

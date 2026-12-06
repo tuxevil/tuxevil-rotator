@@ -1,0 +1,581 @@
+// Process lifecycle manager for Antigravity.app's `language_server`.
+// Replicates Antigravity.app's exact invocation (dist/languageServer.js + dist/lsDefaults.js):
+// - Spawns `language_server` with --standalone, --override_ide_name antigravity,
+//   --subclient_type hub, --override_user_agent_name antigravity, --https_server_port 0,
+//   --app_data_dir, --api_server_url, --cloud_code_endpoint, --gemini_dir
+// - Passes ANTIGRAVITY_SERVER_CSRF_TOKEN via child env (never argv) and closes stdin immediately
+// - Parses stdout/stderr for /listening on \w+ port at (\d+) for HTTP(S)?\b/i
+// - Supports both isolated per-account `--gemini_dir` file storage (default, concurrent)
+//   and serialized OS keychain switching (`ANTIGRAVITY_AGY_AUTH_MODE=keychain`)
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
+import { rotatorEnv } from "../../env.js";
+import { logger } from "../../logger.js";
+import type { AccountConfig, AccountRuntime } from "../../types.js";
+import {
+  KEYCHAIN_ACCOUNT,
+  KEYCHAIN_SERVICE,
+  SystemKeychainStore,
+  decodeAgyCredential,
+  readIsolatedTokenFile,
+} from "./keychain.js";
+import { type LsConnectionHandle } from "./ls-client.js";
+import { getAgyAccountVault, type AgyAccountVault, type AgyVaultAccountData } from "./vault.js";
+
+const lsLogger = logger.child("provider/antigravity-agy/ls");
+
+export const LS_API_SERVER_URL = "https://generativelanguage.googleapis.com";
+export const LS_CLOUD_CODE_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
+export const PORT_PATTERN = /listening on \w+ port at (\d+) for HTTP(S)?\b/i;
+
+const LS_STARTUP_TIMEOUT_MS = 60_000;
+const LS_IDLE_TTL_MS = 10 * 60_000;
+const DEFAULT_MAX_WORKERS = 4;
+
+export type AgyAuthMode = "file" | "keychain";
+
+export function resolveAgyAuthMode(): AgyAuthMode {
+  const raw = (rotatorEnv("AGY_AUTH_MODE") || process.env.ANTIGRAVITY_AGY_AUTH_MODE || "")
+    .trim()
+    .toLowerCase();
+  if (raw === "keychain") return "keychain";
+  return "file";
+}
+
+export function resolveLanguageServerBinary(): string | null {
+  const override =
+    rotatorEnv("AGY_LS_BIN") || process.env.ANTIGRAVITY_AGY_LS_BIN?.trim();
+  if (override && existsSync(override)) return override;
+
+  const home = homedir();
+  const candidates =
+    process.platform === "darwin"
+      ? [
+          "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+          join(home, "Applications/Antigravity.app/Contents/Resources/bin/language_server"),
+        ]
+      : process.platform === "win32"
+        ? [
+            join(
+              process.env.LOCALAPPDATA || join(home, "AppData", "Local"),
+              "Programs",
+              "Antigravity",
+              "resources",
+              "bin",
+              "language_server.exe",
+            ),
+          ]
+        : [
+            "/usr/share/antigravity/resources/bin/language_server",
+            "/opt/Antigravity/resources/bin/language_server",
+            join(home, ".local/share/antigravity/resources/bin/language_server"),
+          ];
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function detectAntigravityAppVersion(lsBinaryPath?: string): string {
+  if (process.platform === "darwin") {
+    const plistPath = lsBinaryPath
+      ? join(lsBinaryPath, "..", "..", "..", "Info.plist")
+      : "/Applications/Antigravity.app/Contents/Info.plist";
+    if (existsSync(plistPath)) {
+      try {
+        const xml = readFileSync(plistPath, "utf8");
+        const match = xml.match(
+          /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/,
+        );
+        if (match?.[1]?.trim()) return match[1].trim();
+      } catch {
+        // fall back
+      }
+    }
+  }
+  return rotatorEnv("ANTIGRAVITY_VERSION") || "2.38.0";
+}
+
+export function buildBaseLsArgs(opts: {
+  ideVersion: string;
+  httpsServerPort: number;
+  appDataDir: string;
+  geminiDir?: string;
+}): string[] {
+  return [
+    "--standalone",
+    "--override_ide_name",
+    "antigravity",
+    "--subclient_type",
+    "hub",
+    "--override_ide_version",
+    opts.ideVersion,
+    "--override_user_agent_name",
+    "antigravity",
+    "--https_server_port",
+    String(opts.httpsServerPort),
+    "--app_data_dir",
+    opts.appDataDir,
+    "--api_server_url",
+    LS_API_SERVER_URL,
+    "--cloud_code_endpoint",
+    LS_CLOUD_CODE_ENDPOINT,
+    ...(opts.geminiDir ? ["--gemini_dir", opts.geminiDir] : []),
+  ];
+}
+
+export interface ManagedLsHandle extends LsConnectionHandle {
+  accountId: string;
+  port: number;
+  pid: number | undefined;
+  geminiDir: string | null;
+  mode: AgyAuthMode;
+  lastUsedAt: number;
+  exited: boolean;
+  exitPromise: Promise<void>;
+  kill(): Promise<void>;
+}
+
+function buildLsChildEnv(opts: {
+  csrfToken: string;
+  forceFileStorage: boolean;
+}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.GEMINI_API_KEY;
+  delete env.GOOGLE_GEMINI_BASE_URL;
+  delete env.AGY_LLM_GATEWAY_URL;
+  delete env.AGY_LLM_GATEWAY_API_KEY;
+  delete env.AGY_LLM_GATEWAY_HEADERS;
+  delete env.AGY_LLM_GATEWAY_WIRE_PROTOCOL;
+  delete env.AGY_LLM_GATEWAY_MODELS;
+  delete env.AGY_LLM_GATEWAY_EXTRA_MODELS;
+  delete env.AGY_LLM_GATEWAY_CA_CERT;
+  delete env.AGY_LLM_GATEWAY_PROXY_URL;
+  delete env.AGY_BROWSER_ACTIVE_PORT_FILE;
+  delete env.AGY_BROWSER_WS_URL;
+
+  env.ANTIGRAVITY_SERVER_CSRF_TOKEN = opts.csrfToken;
+  env.AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP = "1";
+  if (opts.forceFileStorage) {
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+  } else {
+    delete env.SSH_CONNECTION;
+    delete env.SSH_CLIENT;
+    delete env.SSH_TTY;
+    delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+  }
+  return env;
+}
+
+export async function spawnLanguageServerProcess(opts: {
+  binaryPath: string;
+  accountId: string;
+  geminiDir?: string;
+  forceFileStorage: boolean;
+  ideVersion?: string;
+  appDataDir?: string;
+  startupTimeoutMs?: number;
+}): Promise<ManagedLsHandle> {
+  const csrfToken = randomUUID();
+  const ideVersion = opts.ideVersion ?? detectAntigravityAppVersion(opts.binaryPath);
+  const args = buildBaseLsArgs({
+    ideVersion,
+    httpsServerPort: 0,
+    appDataDir: opts.appDataDir ?? "antigravity",
+    geminiDir: opts.geminiDir,
+  });
+  const env = buildLsChildEnv({
+    csrfToken,
+    forceFileStorage: opts.forceFileStorage,
+  });
+
+  const child: ChildProcess = spawn(opts.binaryPath, args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    env,
+  });
+
+  // Close stdin immediately (Antigravity.app desktop local mode)
+  child.stdin?.on("error", () => undefined);
+  child.stdin?.end();
+
+  let exited = false;
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+
+  const exitPromise = new Promise<void>((resolve) => {
+    child.once("exit", (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+      resolve();
+    });
+  });
+
+  const combined = new PassThrough();
+  child.stdout?.pipe(combined, { end: false });
+  child.stderr?.pipe(combined, { end: false });
+
+  const stderrTail: string[] = [];
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    const text = chunk.toString();
+    stderrTail.push(text);
+    if (stderrTail.length > 20) stderrTail.shift();
+  });
+
+  const startupTimeoutMs = opts.startupTimeoutMs ?? LS_STARTUP_TIMEOUT_MS;
+  const port = await new Promise<number>((resolve, reject) => {
+    let settled = false;
+    const rl = createInterface({ input: combined, crlfDelay: Infinity });
+
+    const finish = (err: Error | null, boundPort?: number): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rl.close();
+      combined.destroy();
+      child.stdout?.resume();
+      child.stderr?.resume();
+      if (err) {
+        if (!exited) {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+        }
+        reject(err);
+      } else {
+        resolve(boundPort!);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finish(
+        new Error(
+          `Timed out waiting for Antigravity language_server port after ${startupTimeoutMs}ms`,
+        ),
+      );
+    }, startupTimeoutMs);
+    timer.unref?.();
+
+    child.once("error", (err) => finish(err));
+    child.once("exit", () => {
+      finish(
+        new Error(
+          `Antigravity language_server exited before listening (code=${String(exitCode)}, signal=${String(exitSignal)}): ${stderrTail.join("").slice(-400)}`,
+        ),
+      );
+    });
+
+    rl.on("line", (line) => {
+      const m = PORT_PATTERN.exec(line);
+      if (m) {
+        const parsedPort = Number.parseInt(m[1], 10);
+        if (Number.isFinite(parsedPort) && parsedPort > 0) {
+          finish(null, parsedPort);
+        }
+      }
+    });
+  });
+
+  let killPromise: Promise<void> | null = null;
+  const kill = async (): Promise<void> => {
+    if (killPromise) return killPromise;
+    killPromise = (async () => {
+      if (exited || child.exitCode !== null || child.signalCode !== null) {
+        exited = true;
+        return;
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        return;
+      }
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(() => {
+            if (!exited && child.pid) {
+              try {
+                process.kill(child.pid, "SIGKILL");
+              } catch {
+                // ignore
+              }
+            }
+            resolve();
+          }, 5000);
+          t.unref?.();
+        }),
+      ]);
+    })();
+    return killPromise;
+  };
+
+  return {
+    accountId: opts.accountId,
+    port,
+    baseUrl: `https://127.0.0.1:${port}`,
+    csrfToken,
+    pid: child.pid,
+    geminiDir: opts.geminiDir ?? null,
+    mode: opts.forceFileStorage ? "file" : "keychain",
+    lastUsedAt: Date.now(),
+    get exited() {
+      return exited;
+    },
+    exitPromise,
+    kill,
+  };
+}
+
+export class AgyLanguageServerManager {
+  private readonly vault: AgyAccountVault;
+  private readonly workers = new Map<string, ManagedLsHandle>();
+  private readonly inflightStarts = new Map<string, Promise<ManagedLsHandle>>();
+  private keychainLock: Promise<void> = Promise.resolve();
+  private keychainHandle: ManagedLsHandle | null = null;
+  private reapTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(vault?: AgyAccountVault) {
+    this.vault = vault ?? getAgyAccountVault();
+  }
+
+  private ensureReaper(): void {
+    if (this.reapTimer) return;
+    this.reapTimer = setInterval(() => {
+      void this.reapIdleWorkers();
+    }, 60_000);
+    this.reapTimer.unref?.();
+  }
+
+  private async reapIdleWorkers(): Promise<void> {
+    const now = Date.now();
+    for (const [accountId, handle] of this.workers.entries()) {
+      if (handle.exited || now - handle.lastUsedAt > LS_IDLE_TTL_MS) {
+        this.workers.delete(accountId);
+        await handle.kill().catch(() => undefined);
+      }
+    }
+    if (
+      this.keychainHandle &&
+      (this.keychainHandle.exited || now - this.keychainHandle.lastUsedAt > LS_IDLE_TTL_MS)
+    ) {
+      const h = this.keychainHandle;
+      this.keychainHandle = null;
+      await h.kill().catch(() => undefined);
+    }
+  }
+
+  private async resolveVaultEntry(
+    account: AccountConfig | AccountRuntime,
+  ): Promise<AgyVaultAccountData> {
+    const entry = await this.vault.resolveAccount(account);
+    if (!entry) {
+      const email = "config" in account ? account.config.email : account.email;
+      throw new Error(
+        `No Antigravity AGY vault credential found for ${email}. Run 'tuxevil-rotator login --provider antigravity-agy' or '--import-keychain' / '--import-cc-switch'.`,
+      );
+    }
+    return entry;
+  }
+
+  async withHandle<T>(
+    account: AccountConfig | AccountRuntime,
+    fn: (handle: ManagedLsHandle, entry: AgyVaultAccountData) => Promise<T>,
+  ): Promise<T> {
+    const entry = await this.resolveVaultEntry(account);
+    const mode = resolveAgyAuthMode();
+    if (mode === "keychain") {
+      return this.withKeychainHandle(entry, fn);
+    }
+    return this.withIsolatedFileHandle(entry, fn);
+  }
+
+  private async withIsolatedFileHandle<T>(
+    entry: AgyVaultAccountData,
+    fn: (handle: ManagedLsHandle, entry: AgyVaultAccountData) => Promise<T>,
+  ): Promise<T> {
+    this.ensureReaper();
+    const handle = await this.getOrSpawnIsolatedWorker(entry);
+    handle.lastUsedAt = Date.now();
+    try {
+      return await fn(handle, entry);
+    } finally {
+      handle.lastUsedAt = Date.now();
+      if (handle.geminiDir) {
+        const updated = await readIsolatedTokenFile(handle.geminiDir).catch(() => null);
+        if (updated) {
+          await this.vault.absorbRefreshedCredential(entry.sub, updated).catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  private async getOrSpawnIsolatedWorker(
+    entry: AgyVaultAccountData,
+  ): Promise<ManagedLsHandle> {
+    const existing = this.workers.get(entry.sub);
+    if (existing && !existing.exited) {
+      existing.lastUsedAt = Date.now();
+      return existing;
+    }
+    if (existing) {
+      this.workers.delete(entry.sub);
+    }
+
+    const inflight = this.inflightStarts.get(entry.sub);
+    if (inflight) return inflight;
+
+    const startPromise = (async () => {
+      const binaryPath = resolveLanguageServerBinary();
+      if (!binaryPath) {
+        throw new Error(
+          "Antigravity.app language_server binary not found. Install Antigravity.app or set ANTIGRAVITY_AGY_LS_BIN.",
+        );
+      }
+      await this.evictIfFull();
+      const { geminiDir } = await this.vault.prepareIsolatedGeminiDir(entry.sub);
+      lsLogger.log(
+        "info",
+        `Starting isolated language_server for ${entry.email ?? entry.sub}`,
+      );
+      const handle = await spawnLanguageServerProcess({
+        binaryPath,
+        accountId: entry.sub,
+        geminiDir,
+        forceFileStorage: true,
+      });
+      void handle.exitPromise.then(() => {
+        if (this.workers.get(entry.sub) === handle) {
+          this.workers.delete(entry.sub);
+        }
+      });
+      this.workers.set(entry.sub, handle);
+      return handle;
+    })().finally(() => {
+      if (this.inflightStarts.get(entry.sub) === startPromise) {
+        this.inflightStarts.delete(entry.sub);
+      }
+    });
+
+    this.inflightStarts.set(entry.sub, startPromise);
+    return startPromise;
+  }
+
+  private async evictIfFull(): Promise<void> {
+    const maxWorkers = Math.max(
+      1,
+      Number.parseInt(process.env.ANTIGRAVITY_AGY_MAX_WORKERS || "", 10) ||
+        DEFAULT_MAX_WORKERS,
+    );
+    while (this.workers.size >= maxWorkers) {
+      let oldestId: string | null = null;
+      let oldestAt = Infinity;
+      for (const [id, handle] of this.workers.entries()) {
+        if (handle.lastUsedAt < oldestAt) {
+          oldestAt = handle.lastUsedAt;
+          oldestId = id;
+        }
+      }
+      if (!oldestId) break;
+      const victim = this.workers.get(oldestId);
+      this.workers.delete(oldestId);
+      if (victim) {
+        await victim.kill().catch(() => undefined);
+      }
+    }
+  }
+
+  private async withKeychainHandle<T>(
+    entry: AgyVaultAccountData,
+    fn: (handle: ManagedLsHandle, entry: AgyVaultAccountData) => Promise<T>,
+  ): Promise<T> {
+    const prev = this.keychainLock;
+    let release!: () => void;
+    this.keychainLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      this.ensureReaper();
+      if (
+        this.keychainHandle &&
+        !this.keychainHandle.exited &&
+        this.keychainHandle.accountId !== entry.sub
+      ) {
+        await this.keychainHandle.kill().catch(() => undefined);
+        this.keychainHandle = null;
+      }
+
+      if (!this.keychainHandle || this.keychainHandle.exited) {
+        await this.vault.switchKeychainTo(entry.sub);
+        const binaryPath = resolveLanguageServerBinary();
+        if (!binaryPath) {
+          throw new Error(
+            "Antigravity.app language_server binary not found. Install Antigravity.app or set ANTIGRAVITY_AGY_LS_BIN.",
+          );
+        }
+        this.keychainHandle = await spawnLanguageServerProcess({
+          binaryPath,
+          accountId: entry.sub,
+          forceFileStorage: false,
+        });
+      }
+      this.keychainHandle.lastUsedAt = Date.now();
+      const result = await fn(this.keychainHandle, entry);
+      this.keychainHandle.lastUsedAt = Date.now();
+
+      // Sync any token renewal performed by language_server in keychain back into vault
+      try {
+        const store = new SystemKeychainStore({
+          service: KEYCHAIN_SERVICE,
+          account: KEYCHAIN_ACCOUNT,
+        });
+        const raw = await store.read();
+        if (raw) {
+          await this.vault.absorbRefreshedCredential(entry.sub, decodeAgyCredential(raw));
+        }
+      } catch {
+        // best-effort sync
+      }
+      return result;
+    } finally {
+      release();
+    }
+  }
+
+  async shutdownAll(): Promise<void> {
+    if (this.reapTimer) {
+      clearInterval(this.reapTimer);
+      this.reapTimer = null;
+    }
+    const handles: ManagedLsHandle[] = [...this.workers.values()];
+    this.workers.clear();
+    if (this.keychainHandle) {
+      handles.push(this.keychainHandle);
+      this.keychainHandle = null;
+    }
+    await Promise.all(handles.map((h) => h.kill().catch(() => undefined)));
+  }
+}
+
+let defaultManager: AgyLanguageServerManager | null = null;
+
+export function getAgyLanguageServerManager(): AgyLanguageServerManager {
+  if (!defaultManager) {
+    defaultManager = new AgyLanguageServerManager();
+  }
+  return defaultManager;
+}
+
+export async function shutdownAllAgyLanguageServers(): Promise<void> {
+  if (!defaultManager) return;
+  await defaultManager.shutdownAll();
+}

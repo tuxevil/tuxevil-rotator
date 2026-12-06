@@ -157,7 +157,7 @@ export function buildPools(overview: DashboardOverview, now: number): ModelPool[
 
   const dynamicCustomKeys = [...byKey.keys()]
     .map((identity) => (JSON.parse(identity) as [string, string])[1])
-    .filter((poolKey) => !["claude", "gemini", "monthly", "weekly", "session", "openai-codex", "opencode-zen"].includes(poolKey))
+    .filter((poolKey) => !["claude", "gemini", "agy:claude", "agy:gemini", "monthly", "weekly", "session", "openai-codex", "opencode-zen"].includes(poolKey))
     .sort((a, b) => b.length - a.length);
 
   const burnByPool: Record<string, number> = {};
