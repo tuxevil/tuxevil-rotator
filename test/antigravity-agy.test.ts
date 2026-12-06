@@ -310,6 +310,64 @@ describe("antigravity-agy provider", () => {
       const isoRead = await readIsolatedTokenFile(isolated.geminiDir);
       assert.deepEqual(isoRead, credA);
     });
+
+    it("stores vault and stash in DB-backed persistence without writing disk JSON files", async () => {
+      const tmpDir = await mkdtemp(join(tmpdir(), "agy-db-mode-"));
+      try {
+        const dbRows: { vault: string | null; stash: string | null } = {
+          vault: null,
+          stash: null,
+        };
+        const store = new MemoryLoginStore();
+
+        const vault = new AgyAccountVault({
+          dataDir: tmpDir,
+          loginStore: store,
+          desktopUserDataDir: null,
+          persistence: {
+            readVaultSync: () => dbRows.vault,
+            readVault: async () => dbRows.vault,
+            writeVault: async (payload: string) => {
+              dbRows.vault = payload;
+            },
+            stashTarget: {
+              label: "rotator_settings:agy_login_stash",
+              exists: () => dbRows.stash !== null,
+              read: async () => dbRows.stash,
+              write: async (payload: string) => {
+                dbRows.stash = payload;
+              },
+            },
+          },
+        });
+
+        const entry = await vault.absorbCredential({
+          token: { access_token: "at-db", refresh_token: "rt-db" },
+          id_token_email: "db-user@example.com",
+        });
+        assert.equal(entry.email, "db-user@example.com");
+        assert.ok(dbRows.vault?.includes("rt-db"), "vault should persist into table row payload");
+        assert.equal(existsSync(vault.getStorePath()), false, "disk agy-accounts.json must not be created when DB persistence is used");
+
+        const listed = vault.listAccountsSync();
+        assert.equal(listed.length, 1);
+        assert.equal(listed[0].email, "db-user@example.com");
+
+        // Stash an unrecognized keychain login via DB stash adapter
+        store.raw = encodeAgyCredential(
+          { token: { refresh_token: "rt-other" }, id_token_email: "other@example.com" },
+          "linux",
+        );
+        await vault.switchKeychainTo(entry.sub);
+        assert.ok(dbRows.stash?.includes("email:other@example.com"), "stash should persist into DB row");
+        assert.equal(existsSync(vault.getStashPath()), false, "disk agy-login-stash.json must not be created when DB persistence is used");
+
+        assert.equal(await vault.removeAccount("db-user@example.com"), true);
+        assert.equal(vault.listAccountsSync().length, 0);
+      } finally {
+        await rm(tmpDir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("acp login validation", () => {

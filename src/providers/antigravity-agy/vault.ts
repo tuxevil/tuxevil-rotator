@@ -12,6 +12,14 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AccountConfig, AccountRuntime } from "../../types.js";
+import {
+  getCachedAgyAccountsRaw,
+  getCachedAgyStashRaw,
+  isDbConfigured,
+  isSettingsRepositoryInitialized,
+  setCachedAgyAccountsRaw,
+  setCachedAgyStashRaw,
+} from "../../db-store.js";
 import { getConfigDir } from "../../paths.js";
 import { getCredential, getProviderProjectId } from "../credential-helpers.js";
 import {
@@ -39,6 +47,7 @@ import {
   UNRECOGNIZED_KEY,
   forgetStashedLogin,
   putStashedLogin,
+  type StashStorage,
 } from "./stash.js";
 
 export const AGY_VAULT_FILENAME = "agy-accounts.json";
@@ -240,18 +249,42 @@ export interface RestoreSnapshot {
   accountId: string | null;
 }
 
+export interface AgyVaultPersistence {
+  readVaultSync(): string | null;
+  readVault(): Promise<string | null>;
+  writeVault(payload: string): Promise<void>;
+  stashTarget: string | StashStorage;
+}
+
+function createDbPersistence(): AgyVaultPersistence {
+  return {
+    readVaultSync: () => getCachedAgyAccountsRaw(),
+    readVault: async () => getCachedAgyAccountsRaw(),
+    writeVault: (payload: string) => setCachedAgyAccountsRaw(payload),
+    stashTarget: {
+      label: "rotator_settings:agy_login_stash",
+      exists: () => getCachedAgyStashRaw() !== null,
+      read: async () => getCachedAgyStashRaw(),
+      write: (payload: string) => setCachedAgyStashRaw(payload),
+    },
+  };
+}
+
 export class AgyAccountVault {
   private readonly explicitDataDir?: string;
+  private readonly explicitPersistence?: AgyVaultPersistence;
   private readonly loginStore: AgyLoginStore;
   private readonly desktopUserDataDir: string | null;
   private readonly mutex = new AsyncMutex();
 
   constructor(options?: {
     dataDir?: string;
+    persistence?: AgyVaultPersistence;
     loginStore?: AgyLoginStore;
     desktopUserDataDir?: string | null;
   }) {
     this.explicitDataDir = options?.dataDir;
+    this.explicitPersistence = options?.persistence;
     this.loginStore = options?.loginStore ?? new SystemKeychainStore();
     this.desktopUserDataDir =
       options?.desktopUserDataDir !== undefined
@@ -271,27 +304,54 @@ export class AgyAccountVault {
     return join(this.getDataDir(), AGY_STASH_FILENAME);
   }
 
+  private createFilePersistence(): AgyVaultPersistence {
+    const storePath = this.getStorePath();
+    return {
+      readVaultSync: () => {
+        if (!existsSync(storePath)) return null;
+        return readFileSync(storePath, "utf8");
+      },
+      readVault: async () => {
+        try {
+          return await readFile(storePath, "utf8");
+        } catch (err) {
+          if (err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT") {
+            return null;
+          }
+          throw err;
+        }
+      },
+      writeVault: (payload: string) => atomicWritePrivate(storePath, payload),
+      stashTarget: this.getStashPath(),
+    };
+  }
+
+  private resolvePersistence(): AgyVaultPersistence {
+    if (this.explicitPersistence) return this.explicitPersistence;
+    if (!this.explicitDataDir && isDbConfigured() && isSettingsRepositoryInitialized()) {
+      return createDbPersistence();
+    }
+    return this.createFilePersistence();
+  }
+
+  private getStashTarget(): string | StashStorage {
+    return this.resolvePersistence().stashTarget;
+  }
+
   private loadStoreSync(): AgyVaultStoreFile {
-    const path = this.getStorePath();
-    if (!existsSync(path)) return emptyStore();
     try {
-      return parseStoreFile(readFileSync(path, "utf8"));
+      const raw = this.resolvePersistence().readVaultSync();
+      if (!raw) return emptyStore();
+      return parseStoreFile(raw);
     } catch {
       return emptyStore();
     }
   }
 
   private async loadStore(): Promise<AgyVaultStoreFile> {
-    const path = this.getStorePath();
-    try {
-      const raw = await readFile(path, "utf8");
-      return parseStoreFile(raw);
-    } catch (err) {
-      if (err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT") {
-        return emptyStore();
-      }
-      throw err;
-    }
+    const raw = await this.resolvePersistence().readVault();
+    if (!raw) return emptyStore();
+    return parseStoreFile(raw);
   }
 
   private async persist(store: AgyVaultStoreFile): Promise<void> {
@@ -306,7 +366,7 @@ export class AgyAccountVault {
       null,
       2,
     );
-    await atomicWritePrivate(this.getStorePath(), `${payload}\n`);
+    await this.resolvePersistence().writeVault(`${payload}\n`);
   }
 
   async readLiveWithRaw(
@@ -344,10 +404,10 @@ export class AgyAccountVault {
     if (live.kind === "known") {
       const key = live.claims.sub || UNRECOGNIZED_KEY;
       if (!Object.prototype.hasOwnProperty.call(store.accounts, key)) {
-        await putStashedLogin(this.getStashPath(), key, raw);
+        await putStashedLogin(this.getStashTarget(), key, raw);
       }
     } else if (live.kind === "unrecognized") {
-      await putStashedLogin(this.getStashPath(), UNRECOGNIZED_KEY, live.raw);
+      await putStashedLogin(this.getStashTarget(), UNRECOGNIZED_KEY, live.raw);
     }
     return absorbLiveIntoStore(store, live, false, false);
   }
@@ -461,7 +521,7 @@ export class AgyAccountVault {
         throw new Error("Antigravity is not signed in in the OS keychain.");
       }
       if (live.kind === "unrecognized") {
-        await putStashedLogin(this.getStashPath(), UNRECOGNIZED_KEY, raw ?? live.raw);
+        await putStashedLogin(this.getStashTarget(), UNRECOGNIZED_KEY, raw ?? live.raw);
         throw new Error(
           "Antigravity sign-in in the OS keychain is in an unrecognized format (backed up to stash).",
         );
@@ -473,7 +533,7 @@ export class AgyAccountVault {
       if (!id || !store.accounts[id]) {
         throw new Error("Failed to identify Antigravity account in OS keychain.");
       }
-      await forgetStashedLogin(this.getStashPath(), id).catch(() => undefined);
+      await forgetStashedLogin(this.getStashTarget(), id).catch(() => undefined);
       return store.accounts[id];
     });
   }
@@ -489,7 +549,7 @@ export class AgyAccountVault {
         throw new Error("Unable to identify Antigravity account from credential.");
       }
       const entry = upsertVaultAccount(store, credential, claims);
-      await forgetStashedLogin(this.getStashPath(), entry.sub).catch(() => undefined);
+      await forgetStashedLogin(this.getStashTarget(), entry.sub).catch(() => undefined);
       await this.persist(store);
       return entry;
     });
@@ -543,7 +603,7 @@ export class AgyAccountVault {
         }
         entry.requires_reauth = rawEntry.requires_reauth === true;
         imported.push(entry);
-        await forgetStashedLogin(this.getStashPath(), sub).catch(() => undefined);
+        await forgetStashedLogin(this.getStashTarget(), sub).catch(() => undefined);
       }
 
       if (imported.length > 0) {
@@ -616,7 +676,7 @@ export class AgyAccountVault {
       if (!id || !store.accounts[id]) {
         throw new Error("Failed to store signed-in Antigravity account.");
       }
-      await forgetStashedLogin(this.getStashPath(), id).catch(() => undefined);
+      await forgetStashedLogin(this.getStashTarget(), id).catch(() => undefined);
       store.switch_incomplete = true;
       await this.persist(store);
 
@@ -760,6 +820,23 @@ export class AgyAccountVault {
       if (!existing || existing.requires_reauth) return;
       existing.requires_reauth = true;
       await this.persist(store);
+    });
+  }
+
+  async removeAccount(email: string, sub?: string): Promise<boolean> {
+    return this.mutex.run(async () => {
+      const store = await this.loadStore();
+      const emailLower = email.trim().toLowerCase();
+      let removed = false;
+      for (const [key, entry] of Object.entries(store.accounts)) {
+        if ((sub && key === sub) || entry.email?.trim().toLowerCase() === emailLower) {
+          delete store.accounts[key];
+          removed = true;
+        }
+      }
+      if (!removed) return false;
+      await this.persist(store);
+      return true;
     });
   }
 

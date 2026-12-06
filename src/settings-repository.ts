@@ -73,6 +73,18 @@ interface DiskFileSpec {
 
 const DISK_FILES: Record<string, DiskFileSpec> = {
   accounts_json: { filename: "accounts.json", backup: true, trim: false },
+  agy_accounts: {
+    filename: "agy-accounts.json",
+    backup: false,
+    trim: false,
+    mode: 0o600,
+  },
+  agy_login_stash: {
+    filename: "agy-login-stash.json",
+    backup: false,
+    trim: false,
+    mode: 0o600,
+  },
   admin_token: {
     filename: ".admin-token",
     backup: false,
@@ -147,10 +159,16 @@ export class PostgresSettingsRepository implements ISettingsRepository {
     }
 
     // Migrate non-account settings from disk for any keys not already in DB.
-    // accounts.json is deliberately excluded: when PostgreSQL is configured,
-    // it must be the sole source of account credentials.
+    // Account credential stores (accounts.json, agy-accounts.json, agy-login-stash.json)
+    // are excluded: when PostgreSQL is configured, it must be the sole source of credentials.
     for (const [key, spec] of Object.entries(DISK_FILES)) {
-      if (key === "accounts_json") continue;
+      if (
+        key === "accounts_json" ||
+        key === "agy_accounts" ||
+        key === "agy_login_stash"
+      ) {
+        continue;
+      }
       if (this.cache.has(key)) continue;
       try {
         const path = join(getConfigDir(), spec.filename);

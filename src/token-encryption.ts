@@ -288,3 +288,116 @@ export function decryptAccountsInConfig(
     migrated,
   };
 }
+
+function transformRecordSecret(
+  record: Record<string, unknown>,
+  field: string,
+  transform: (value: string, key: string) => string,
+  key: string,
+): boolean {
+  const value = record[field];
+  if (typeof value !== "string" || value.length === 0) return false;
+  const next = transform(value, key);
+  if (next === value) return false;
+  record[field] = next;
+  return true;
+}
+
+function mapAgyVaultSecrets(
+  rawJson: string,
+  transform: (value: string, key: string) => string,
+  keyInput?: string,
+): string {
+  const key = keyInput || getEncryptionKey();
+  if (!key) return rawJson;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return rawJson;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return rawJson;
+  }
+  const root = parsed as Record<string, unknown>;
+  if (
+    typeof root.accounts !== "object" ||
+    root.accounts === null ||
+    Array.isArray(root.accounts)
+  ) {
+    return rawJson;
+  }
+  let changed = false;
+  for (const entry of Object.values(root.accounts as Record<string, unknown>)) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const cred = (entry as Record<string, unknown>).credential;
+    if (typeof cred !== "object" || cred === null || Array.isArray(cred)) continue;
+    const credRec = cred as Record<string, unknown>;
+    if (transformRecordSecret(credRec, "id_token", transform, key)) changed = true;
+    const token = credRec.token;
+    if (typeof token === "object" && token !== null && !Array.isArray(token)) {
+      const tokenRec = token as Record<string, unknown>;
+      if (transformRecordSecret(tokenRec, "refresh_token", transform, key)) changed = true;
+      if (transformRecordSecret(tokenRec, "access_token", transform, key)) changed = true;
+    }
+  }
+  return changed ? JSON.stringify(root, null, 2) : rawJson;
+}
+
+function mapAgyStashSecrets(
+  rawJson: string,
+  transform: (value: string, key: string) => string,
+  keyInput?: string,
+): string {
+  const key = keyInput || getEncryptionKey();
+  if (!key) return rawJson;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return rawJson;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return rawJson;
+  }
+  const root = parsed as Record<string, unknown>;
+  let changed = false;
+  if (transformRecordSecret(root, "raw", transform, key)) changed = true;
+  if (
+    typeof root.logins === "object" &&
+    root.logins !== null &&
+    !Array.isArray(root.logins)
+  ) {
+    for (const entry of Object.values(root.logins as Record<string, unknown>)) {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+      if (transformRecordSecret(entry as Record<string, unknown>, "raw", transform, key)) {
+        changed = true;
+      }
+    }
+  }
+  return changed ? JSON.stringify(root, null, 2) : rawJson;
+}
+
+export function encryptAgyVaultJson(rawJson: string, keyInput?: string): string {
+  return mapAgyVaultSecrets(rawJson, encryptSecret, keyInput);
+}
+
+export function decryptAgyVaultJson(rawJson: string, keyInput?: string): string {
+  return mapAgyVaultSecrets(
+    rawJson,
+    (value, key) => (isEncryptedSecret(value) ? decryptSecret(value, key) : value),
+    keyInput,
+  );
+}
+
+export function encryptAgyStashJson(rawJson: string, keyInput?: string): string {
+  return mapAgyStashSecrets(rawJson, encryptSecret, keyInput);
+}
+
+export function decryptAgyStashJson(rawJson: string, keyInput?: string): string {
+  return mapAgyStashSecrets(
+    rawJson,
+    (value, key) => (isEncryptedSecret(value) ? decryptSecret(value, key) : value),
+    keyInput,
+  );
+}

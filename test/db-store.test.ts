@@ -16,6 +16,10 @@ import {
   setCachedTokenUsage,
   getCachedResponsesStore,
   setCachedResponsesStore,
+  getCachedAgyAccountsRaw,
+  setCachedAgyAccountsRaw,
+  getCachedAgyStashRaw,
+  setCachedAgyStashRaw,
 } from "../src/db-store.js";
 import type { Config, PersistedState, TokenUsageTiered } from "../src/types.js";
 import type { PersistedResponsesStore } from "../src/db-store.js";
@@ -212,5 +216,50 @@ describe("db-store helpers", () => {
     assert.equal(typeof getCachedState, "function");
     assert.equal(typeof getCachedTokenUsage, "function");
     assert.equal(typeof getCachedResponsesStore, "function");
+  });
+
+  it("caches and encrypts agy_accounts and agy_login_stash payloads when ENCRYPTION_KEY is set", async () => {
+    const prevKey = process.env.ENCRYPTION_KEY;
+    process.env.ENCRYPTION_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try {
+      const vaultPayload = JSON.stringify({
+        version: 1,
+        accounts: {
+          "sub-1": {
+            sub: "sub-1",
+            email: "agy-enc@example.com",
+            credential: {
+              token: { refresh_token: "1//plain-rt", access_token: "ya29.plain" },
+              id_token: "ey.plain.sig",
+            },
+            authenticated_at: 1700000000,
+            requires_reauth: false,
+          },
+        },
+        dismissed: [],
+        dismissed_emails: {},
+        switch_incomplete: false,
+      });
+      await setCachedAgyAccountsRaw(vaultPayload);
+      const roundTripVault = JSON.parse(getCachedAgyAccountsRaw() ?? "{}");
+      assert.equal(roundTripVault.accounts["sub-1"].credential.token.refresh_token, "1//plain-rt");
+      assert.equal(roundTripVault.accounts["sub-1"].credential.token.access_token, "ya29.plain");
+
+      const stashPayload = JSON.stringify({
+        version: 1,
+        logins: {
+          unrecognized: { raw: "{\"refresh_token\":\"1//stash\"}", saved_at: 1700000000 },
+        },
+      });
+      await setCachedAgyStashRaw(stashPayload);
+      const roundTripStash = JSON.parse(getCachedAgyStashRaw() ?? "{}");
+      assert.equal(
+        roundTripStash.logins.unrecognized.raw,
+        "{\"refresh_token\":\"1//stash\"}",
+      );
+    } finally {
+      if (prevKey === undefined) delete process.env.ENCRYPTION_KEY;
+      else process.env.ENCRYPTION_KEY = prevKey;
+    }
   });
 });

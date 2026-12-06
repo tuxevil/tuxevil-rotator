@@ -57,6 +57,7 @@ import {
   agyModelCatalog,
 } from "./providers/antigravity-agy/catalog.js";
 import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
+import { getAgyAccountVault } from "./providers/antigravity-agy/vault.js";
 import { buildAccountAuthWarning } from "./providers/google-antigravity/aicode-eligibility.js";
 import {
   GOOGLE_KICKSTART_ENV,
@@ -5755,12 +5756,20 @@ export class AccountRotator {
         }
         this.reconcileDynamicCatalog();
         await removeAccountFromConfig(email, providerId);
+        if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+          await getAgyAccountVault().removeAccount(email).catch(() => undefined);
+        }
         await this.saveState();
         this.log(`${email}: removed provider ${providerId}`);
         return true;
       }
     }
 
+    const hadAgy =
+      !providerId || providerId === ANTIGRAVITY_AGY_PROVIDER_ID
+        ? account.config.credentials?.some((c) => c.provider === ANTIGRAVITY_AGY_PROVIDER_ID) ||
+          account.config.provider === ANTIGRAVITY_AGY_PROVIDER_ID
+        : false;
     this.accounts.splice(idx, 1);
     const configIdx = this.config.accounts.findIndex((a) => a.email === email);
     if (configIdx >= 0) this.config.accounts.splice(configIdx, 1);
@@ -5787,6 +5796,9 @@ export class AccountRotator {
     }
 
     await removeAccountFromConfig(email);
+    if (hadAgy) {
+      await getAgyAccountVault().removeAccount(email).catch(() => undefined);
+    }
     await this.saveState();
     this.log(`${email}: account removed`);
     return true;

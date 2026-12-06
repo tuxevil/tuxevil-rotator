@@ -23,24 +23,53 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function unreadableError(stashPath: string, reason: string): Error {
+export interface StashStorage {
+  label: string;
+  exists(): boolean;
+  read(): Promise<string | null>;
+  write(payload: string): Promise<void>;
+}
+
+function fileStashStorage(stashPath: string): StashStorage {
+  return {
+    label: stashPath,
+    exists: () => existsSync(stashPath),
+    async read(): Promise<string | null> {
+      try {
+        return await readFile(stashPath, "utf8");
+      } catch (err) {
+        if (err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT") {
+          return null;
+        }
+        throw err;
+      }
+    },
+    write: (payload: string) => atomicWritePrivate(stashPath, payload),
+  };
+}
+
+function resolveStashStorage(target: string | StashStorage): StashStorage {
+  return typeof target === "string" ? fileStashStorage(target) : target;
+}
+
+function unreadableError(stashLabel: string, reason: string): Error {
   return new Error(
-    `Antigravity login stash ${stashPath} cannot be parsed (${reason}). Refusing to overwrite existing stashed sign-ins.`,
+    `Antigravity login stash ${stashLabel} cannot be parsed (${reason}). Refusing to overwrite existing stashed sign-ins.`,
   );
 }
 
-async function loadStash(stashPath: string): Promise<LoginStash> {
-  let rawBytes: string;
+async function loadStash(storage: StashStorage): Promise<LoginStash> {
+  let rawBytes: string | null;
   try {
-    rawBytes = await readFile(stashPath, "utf8");
+    rawBytes = await storage.read();
   } catch (err) {
-    if (err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { version: STASH_VERSION, logins: {} };
-    }
     throw unreadableError(
-      stashPath,
+      storage.label,
       err instanceof Error ? err.message : String(err),
     );
+  }
+  if (rawBytes === null) {
+    return { version: STASH_VERSION, logins: {} };
   }
 
   let parsed: unknown;
@@ -48,22 +77,22 @@ async function loadStash(stashPath: string): Promise<LoginStash> {
     parsed = JSON.parse(rawBytes);
   } catch (err) {
     throw unreadableError(
-      stashPath,
+      storage.label,
       err instanceof Error ? err.message : String(err),
     );
   }
   if (!isRecord(parsed)) {
-    throw unreadableError(stashPath, "expected JSON object");
+    throw unreadableError(storage.label, "expected JSON object");
   }
 
   if ("logins" in parsed) {
     if (!isRecord(parsed.logins)) {
-      throw unreadableError(stashPath, "invalid `logins` map");
+      throw unreadableError(storage.label, "invalid `logins` map");
     }
     const logins: Record<string, StashedLogin> = {};
     for (const [key, entry] of Object.entries(parsed.logins)) {
       if (!isRecord(entry) || typeof entry.raw !== "string") {
-        throw unreadableError(stashPath, `invalid stashed entry for "${key}"`);
+        throw unreadableError(storage.label, `invalid stashed entry for "${key}"`);
       }
       logins[key] = {
         raw: entry.raw,
@@ -78,7 +107,7 @@ async function loadStash(stashPath: string): Promise<LoginStash> {
 
   // Legacy single-entry format: { raw, saved_at }
   if (typeof parsed.raw !== "string") {
-    throw unreadableError(stashPath, "missing `logins`");
+    throw unreadableError(storage.label, "missing `logins`");
   }
   return {
     version: STASH_VERSION,
@@ -91,7 +120,7 @@ async function loadStash(stashPath: string): Promise<LoginStash> {
   };
 }
 
-async function saveStash(stashPath: string, stash: LoginStash): Promise<void> {
+async function saveStash(storage: StashStorage, stash: LoginStash): Promise<void> {
   const payload = JSON.stringify(
     {
       version: STASH_VERSION,
@@ -100,32 +129,41 @@ async function saveStash(stashPath: string, stash: LoginStash): Promise<void> {
     null,
     2,
   );
-  await atomicWritePrivate(stashPath, `${payload}\n`);
+  await storage.write(`${payload}\n`);
 }
 
 export async function putStashedLogin(
-  stashPath: string,
+  stashTarget: string | StashStorage,
   key: string,
   raw: string,
 ): Promise<void> {
-  const stash = await loadStash(stashPath);
+  const storage = resolveStashStorage(stashTarget);
+  const stash = await loadStash(storage);
   stash.logins[key] = {
     raw,
     saved_at: Date.now(),
   };
-  await saveStash(stashPath, stash);
+  await saveStash(storage, stash);
 }
 
-export async function forgetStashedLogin(stashPath: string, key: string): Promise<void> {
-  if (!existsSync(stashPath)) return;
-  const stash = await loadStash(stashPath);
+export async function forgetStashedLogin(
+  stashTarget: string | StashStorage,
+  key: string,
+): Promise<void> {
+  const storage = resolveStashStorage(stashTarget);
+  if (!storage.exists()) return;
+  const stash = await loadStash(storage);
   if (!(key in stash.logins)) return;
   delete stash.logins[key];
-  await saveStash(stashPath, stash);
+  await saveStash(storage, stash);
 }
 
-export async function getStashedRaw(stashPath: string, key: string): Promise<string | null> {
-  if (!existsSync(stashPath)) return null;
-  const stash = await loadStash(stashPath);
+export async function getStashedRaw(
+  stashTarget: string | StashStorage,
+  key: string,
+): Promise<string | null> {
+  const storage = resolveStashStorage(stashTarget);
+  if (!storage.exists()) return null;
+  const stash = await loadStash(storage);
   return stash.logins[key]?.raw ?? null;
 }
