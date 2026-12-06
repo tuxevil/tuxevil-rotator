@@ -4,9 +4,10 @@
 // parser for `agy usage --json` (exact port of cc-switch's subscription_agy.rs).
 
 import { observeQuota } from "../../quota-observation.js";
-import type { AccountRuntime, ModelQuota, QuotaWindow } from "../../types.js";
+import type { AccountRuntime, AntigravitySanction, ModelQuota, QuotaWindow } from "../../types.js";
 import type { QuotaFetchContext } from "../adapter.js";
 import { formatQuotaResetRemaining, sortQuotaPools } from "../credential-helpers.js";
+import { parseAntigravityAccountSanction } from "../google-antigravity/account-sanction.js";
 import {
   AGY_QUOTA_POOL_CLAUDE,
   AGY_QUOTA_POOL_GEMINI,
@@ -335,12 +336,21 @@ export async function fetchAgyQuota(
       const authResult = auth.authResult;
       if (authResult) {
         if (authResult.tosViolation) {
-          ctx.markProviderInvalid?.(
-            account,
-            ANTIGRAVITY_AGY_PROVIDER_ID,
-            authResult.tosViolation.message ||
-              "TOS_VIOLATION: Antigravity AGY disabled this account for Terms of Service violation",
-          );
+          if (ctx.quarantineAccountAfterForbidden) {
+            await ctx.quarantineAccountAfterForbidden(account, {
+              operation: "fetchQuotaStatus",
+              httpStatus: 403,
+              googleStatus: "PERMISSION_DENIED",
+              googleReason: "TOS_VIOLATION",
+            });
+          } else {
+            ctx.markProviderInvalid?.(
+              account,
+              ANTIGRAVITY_AGY_PROVIDER_ID,
+              authResult.tosViolation.message ||
+                "TOS_VIOLATION: Antigravity AGY disabled this account for Terms of Service violation",
+            );
+          }
           return;
         }
         if (authResult.verificationRequired) {
@@ -351,13 +361,26 @@ export async function fetchAgyQuota(
           );
           return;
         }
-        if (authResult.ineligible && authResult.hasValidAuth === false) {
-          ctx.markProviderInvalid?.(
-            account,
-            ANTIGRAVITY_AGY_PROVIDER_ID,
-            authResult.ineligible.message || "Antigravity AGY account ineligible",
-          );
-          return;
+        if (authResult.ineligible) {
+          const reason = authResult.ineligible.reason ?? "";
+          const message = authResult.ineligible.message || "Antigravity AGY account ineligible";
+          const sanction: AntigravitySanction | null =
+            reason.toUpperCase() === "TOS_VIOLATION"
+              ? {
+                  operation: "fetchQuotaStatus",
+                  httpStatus: 403,
+                  googleStatus: "PERMISSION_DENIED",
+                  googleReason: "TOS_VIOLATION",
+                }
+              : parseAntigravityAccountSanction(ANTIGRAVITY_AGY_PROVIDER_ID, "fetchQuotaStatus", 403, message);
+          if (sanction && ctx.quarantineAccountAfterForbidden) {
+            await ctx.quarantineAccountAfterForbidden(account, sanction);
+            return;
+          }
+          if (authResult.hasValidAuth === false || sanction) {
+            ctx.markProviderInvalid?.(account, ANTIGRAVITY_AGY_PROVIDER_ID, message);
+            return;
+          }
         }
         if (authResult.hasValidAuth === false) {
           ctx.markProviderInvalid?.(
@@ -370,7 +393,7 @@ export async function fetchAgyQuota(
       }
 
       const [userStatusRes, modelsRes, quotaRes] = await Promise.all([
-        !authResult?.licenseType ? getUserStatus(handle).catch(() => null) : Promise.resolve(null),
+        getUserStatus(handle).catch(() => null),
         getAvailableModels(handle, false).catch(() => null),
         retrieveUserQuotaSummary(handle).catch(() => null),
       ]);
@@ -413,6 +436,18 @@ export async function fetchAgyQuota(
     });
   } catch (err) {
     if (err instanceof AgyRpcError) {
+      if (err.httpStatus === 403 && ctx.quarantineAccountAfterForbidden) {
+        const sanction = parseAntigravityAccountSanction(
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+          "fetchQuotaStatus",
+          403,
+          err.rawBody || err.message,
+        );
+        if (sanction) {
+          await ctx.quarantineAccountAfterForbidden(account, sanction);
+          return;
+        }
+      }
       if (err.httpStatus === 401 || err.httpStatus === 403) {
         ctx.markProviderInvalid?.(
           account,

@@ -58,6 +58,7 @@ export async function serveAccessProbe(req: IncomingMessage, res: ServerResponse
     res.once("close", disconnect);
     rotator.startRequest(account, model, provider);
     let status: number | null = null, detail = "", transport = false;
+    let sanction: ReturnType<typeof parseAntigravityAccountSanction> = null;
     const started = Date.now();
     try {
       await rotator.ensureValidToken(account, provider);
@@ -81,7 +82,7 @@ export async function serveAccessProbe(req: IncomingMessage, res: ServerResponse
         send(409, { error: "Account credentials changed during the probe", reason: "account-changed" });
         return;
       }
-      const sanction = parseAntigravityAccountSanction(provider, "access-probe", status, detail);
+      sanction = parseAntigravityAccountSanction(provider, "access-probe", status, detail);
       if (sanction) await rotator.quarantineAccountAfterForbidden(account, sanction);
       // Do not turn a successful HTTP envelope with missing/failed completion into access success.
       if (forwarded.response.ok && !completedAccessProbe(provider, detail)) status = null;
@@ -91,7 +92,7 @@ export async function serveAccessProbe(req: IncomingMessage, res: ServerResponse
     accessEvidenceStore().observe(account.config, provider, model, "unknown", status, detail, transport);
     await persistAccessEvidence();
     const observation = accessEvidenceStore().forAccount(account.config).observations.find(o => o.provider === provider && o.model === model && o.client === "unknown");
-    send(200, { provider, model, failureReason: kind === "model-unavailable" ? "provider-model-not-supported-for-account" : undefined, diagnosticOverride, catalogAvailability: catalogState, kind, status, observedAt: observation?.observedAt, expiresAt: observation?.expiresAt, durationMs: Date.now() - started, clientVerified: false, enforced: false });
+    send(200, { provider, model, failureReason: kind === "model-unavailable" ? "provider-model-not-supported-for-account" : undefined, diagnosticOverride, catalogAvailability: catalogState, kind, status, ...(sanction ? { quarantined: true } : {}), observedAt: observation?.observedAt, expiresAt: observation?.expiresAt, durationMs: Date.now() - started, clientVerified: false, enforced: false });
   } catch { send(400, { error: "Probe input or persistence unavailable" }); }
   finally { running = false; }
 }

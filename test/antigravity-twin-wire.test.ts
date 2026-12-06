@@ -379,3 +379,22 @@ describe("Google kickstart policy", () => {
 		}
 	});
 });
+
+describe("antigravity-agy 403 ToS sanction detection", () => {
+	it("recognizes wrapped Connect-RPC PermissionDenied ToS bodies for antigravity-agy", () => {
+		const wrapped = JSON.stringify({
+			error: {
+				code: 403,
+				status: "PERMISSION_DENIED",
+				message:
+					"transport error (PermissionDenied, HTTP 403): This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+			},
+		});
+		assert.deepEqual(parseAntigravityAccountSanction("antigravity-agy", "access-probe", 403, wrapped), {
+			operation: "access-probe",
+			httpStatus: 403,
+			googleStatus: "PERMISSION_DENIED",
+		});
+		assert.equal(parseAntigravityAccountSanction("ollama", "generation", 403, wrapped), null);
+	});
+});

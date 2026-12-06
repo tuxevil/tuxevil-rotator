@@ -1,7 +1,9 @@
 import type { AntigravitySanction } from "../../types.js";
+import { ANTIGRAVITY_AGY_PROVIDER_ID } from "../antigravity-agy/identity.js";
 import { DEFAULT_PROVIDER } from "../credential-helpers.js";
 
-const TOS_SANCTION = /^this service has been disabled in this account for violation of (?:the )?terms of service\b/i;
+const ANTIGRAVITY_SANCTION_PROVIDERS = new Set([DEFAULT_PROVIDER, ANTIGRAVITY_AGY_PROVIDER_ID]);
+const TOS_SANCTION = /\bthis service has been disabled in this account for violation of (?:the )?terms of service\b/i;
 const GOOGLE_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -14,7 +16,7 @@ export function parseAntigravityAccountSanction(
   httpStatus: number,
   errorText: string,
 ): AntigravitySanction | null {
-  if (providerId !== DEFAULT_PROVIDER || httpStatus !== 403) return null;
+  if (!ANTIGRAVITY_SANCTION_PROVIDERS.has(providerId) || httpStatus !== 403) return null;
   const text = errorText.trim();
   if (!text.startsWith("{") && !text.startsWith("[")) {
     return TOS_SANCTION.test(text) ? { operation, httpStatus } : null;
@@ -68,7 +70,7 @@ export function parseAntigravityAiPolicyRequired(
   httpStatus: number,
   errorText: string,
 ): string | null {
-  if (providerId !== DEFAULT_PROVIDER || httpStatus !== 403) return null;
+  if (!ANTIGRAVITY_SANCTION_PROVIDERS.has(providerId) || httpStatus !== 403) return null;
   const text = errorText.trim();
   if (!text.startsWith("{") && !text.startsWith("[")) return null;
   let parsed: unknown;
@@ -156,7 +158,7 @@ export function parseAntigravityValidationRequired(
   httpStatus: number,
   errorText: string,
 ): string | null {
-  if (providerId !== DEFAULT_PROVIDER || httpStatus !== 403) return null;
+  if (!ANTIGRAVITY_SANCTION_PROVIDERS.has(providerId) || httpStatus !== 403) return null;
   const detail = parseErrorInfoDetails(errorText).find((d) => d.reason === "VALIDATION_REQUIRED");
   if (!detail) return null;
   return safeHttpsUrl(detail.metadata.validation_url) ?? "";
@@ -182,7 +184,7 @@ export function parseAntigravityLocationBlock(
   httpStatus: number,
   errorText: string,
 ): string | null {
-  if (providerId !== DEFAULT_PROVIDER || httpStatus !== 403) return null;
+  if (!ANTIGRAVITY_SANCTION_PROVIDERS.has(providerId) || httpStatus !== 403) return null;
   const detail = parseErrorInfoDetails(errorText).find((d) => LOCATION_REASONS.has(d.reason));
   if (detail) return detail.reason;
   return LOCATION_MESSAGE.test(errorText) ? "LOCATION_NOT_SUPPORTED" : null;

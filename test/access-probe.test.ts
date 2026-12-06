@@ -122,6 +122,7 @@ it("quarantines the account on an explicit Antigravity ToS 403 during an access 
   try {
     const result = await post();
     assert.equal(result.status, 200);
+    assert.equal((await result.json()).quarantined, true);
     assert.deepEqual(sanctions, [{ operation: "access-probe", httpStatus: 403, googleStatus: "PERMISSION_DENIED" }]);
     assert.equal((await post()).status, 400, "quarantined account is no longer probeable");
     assert.equal(calls, 1);
