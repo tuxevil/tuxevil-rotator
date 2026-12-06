@@ -81,6 +81,7 @@ import { validateAccountConfig } from "../src/validators.js";
 import { normalizeAccountConfig } from "../src/config-normalize.js";
 import { resolveModelRoute, type ModelCatalogSource } from "../src/model-catalog.js";
 import { AccountRotator } from "../src/rotator.js";
+import { serveRefreshQuotaApi } from "../src/dashboard.js";
 import { classifyUpstreamResponse } from "../src/proxy.js";
 import { initDb, setCachedState } from "../src/db-store.js";
 import type { Config } from "../src/types.js";
@@ -1426,6 +1427,126 @@ describe("antigravity-agy provider", () => {
         assert.equal(pollCount, 2);
         assert.equal(rotator.accounts[0].quota[0].percentRemaining, 88);
       } finally {
+        rotator?.stopQuotaPolling();
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+        antigravityAgyAdapter.fetchQuota = origFetchQuota;
+        antigravityAgyAdapter.ensureValidToken = origEnsureValid;
+        agyModelCatalog.clearForTest();
+        await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
+
+    it("refreshes a specific account quota on demand and clears cooldown when Google reports restored quota", async () => {
+      await initDb();
+      agyModelCatalog.clearForTest();
+
+      const origFetchQuota = antigravityAgyAdapter.fetchQuota;
+      const origEnsureValid = antigravityAgyAdapter.ensureValidToken;
+      const polled: string[] = [];
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+      antigravityAgyAdapter.fetchQuota = async (acc) => {
+        polled.push(acc.config.email);
+        acc.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 100,
+            resetTime: null,
+            timerType: "fresh",
+          },
+        ];
+        acc.lastQuotaPoll = Date.now();
+      };
+
+      const cfg = {
+        proxyPort: 51200,
+        requestsPerRotation: 0,
+        rotateOnQuotaDrop: 0,
+        quotaPollIntervalMs: 300_000,
+        routingPolicy: "sticky-quota",
+        accounts: [
+          {
+            email: "active@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-active",
+                refreshToken: "rt-1",
+              },
+            ],
+          },
+          {
+            email: "reset-early@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-early",
+                refreshToken: "rt-2",
+              },
+            ],
+          },
+        ],
+      } as unknown as Config;
+
+      let rotator: any;
+      let server: http.Server | undefined;
+      try {
+        rotator = new AccountRotator(cfg);
+        rotator.stopQuotaPolling();
+        // Simulate reset-early@agy.test being exhausted in cooldown from an earlier 429
+        rotator.accounts[1].cooldownsByModel[AGY_QUOTA_POOL_GEMINI] = Date.now() + 2 * 3600_000;
+        rotator.accounts[1].quotaExhaustedAt = Date.now();
+        rotator.accounts[1].quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 0,
+            resetTime: new Date(Date.now() + 2 * 3600_000).toISOString(),
+            timerType: "5h",
+          },
+        ];
+
+        server = http.createServer((req, res) => {
+          const email = decodeURIComponent((req.url ?? "/").slice(1));
+          void serveRefreshQuotaApi(res, rotator, email);
+        });
+        await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+        const addr = server.address() as { port: number };
+        const base = `http://127.0.0.1:${addr.port}`;
+
+        const okRes = await fetch(`${base}/${encodeURIComponent("reset-early@agy.test")}`, {
+          method: "POST",
+        });
+        assert.equal(okRes.status, 200);
+        const okJson = (await okRes.json()) as { ok: boolean; email: string; quota?: Array<{ percentRemaining: number }> };
+        assert.equal(okJson.ok, true);
+        assert.equal(okJson.email, "reset-early@agy.test");
+        assert.deepEqual(polled, ["reset-early@agy.test"]);
+        assert.equal(okJson.quota?.[0]?.percentRemaining, 100);
+        assert.equal(rotator.accounts[1].cooldownsByModel[AGY_QUOTA_POOL_GEMINI], undefined);
+
+        const missingRes = await fetch(`${base}/${encodeURIComponent("missing@agy.test")}`, {
+          method: "POST",
+        });
+        assert.equal(missingRes.status, 404);
+
+        await rotator.disableAccount("reset-early@agy.test");
+        const disabledRes = await fetch(`${base}/${encodeURIComponent("reset-early@agy.test")}`, {
+          method: "POST",
+        });
+        assert.equal(disabledRes.status, 409);
+      } finally {
+        if (server) {
+          server.closeAllConnections?.();
+          await new Promise<void>((resolve) => server!.close(() => resolve()));
+        }
         rotator?.stopQuotaPolling();
         if (rotator?.stateSaveTimer) {
           clearTimeout(rotator.stateSaveTimer);

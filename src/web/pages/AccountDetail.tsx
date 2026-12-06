@@ -100,6 +100,11 @@ export function AccountDetail({ email, onClose }: { email: string; onClose: () =
               Start idle windows
             </AsyncButton>
           )}
+          {!inactive && (
+            <AsyncButton icon="refresh" onClick={() => actions.refreshQuota(account.email)}>
+              Refresh quota
+            </AsyncButton>
+          )}
           <TierSelect account={account} />
           <Menu label="More actions" text="More" icon="more" size="md" items={accountMenuItems(account)} />
         </div>

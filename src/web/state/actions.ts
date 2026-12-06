@@ -111,6 +111,17 @@ export const actions = {
       failure: `Could not restore ${name(email)}`,
     }),
 
+  refreshQuota: (email: string) =>
+    run(() => api.refreshQuota(email), {
+      success: (result) => (result.ok ? `Quota refreshed for ${name(email)}` : null),
+      failure: `Could not refresh quota for ${name(email)}`,
+    }).then((result) => {
+      if (result && !result.ok) {
+        toast(`Could not refresh quota for ${name(email)}: ${result.error || "upstream error"}`, "error");
+      }
+      return result;
+    }),
+
   async disable(email: string) {
     const ok = await confirmAction({
       title: `Disable ${name(email)}?`,

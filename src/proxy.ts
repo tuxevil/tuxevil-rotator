@@ -103,6 +103,7 @@ import {
   serveDisableApi,
   serveQuarantineApi,
   serveRestoreApi,
+  serveRefreshQuotaApi,
   serveRemoveAccountApi,
   serveSetTierApi,
   serveFreshWindowStartsApi,
@@ -3264,6 +3265,18 @@ export function startProxy(
         return;
       }
       void serveRestoreApi(res, rotator, email);
+      return;
+    }
+
+    if (method === "POST" && pathname.startsWith("/api/refresh-quota/")) {
+      if (!requireAdmin(req, res)) return;
+      const email = decodePathSegment(pathname.slice("/api/refresh-quota/".length));
+      if (email === null) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Invalid URL encoding" }));
+        return;
+      }
+      void serveRefreshQuotaApi(res, rotator, email);
       return;
     }
 

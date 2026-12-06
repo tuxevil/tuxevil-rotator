@@ -2,7 +2,7 @@ import type { AccessReport } from "../../model-access-api.js";
 // Typed client for the admin API. Auth rides on the HttpOnly session cookie,
 // so no token is ever handled in page JavaScript.
 
-import type { AccountTier, Config, SpendLog, VirtualKey } from "../../types.js";
+import type { AccountTier, Config, ModelQuota, SpendLog, VirtualKey } from "../../types.js";
 import type {
   ActivityResponse,
   DashboardSnapshot,
@@ -153,6 +153,13 @@ export const api = {
   disable: (email: string) => request("POST", `/api/disable/${enc(email)}`),
   quarantine: (email: string) => request("POST", `/api/quarantine/${enc(email)}`),
   restore: (email: string) => request("POST", `/api/restore/${enc(email)}`),
+  refreshQuota: (email: string) =>
+    request<{ ok: boolean; email: string; quota?: ModelQuota[]; error?: string }>(
+      "POST",
+      `/api/refresh-quota/${enc(email)}`,
+      undefined,
+      { allowNotOk: true },
+    ),
   remove: (email: string, provider?: string) =>
     request("POST", `/api/remove-account/${enc(email)}${provider ? `?provider=${enc(provider)}` : ""}`),
   setTier: (email: string, tier: AccountTier) =>

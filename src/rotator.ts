@@ -312,6 +312,7 @@ export class AccountRotator {
   private quotaPolls = new WeakMap<AccountRuntime, Promise<boolean>>();
   private quotaRepollRequested = new WeakSet<AccountRuntime>();
   private quotaRepollIncludeAgy = new WeakSet<AccountRuntime>();
+  private quotaRepollForceCooldownSync = new WeakSet<AccountRuntime>();
   private quotaPollCycle: Promise<void> | null = null;
   private lastServeQuotaRefreshAt = new WeakMap<AccountRuntime, number>();
   private static readonly SERVE_QUOTA_REFRESH_DEBOUNCE_MS = 15_000;
@@ -1440,11 +1441,15 @@ export class AccountRotator {
 
   pollAccountQuota(
     account: AccountRuntime,
-    options?: { skipAgy?: boolean },
+    options?: { skipAgy?: boolean; forceCooldownSync?: boolean },
   ): Promise<boolean> {
     const allowAgy = options?.skipAgy !== true;
+    const forceCooldownSync = options?.forceCooldownSync === true;
     if (allowAgy) {
       this.quotaRepollIncludeAgy.add(account);
+    }
+    if (forceCooldownSync) {
+      this.quotaRepollForceCooldownSync.add(account);
     }
     const inFlight = this.quotaPolls.get(account);
     if (inFlight) {
@@ -1455,14 +1460,20 @@ export class AccountRotator {
     const run = (async (): Promise<boolean> => {
       let quotaPublished = false;
       let nextAllowAgy = allowAgy;
+      let nextForceSync = forceCooldownSync;
       do {
         this.quotaRepollRequested.delete(account);
         if (this.quotaRepollIncludeAgy.delete(account)) {
           nextAllowAgy = true;
         }
+        if (this.quotaRepollForceCooldownSync.delete(account)) {
+          nextForceSync = true;
+        }
         quotaPublished =
-          (await this.pollAccountQuotaOnce(account, nextAllowAgy)) || quotaPublished;
+          (await this.pollAccountQuotaOnce(account, nextAllowAgy, nextForceSync)) ||
+          quotaPublished;
         nextAllowAgy = false;
+        nextForceSync = false;
       } while (this.quotaRepollRequested.has(account));
       return quotaPublished;
     })();
@@ -1470,6 +1481,7 @@ export class AccountRotator {
     const tracked = run.finally(() => {
       this.quotaPolls.delete(account);
       this.quotaRepollIncludeAgy.delete(account);
+      this.quotaRepollForceCooldownSync.delete(account);
     });
     this.quotaPolls.set(account, tracked);
     return tracked;
@@ -1478,6 +1490,7 @@ export class AccountRotator {
   private async pollAccountQuotaOnce(
     account: AccountRuntime,
     allowAgy = true,
+    forceCooldownSync = false,
   ): Promise<boolean> {
     if (account.disabled || account.flagged) return false;
     let quotaPublished = false;
@@ -1549,14 +1562,35 @@ export class AccountRotator {
     let cooldownChanged = false;
     if (
       account.lastPollByProvider?.[DEFAULT_PROVIDER] !== undefined ||
-      account.lastPollByProvider?.[ANTIGRAVITY_AGY_PROVIDER_ID] !== undefined
+      account.lastPollByProvider?.[ANTIGRAVITY_AGY_PROVIDER_ID] !== undefined ||
+      forceCooldownSync
     ) {
       const now = Date.now();
       for (const quota of account.quota) {
+        const supportsQuotaSync =
+          quota.providerId === DEFAULT_PROVIDER ||
+          quota.providerId === ANTIGRAVITY_AGY_PROVIDER_ID ||
+          quota.providerId === "ollama" ||
+          quota.providerId === "openai-codex" ||
+          quota.providerId === undefined;
+        if (!supportsQuotaSync) continue;
+
+        if (quota.percentRemaining > 0) {
+          const existingCooldown = account.cooldownsByModel[quota.modelKey];
+          if (
+            existingCooldown !== undefined &&
+            existingCooldown > now &&
+            (forceCooldownSync || now - account.quotaExhaustedAt >= 60_000)
+          ) {
+            delete account.cooldownsByModel[quota.modelKey];
+            cooldownChanged = true;
+          }
+          continue;
+        }
+
         if (
           (quota.providerId !== DEFAULT_PROVIDER &&
             quota.providerId !== ANTIGRAVITY_AGY_PROVIDER_ID) ||
-          quota.percentRemaining !== 0 ||
           !quota.resetTime
         ) {
           continue;
@@ -4458,6 +4492,44 @@ export class AccountRotator {
     this.log(`${email}: restored by operator`, "warn");
     this.requestWaiterDrain();
     return true;
+  }
+
+  async refreshAccountQuota(email: string): Promise<{
+    ok: boolean;
+    email: string;
+    quota?: ModelQuota[];
+    error?: string;
+  }> {
+    const account = this.accounts.find((a) => a.config.email === email);
+    if (!account) {
+      return { ok: false, email, error: "Account not found" };
+    }
+    if (account.flagged) {
+      return { ok: false, email: account.config.email, error: "Account is quarantined" };
+    }
+    if (account.disabled) {
+      return { ok: false, email: account.config.email, error: "Account is disabled" };
+    }
+    const refreshed = await this.pollAccountQuota(account, {
+      skipAgy: false,
+      forceCooldownSync: true,
+    });
+    this.reconcileExpiredQuotaWindows(account, Date.now());
+    await this.saveState();
+    this.requestWaiterDrain();
+    if (!refreshed) {
+      return {
+        ok: false,
+        email: account.config.email,
+        quota: account.quota,
+        error: "Could not refresh quota from provider",
+      };
+    }
+    return {
+      ok: true,
+      email: account.config.email,
+      quota: account.quota,
+    };
   }
 
   async updateAccountMetadata(
