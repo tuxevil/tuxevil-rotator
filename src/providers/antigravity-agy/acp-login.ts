@@ -20,12 +20,13 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { rotatorEnv } from "../../env.js";
 import { getConfigDir } from "../../paths.js";
+import { liveEmailOf } from "./identity.js";
 import { decodeAgyCredential, STANDALONE_TOKEN_FILENAME } from "./keychain.js";
 import type { AgyAccountVault, AgyVaultAccountData } from "./vault.js";
 
@@ -412,7 +413,7 @@ async function spawnAgyLoginProcess(options?: {
 
   const child = spawn(bin, ["acp", "--login"], {
     stdio: ["pipe", "pipe", "pipe"],
-    cwd: homedir(),
+    cwd: options?.homeDir ?? homedir(),
     detached: process.platform !== "win32",
     env,
   });
@@ -472,7 +473,7 @@ async function submitAgyLoginCode(
   rawResponse: string,
   timeoutMs: number,
   cleanup: () => void,
-): Promise<void> {
+): Promise<string> {
   const validated = validateLoginResponse(parsedUrl, rawResponse);
   if (!validated) {
     throw new Error(
@@ -480,25 +481,144 @@ async function submitAgyLoginCode(
     );
   }
 
+  let stdoutTail = "";
+  let stderrTail = "";
+  const appendTail = (prev: string, chunk: Buffer | string): string => {
+    const next = prev + (typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+    return next.length > 8_192 ? next.slice(-8_192) : next;
+  };
+  const onStdout = (chunk: Buffer) => {
+    stdoutTail = appendTail(stdoutTail, chunk);
+  };
+  const onStderr = (chunk: Buffer) => {
+    stderrTail = appendTail(stderrTail, chunk);
+  };
+  child.stdout.on("data", onStdout);
+  child.stderr.on("data", onStderr);
+
   child.stdin.write(`${validated}\n`, "utf8");
   child.stdin.end();
 
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error("Timed out waiting for `agy acp --login` to finish."));
-    }, timeoutMs);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("Timed out waiting for `agy acp --login` to finish."));
+      }, timeoutMs);
 
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(new Error(`agy acp --login failed with exit code ${String(code)}`));
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        if (code === 0) {
+          resolve();
+        } else {
+          const detail = (stderrTail || stdoutTail).trim().split(/\r?\n/).slice(-3).join(" | ");
+          reject(
+            new Error(
+              `agy acp --login failed with exit code ${String(code)}${detail ? `: ${detail}` : ""}`,
+            ),
+          );
+        }
+      });
+      child.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
     });
-    child.once("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-  });
+    return stdoutTail;
+  } finally {
+    child.stdout.off("data", onStdout);
+    child.stderr.off("data", onStderr);
+  }
+}
+
+const KNOWN_AGY_TOKEN_RELATIVE_PATHS: ReadonlyArray<readonly string[]> = [
+  // agy >= 1.5 CLI (`cli/acp/auth.NewBackendTokenStore` / `cliFileTokenStorage`)
+  [".gemini", "antigravity-cli", "antigravity-oauth-token"],
+  [".gemini", "antigravity-cli", "jetski-cli-oauth-token"],
+  [".gemini", "antigravity-cli", "jetski-oauth-token"],
+  // Desktop / `codeassistclient.DefaultTokenFilePath` fallback
+  [".gemini", STANDALONE_TOKEN_FILENAME],
+];
+
+async function listGeminiTreeNames(dir: string, prefix = "", depth = 0): Promise<string[]> {
+  if (depth > 2) return [];
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => null);
+  if (!entries) return [];
+  const out: string[] = [];
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      out.push(...(await listGeminiTreeNames(join(dir, entry.name), rel, depth + 1)));
+    } else if (entry.isFile()) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+async function readAgyTokenFromHome(homeDir: string): Promise<{ path: string; raw: string }> {
+  const candidates = KNOWN_AGY_TOKEN_RELATIVE_PATHS.map((parts) => join(homeDir, ...parts));
+
+  const geminiDir = join(homeDir, ".gemini");
+  const discovered = await listGeminiTreeNames(geminiDir);
+  for (const rel of discovered) {
+    if (rel.endsWith("-oauth-token")) {
+      const fullPath = join(geminiDir, rel);
+      if (!candidates.includes(fullPath)) {
+        candidates.push(fullPath);
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const raw = await readFile(candidate, "utf8");
+      if (raw.trim().length > 0) {
+        return { path: candidate, raw };
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  const foundSummary = discovered.length > 0 ? discovered.join(", ") : "(none)";
+  throw new Error(
+    `agy acp --login completed, but no saved OAuth token file was found under ${geminiDir}. Discovered files: ${foundSummary}`,
+  );
+}
+
+function normalizeAgyLoginCredential(
+  raw: string,
+  stdoutText?: string,
+): Record<string, unknown> {
+  const parsed = decodeAgyCredential(raw);
+  let normalized: Record<string, unknown>;
+
+  // cliFileTokenStorage writes `StoredToken` (`{ token: { access_token, refresh_token, ... }, id_token_email }`),
+  // while `decodeStoredToken` also accepts a bare `oauth2.Token` (`{ access_token, refresh_token, ... }`).
+  if (
+    (typeof parsed.token !== "object" || parsed.token === null) &&
+    (typeof parsed.refresh_token === "string" || typeof parsed.access_token === "string")
+  ) {
+    normalized = { token: parsed };
+  } else {
+    normalized = { ...parsed };
+  }
+
+  if (!liveEmailOf(normalized) && stdoutText) {
+    const match = /(?:Logged in|Already authenticated) as\s+([^\s<>]+@[^\s<>]+)/i.exec(
+      stdoutText,
+    );
+    const email = match?.[1]?.replace(/\.+$/, "").trim();
+    if (email) {
+      normalized.id_token_email = email;
+    }
+  }
+
+  return normalized;
 }
 
 /**
@@ -539,16 +659,15 @@ export async function startAgyAcpSession(options?: {
     parsedUrl: childRef.parsedUrl,
     async complete(rawResponse: string, vault: AgyAccountVault): Promise<AgyVaultAccountData> {
       try {
-        await submitAgyLoginCode(
+        const stdoutText = await submitAgyLoginCode(
           childRef.child,
           childRef.parsedUrl,
           rawResponse,
           options?.timeoutMs ?? LOGIN_TIMEOUT_MS,
           childRef.cleanup,
         );
-        const tokenPath = join(tempHome, ".gemini", STANDALONE_TOKEN_FILENAME);
-        const raw = await readFile(tokenPath, "utf8");
-        const credential = decodeAgyCredential(raw);
+        const { raw } = await readAgyTokenFromHome(tempHome);
+        const credential = normalizeAgyLoginCredential(raw, stdoutText);
         return await vault.absorbCredential(credential);
       } finally {
         await cleanupTemp();

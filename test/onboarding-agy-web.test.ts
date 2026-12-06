@@ -10,6 +10,7 @@ import { AgyAccountVault } from "../src/providers/antigravity-agy/vault.js";
 import {
   ANTIGRAVITY_CODE_REDIRECT_URI,
   applyBrowserSuppression,
+  startAgyAcpSession,
   supportsAcpLogin,
 } from "../src/providers/antigravity-agy/acp-login.js";
 import type { AgyLoginStore } from "../src/providers/antigravity-agy/keychain.js";
@@ -323,5 +324,85 @@ describe("CLI login Antigravity AGY and action=start flows", () => {
     assert.equal(recorder.length, 1);
     assert.equal(recorder[0].provider, "antigravity-agy");
     assert.equal((await vault.listAccounts()).length, 1);
+  });
+
+  it("reads antigravity-oauth-token from tempHome/.gemini/antigravity-cli during startAgyAcpSession", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-acp-token-path-"));
+    const vaultDir = mkdtempSync(join(tmpdir(), "agy-vault-real-path-"));
+    const email = `agy-cli-file-${Date.now()}@example.com`;
+    const fakeAgy = join(dir, "fake-agy-cli");
+    writeFileSync(
+      fakeAgy,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "acp" ] && [ "$2" = "--login" ]; then',
+        '  echo "Open this link in a browser to log in with Google:"',
+        `  echo "  https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=state-cli-123&response_type=code"`,
+        "  IFS= read -r code_line || exit 2",
+        '  if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" != "1" ]; then exit 3; fi',
+        '  mkdir -p "$HOME/.gemini/antigravity-cli"',
+        `  printf '{"token":{"access_token":"ya29.cli","token_type":"Bearer","refresh_token":"1//cli-rt"},"auth_method":"oauth-personal","id_token_email":"${email}"}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"`,
+        `  echo "Logged in as ${email}."`,
+        "  exit 0",
+        "fi",
+        "exit 1",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const vault = new AgyAccountVault({
+      dataDir: vaultDir,
+      loginStore: memoryLoginStore,
+      desktopUserDataDir: null,
+    });
+    const session = await startAgyAcpSession({ agyBin: fakeAgy, timeoutMs: 5000 });
+    assert.match(session.authorizationUrl, /state=state-cli-123/);
+
+    const account = await session.complete(
+      `${ANTIGRAVITY_CODE_REDIRECT_URI}?state=state-cli-123&code=auth-code-cli`,
+      vault,
+    );
+    assert.equal(account.email, email);
+    assert.equal(account.credential.id_token_email, email);
+    const list = await vault.listAccounts();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].email, email);
+  });
+
+  it("normalizes bare oauth2 token JSON and extracts email from stdout when omitted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-acp-bare-token-"));
+    const vaultDir = mkdtempSync(join(tmpdir(), "agy-vault-bare-"));
+    const email = `agy-bare-${Date.now()}@example.com`;
+    const fakeAgy = join(dir, "fake-agy-bare");
+    writeFileSync(
+      fakeAgy,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "acp" ] && [ "$2" = "--login" ]; then',
+        `  echo "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=bare-state&response_type=code"`,
+        "  IFS= read -r _ || exit 2",
+        '  mkdir -p "$HOME/.gemini/antigravity-cli"',
+        '  printf \'{"access_token":"ya29.bare","refresh_token":"1//bare-rt","token_type":"Bearer"}\' > "$HOME/.gemini/antigravity-cli/jetski-cli-oauth-token"',
+        `  echo "Logged in as ${email}."`,
+        "  exit 0",
+        "fi",
+        "exit 1",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const vault = new AgyAccountVault({
+      dataDir: vaultDir,
+      loginStore: memoryLoginStore,
+      desktopUserDataDir: null,
+    });
+    const session = await startAgyAcpSession({ agyBin: fakeAgy, timeoutMs: 5000 });
+    const account = await session.complete("bare-auth-code", vault);
+    assert.equal(account.email, email);
+    assert.equal((account.credential.token as { refresh_token?: string })?.refresh_token, "1//bare-rt");
   });
 });
