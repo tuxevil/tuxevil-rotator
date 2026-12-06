@@ -296,7 +296,10 @@ export function accountMenuItems(account: DashboardAccount, options: { includeOp
   const items: MenuItem[] = [];
   if (options.includeOpen) items.push({ label: "Open details", icon: "chevronRight", onSelect: () => navigate(accountPath(account.email)) });
   if (account.status !== "disabled" && account.status !== "flagged") {
-    items.push({ label: "Refresh quota", icon: "refresh", onSelect: () => void actions.refreshQuota(account.email) });
+    items.push(
+      { label: "Refresh quota", icon: "refresh", onSelect: () => void actions.refreshQuota(account.email) },
+      { label: "Check access", icon: "checkCircle", onSelect: () => void actions.probeAccess(account) },
+    );
   }
   if (account.status === "disabled") items.push({ label: "Re-enable", icon: "play", onSelect: () => void actions.enable(account.email) });
   if (account.status === "flagged") items.push({ label: "Restore to rotation", icon: "play", onSelect: () => void actions.restore(account.email) });

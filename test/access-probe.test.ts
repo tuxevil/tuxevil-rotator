@@ -132,3 +132,90 @@ it("quarantines the account on an explicit Antigravity ToS 403 during an access 
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it("auto-selects a probe model when omitted and quarantines antigravity-agy on wrapped 403 ToS", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "probe-agy-tos-"));
+  const previous = process.env.TUXEVIL_ROTATOR_DIR;
+  process.env.TUXEVIL_ROTATOR_DIR = directory;
+  await initDb();
+  const account = {
+    config: {
+      email: "probe-agy-tos@example.test",
+      provider: "antigravity-agy",
+      credentials: [{ provider: "antigravity-agy", providerAccountId: "sub-probe-agy", refreshToken: "rt" }],
+    },
+    inFlightRequests: 0,
+    disabled: false,
+    flagged: false,
+  } as AccountRuntime;
+  const sanctions: unknown[] = [];
+  let seenModel = "";
+  const rotator = {
+    getBenchmarkAccounts: () => (account.flagged ? [] : [account]),
+    getConfig: () => ({ accounts: [account.config], quotaPollIntervalMs: 300000 }),
+    getOllamaModels: () => [],
+    getCodexModels: () => [],
+    getAgyModels: () => ["gemini-4-hydrogen-low"],
+    isProviderOffForAccount: () => false,
+    ensureValidToken: async () => {},
+    startRequest: () => {},
+    finishRequest: () => {},
+    recordUpstreamAttempt: () => {},
+    quarantineAccountAfterForbidden: async (target: AccountRuntime, sanction: unknown) => {
+      target.flagged = true;
+      sanctions.push(sanction);
+    },
+  } as unknown as AccountRotator;
+  const adapter = getProviderAdapter("antigravity-agy");
+  const original = adapter.forwardRequest;
+  adapter.forwardRequest = async (_acc, body) => {
+    seenModel = body.model;
+    return {
+      endpoint: "https://127.0.0.1:42000",
+      response: new Response(
+        JSON.stringify({
+          error: {
+            code: 403,
+            status: "PERMISSION_DENIED",
+            message:
+              "transport error (PermissionDenied, HTTP 403): This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+          },
+        }),
+        { status: 403 },
+      ),
+    };
+  };
+  const server = createServer((req, res) => {
+    void serveAccessProbe(req, res, rotator);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  try {
+    const res = await fetch(`http://127.0.0.1:${address.port}`, {
+      method: "POST",
+      body: JSON.stringify({
+        accountId: getAccountIdentity(account.config),
+        provider: "antigravity-agy",
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { status: number; model: string; quarantined?: boolean };
+    assert.equal(seenModel, "gemini-4-hydrogen-low");
+    assert.equal(body.model, "gemini-4-hydrogen-low");
+    assert.equal(body.status, 403);
+    assert.equal(body.quarantined, true);
+    assert.deepEqual(sanctions, [
+      { operation: "access-probe", httpStatus: 403, googleStatus: "PERMISSION_DENIED" },
+    ]);
+  } finally {
+    adapter.forwardRequest = original;
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await closeDb();
+    if (previous === undefined) delete process.env.TUXEVIL_ROTATOR_DIR;
+    else process.env.TUXEVIL_ROTATOR_DIR = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});

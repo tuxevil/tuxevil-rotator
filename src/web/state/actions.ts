@@ -122,6 +122,45 @@ export const actions = {
       return result;
     }),
 
+  probeAccess: (account: { id?: string; email: string; provider?: string }) => {
+    const accountId = account.id;
+    if (!accountId) {
+      toast(`Cannot check access for ${name(account.email)}: missing account ID`, "error");
+      return Promise.resolve(null);
+    }
+    const providers = providerIds(account);
+    const provider =
+      providers.find((p) => p === "antigravity-agy") ??
+      providers.find((p) => p === "google-antigravity") ??
+      providers[0] ??
+      "antigravity-agy";
+    return run(() => api.probeAccess(accountId, provider), {
+      success: (result) => {
+        if (result.quarantined || result.error) return null;
+        if (result.kind === "success") {
+          return `${name(account.email)} is healthy (200${result.model ? ` via ${result.model}` : ""})`;
+        }
+        return null;
+      },
+      failure: `Could not check access for ${name(account.email)}`,
+    }).then((result) => {
+      if (!result) return null;
+      if (result.quarantined) {
+        toast(`${name(account.email)} is banned (403 Terms of Service) and has been quarantined`, "error");
+      } else if (result.error) {
+        toast(`Access check for ${name(account.email)}: ${result.error}`, "error");
+      } else if (result.kind === "quota") {
+        toast(`${name(account.email)} is not banned, but quota is exhausted (429)`, "info");
+      } else if (result.kind !== "success") {
+        toast(
+          `Access check for ${name(account.email)} returned HTTP ${result.status ?? "error"} (${result.kind || "unknown"})`,
+          "error",
+        );
+      }
+      return result;
+    });
+  },
+
   async disable(email: string) {
     const ok = await confirmAction({
       title: `Disable ${name(email)}?`,

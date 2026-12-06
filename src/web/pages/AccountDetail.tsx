@@ -101,9 +101,14 @@ export function AccountDetail({ email, onClose }: { email: string; onClose: () =
             </AsyncButton>
           )}
           {!inactive && (
-            <AsyncButton icon="refresh" onClick={() => actions.refreshQuota(account.email)}>
-              Refresh quota
-            </AsyncButton>
+            <>
+              <AsyncButton icon="refresh" onClick={() => actions.refreshQuota(account.email)}>
+                Refresh quota
+              </AsyncButton>
+              <AsyncButton icon="checkCircle" onClick={() => actions.probeAccess(account)}>
+                Check access
+              </AsyncButton>
+            </>
           )}
           <TierSelect account={account} />
           <Menu label="More actions" text="More" icon="more" size="md" items={accountMenuItems(account)} />

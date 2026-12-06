@@ -33,14 +33,38 @@ export async function serveAccessProbe(req: IncomingMessage, res: ServerResponse
   running = true;
   try {
     const input = JSON.parse((await readLimitedBody(req, 4096)).toString("utf8"));
-    const { accountId, provider, model } = input;
+    const { accountId, provider } = input;
+    const rawModel = input.model;
     if (input.allowUnadvertised !== undefined && typeof input.allowUnadvertised !== "boolean") { send(400, { error: "allowUnadvertised must be boolean" }); return; }
     const diagnosticOverride = input.allowUnadvertised === true;
-    if (typeof accountId !== "string" || typeof provider !== "string" || !isKnownProvider(provider) || typeof model !== "string" || model.length > 256) { send(400, { error: "Invalid account, provider or model" }); return; }
+    if (
+      typeof accountId !== "string" ||
+      typeof provider !== "string" ||
+      !isKnownProvider(provider) ||
+      (rawModel !== undefined && (typeof rawModel !== "string" || rawModel.length === 0 || rawModel.length > 256))
+    ) {
+      send(400, { error: "Invalid account, provider or model" });
+      return;
+    }
     const account = rotator.getBenchmarkAccounts().find(a => getAccountIdentity(a.config) === accountId);
     const providers = account?.config.credentials?.map(c => c.provider) ?? [account?.config.provider ?? "google-antigravity"];
     if (!account || !providers.includes(provider)) { send(400, { error: "Account/provider unavailable", reason: "account-unavailable" }); return; }
-    if (!listCatalogModels(rotator).some(m => m.providerId === provider && m.id === model)) { send(400, { error: "Model is not in the provider catalog" }); return; }
+    const adapter = getProviderAdapter(provider);
+    const providerModels = listCatalogModels(rotator).filter(m => m.providerId === provider);
+    let model: string;
+    if (rawModel !== undefined) {
+      if (!providerModels.some(m => m.id === rawModel)) { send(400, { error: "Model is not in the provider catalog" }); return; }
+      model = rawModel;
+    } else {
+      const benchmarkModel = adapter.getBenchmark(account).body.model;
+      const enabledModels = providerModels.filter(m => !isProviderModelOff(rotator, provider, m.id));
+      const picked =
+        enabledModels.find(m => m.id === benchmarkModel) ??
+        enabledModels.find(m => /(?:^|-)(?:low|lite|flash|mini|medium)$/i.test(m.id)) ??
+        enabledModels[0] ??
+        providerModels[0];
+      model = picked?.id || benchmarkModel;
+    }
     const unavailable = account.invalidProviders?.[provider] ? "credential-unavailable" : rotator.isProviderOffForAccount(account, provider) ? "provider-disabled" : isProviderModelOff(rotator, provider, model) ? "model-disabled" : account.inFlightRequests >= (rotator.getConfig().maxConcurrentRequestsPerAccount ?? 5) ? "account-busy" : null;
     if (unavailable) { send(409, { error: "Probe unavailable", reason: unavailable }); return; }
     const catalog = provider === "google-antigravity" ? antigravityCatalogEvidence(account.config, rotator.getConfig().quotaPollIntervalMs) : undefined;
@@ -48,7 +72,6 @@ export async function serveAccessProbe(req: IncomingMessage, res: ServerResponse
     if (catalog && catalogState !== "advertised" && !diagnosticOverride) {
       send(409, { error: "Account catalog does not currently advertise this model", reason: catalog.freshness === "fresh" ? "model-not-advertised" : `catalog-${catalog.freshness}`, catalogAvailability: { state: catalogState, source: catalog.source, observedAt: catalog.observedAt, expiresAt: catalog.expiresAt } }); return;
     }
-    const adapter = getProviderAdapter(provider);
     const body = structuredClone(adapter.getBenchmark(account).body);
     body.model = model;
     body.request = { ...(isRecord(body.request) ? body.request : {}), ...(provider === "google-antigravity" ? {} : { model }), ...(provider === "ollama" || provider === "opencode-zen" ? { stream: false } : {}) };

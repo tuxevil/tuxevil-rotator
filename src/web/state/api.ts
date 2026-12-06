@@ -18,6 +18,17 @@ export interface EffortRouteBody {
   targets: Record<string, string>;
 }
 
+export interface AccessProbeResult {
+  provider?: string;
+  model?: string;
+  kind?: string;
+  status?: number | null;
+  quarantined?: boolean;
+  durationMs?: number;
+  error?: string;
+  reason?: string;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -158,6 +169,18 @@ export const api = {
       "POST",
       `/api/refresh-quota/${enc(email)}`,
       undefined,
+      { allowNotOk: true },
+    ),
+  probeAccess: (accountId: string, provider: string, model?: string) =>
+    request<AccessProbeResult>(
+      "POST",
+      "/api/model-access/probe",
+      {
+        accountId,
+        provider,
+        ...(model ? { model } : {}),
+        allowUnadvertised: true,
+      },
       { allowNotOk: true },
     ),
   remove: (email: string, provider?: string) =>
