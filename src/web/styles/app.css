@@ -2914,6 +2914,10 @@ a.hero-metric:hover {
   box-shadow: var(--shadow-sm);
 }
 
+.account-card:has([aria-expanded="true"]) {
+  z-index: 20;
+}
+
 /* A faint glow in the status color marks cards that are doing something. */
 .account-card::before {
   content: "";

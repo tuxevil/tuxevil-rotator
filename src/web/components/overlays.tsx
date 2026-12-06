@@ -3,6 +3,7 @@
 // Escape closes it and focus returns to the opener.
 
 import type { ComponentChildren, JSX } from "preact";
+import { createPortal } from "preact/compat";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { confirmRequest, dismissToast, toasts } from "../state/actions.js";
 import { Button } from "./ui.js";
@@ -134,6 +135,16 @@ function layerStyle(position: LayerPosition): Record<string, string> {
 }
 
 /**
+ * Render floating menus/popovers outside card/table stacking contexts (`isolation: isolate`,
+ * `z-index`, `overflow`) while staying inside an open `<dialog>` so Top Layer overlays keep
+ * their own menus clickable above the backdrop.
+ */
+function renderFloatingLayer(node: JSX.Element, anchor: HTMLElement | null): JSX.Element {
+  if (typeof document === "undefined" || !document.body) return node;
+  return createPortal(node, anchor?.closest("dialog") ?? document.body);
+}
+
+/**
  * A floating layer anchored to a trigger button: closes on an outside
  * pointer, Escape, scroll or resize, and returns focus to the trigger.
  */
@@ -261,52 +272,55 @@ export function Menu({
           </>
         )}
       </button>
-      {layer.open && layer.position && (
-        <div
-          ref={layer.layerRef}
-          class={`menu menu-${placement}`}
-          role="menu"
-          aria-label={label}
-          style={layerStyle(layer.position)}
-          onKeyDown={onMenuKey}
-        >
-          {header && <div class="menu-header">{header}</div>}
-          {items.map((item, i) => {
-            if (item === "separator") return <div key={`sep-${i}`} class="menu-sep" role="separator" />;
-            if ("heading" in item)
+      {layer.open &&
+        layer.position &&
+        renderFloatingLayer(
+          <div
+            ref={layer.layerRef}
+            class={`menu menu-${placement}`}
+            role="menu"
+            aria-label={label}
+            style={layerStyle(layer.position)}
+            onKeyDown={onMenuKey}
+          >
+            {header && <div class="menu-header">{header}</div>}
+            {items.map((item, i) => {
+              if (item === "separator") return <div key={`sep-${i}`} class="menu-sep" role="separator" />;
+              if ("heading" in item)
+                return (
+                  <div key={`h-${item.heading}`} class="menu-heading" role="presentation">
+                    {item.heading}
+                  </div>
+                );
+              const role =
+                item.checked === undefined ? "menuitem" : item.kind === "checkbox" ? "menuitemcheckbox" : "menuitemradio";
               return (
-                <div key={`h-${item.heading}`} class="menu-heading" role="presentation">
-                  {item.heading}
-                </div>
+                <button
+                  key={item.label}
+                  type="button"
+                  role={role}
+                  aria-checked={item.checked}
+                  class={`menu-item${item.danger ? " is-danger" : ""}${item.checked ? " is-checked" : ""}`}
+                  disabled={item.disabled}
+                  onClick={() => {
+                    layer.close(true);
+                    item.onSelect();
+                  }}
+                >
+                  <span class="menu-icon">{item.icon ? <Icon name={item.icon} size={15} /> : null}</span>
+                  <span class="menu-label">{item.label}</span>
+                  {item.hint && <span class="menu-hint">{item.hint}</span>}
+                  {item.checked && (
+                    <span class="menu-check">
+                      <Icon name="check" size={14} strokeWidth={2.25} />
+                    </span>
+                  )}
+                </button>
               );
-            const role =
-              item.checked === undefined ? "menuitem" : item.kind === "checkbox" ? "menuitemcheckbox" : "menuitemradio";
-            return (
-              <button
-                key={item.label}
-                type="button"
-                role={role}
-                aria-checked={item.checked}
-                class={`menu-item${item.danger ? " is-danger" : ""}${item.checked ? " is-checked" : ""}`}
-                disabled={item.disabled}
-                onClick={() => {
-                  layer.close(true);
-                  item.onSelect();
-                }}
-              >
-                <span class="menu-icon">{item.icon ? <Icon name={item.icon} size={15} /> : null}</span>
-                <span class="menu-label">{item.label}</span>
-                {item.hint && <span class="menu-hint">{item.hint}</span>}
-                {item.checked && (
-                  <span class="menu-check">
-                    <Icon name="check" size={14} strokeWidth={2.25} />
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
+            })}
+          </div>,
+          layer.buttonRef.current,
+        )}
     </span>
   );
 }
@@ -344,17 +358,20 @@ export function Popover({
       >
         {trigger}
       </button>
-      {layer.open && layer.position && (
-        <div
-          ref={layer.layerRef}
-          class={`popover popover-${placement}${className ? ` ${className}` : ""}`}
-          role="dialog"
-          aria-label={label}
-          style={layerStyle(layer.position)}
-        >
-          {children(() => layer.close(true))}
-        </div>
-      )}
+      {layer.open &&
+        layer.position &&
+        renderFloatingLayer(
+          <div
+            ref={layer.layerRef}
+            class={`popover popover-${placement}${className ? ` ${className}` : ""}`}
+            role="dialog"
+            aria-label={label}
+            style={layerStyle(layer.position)}
+          >
+            {children(() => layer.close(true))}
+          </div>,
+          layer.buttonRef.current,
+        )}
     </span>
   );
 }

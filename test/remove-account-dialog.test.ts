@@ -58,8 +58,12 @@ globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
 }) as typeof setInterval;
 
 const overlaysPath = "../src/web/components/overlays.js";
-const { ConfirmHost } = (await import(overlaysPath)) as {
+const { ConfirmHost, Menu } = (await import(overlaysPath)) as {
   ConfirmHost: preact.FunctionComponent;
+  Menu: preact.FunctionComponent<{
+    label: string;
+    items: Array<{ label: string; onSelect: () => void }>;
+  }>;
 };
 const { actions, confirmRequest } = await import("../src/web/state/actions.js");
 const { api } = await import("../src/web/state/api.js");
@@ -78,10 +82,72 @@ describe("Multi-provider Remove account prompt and .account-card stacking", () =
     confirmRequest.value = null;
   });
 
-  it("sets z-index: 1 on .account-card", () => {
+  it("lifts active .account-card and portals Menu outside card stacking context (while staying in dialog)", async () => {
     const css = readFileSync(join(process.cwd(), "src/web/styles/app.css"), "utf8");
-    const block = /\.account-card\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
-    assert.match(block, /\bz-index:\s*1\s*;/);
+    assert.match(css, /\.account-card:has\(\[aria-expanded="true"\]\)\s*\{[^}]*z-index:\s*20\s*;/);
+
+    const host = document.createElement("div");
+    const card = document.createElement("article");
+    card.className = "account-card";
+    host.append(card);
+    document.body.append(host);
+    try {
+      await act(() => {
+        render(
+          preact.createElement(Menu, {
+            label: "Actions",
+            items: [{ label: "Remove account…", onSelect: () => undefined }],
+          }),
+          card,
+        );
+      });
+      const trigger = card.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]');
+      assert.ok(trigger);
+      trigger.getBoundingClientRect = () =>
+        ({ top: 10, bottom: 40, left: 10, right: 100, width: 90, height: 30 }) as DOMRect;
+      await act(() => {
+        trigger.click();
+      });
+
+      const menu = document.body.querySelector<HTMLElement>('[role="menu"]');
+      assert.ok(menu, "menu should be rendered");
+      assert.equal(menu.parentElement, document.body, "menu inside card must portal to document.body above sibling cards");
+      assert.equal(card.querySelector('[role="menu"]'), null);
+    } finally {
+      await act(() => {
+        render(null, card);
+      });
+      host.remove();
+    }
+
+    const dialog = document.createElement("dialog");
+    document.body.append(dialog);
+    try {
+      await act(() => {
+        render(
+          preact.createElement(Menu, {
+            label: "Drawer Actions",
+            items: [{ label: "Remove account…", onSelect: () => undefined }],
+          }),
+          dialog,
+        );
+      });
+      const trigger = dialog.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]');
+      assert.ok(trigger);
+      trigger.getBoundingClientRect = () =>
+        ({ top: 10, bottom: 40, left: 10, right: 100, width: 90, height: 30 }) as DOMRect;
+      await act(() => {
+        trigger.click();
+      });
+
+      const menu = dialog.querySelector<HTMLElement>('[role="menu"]');
+      assert.ok(menu, "menu opened inside dialog must stay inside dialog top layer");
+    } finally {
+      await act(() => {
+        render(null, dialog);
+      });
+      dialog.remove();
+    }
   });
 
   it("asks which provider to remove or both when the email belongs to two providers", async () => {
