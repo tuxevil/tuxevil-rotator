@@ -71,7 +71,6 @@ export async function forwardUnaryWithPreheaderGrace(params: {
     ),
     new Promise<RaceOutcome>((resolve) => {
       timer = setTimeout(() => resolve({ kind: "pending" }), graceMs);
-      timer.unref?.();
     }),
   ]);
   if (timer) clearTimeout(timer);
