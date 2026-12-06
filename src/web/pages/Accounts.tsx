@@ -17,7 +17,7 @@ import {
   type AccountFilter,
   type AccountSortKey,
 } from "../lib/accounts.js";
-import { formatCount, formatDuration, pluralize } from "../lib/format.js";
+import { formatCount, formatDateTime, formatDuration, pluralize } from "../lib/format.js";
 import {
   accountStatus,
   accountDisplayStatus,
@@ -610,6 +610,7 @@ export const AccountCard = memo(function AccountCard({
 function CardStatus({ account, maxConcurrent }: { account: DashboardAccount; maxConcurrent: number }): JSX.Element | null {
   const displayStatus = accountDisplayStatus(account);
   const problem = (displayStatus === "error" || displayStatus === "flagged") && account.lastError;
+  const flaggedAt = displayStatus === "flagged" ? account.flaggedAt : null;
   const action =
     displayStatus === "flagged" ? (
       <AsyncButton size="sm" variant="primary" icon="play" onClick={() => actions.restore(account.email)}>
@@ -623,12 +624,20 @@ function CardStatus({ account, maxConcurrent }: { account: DashboardAccount; max
   if (problem || action) {
     return (
       <div class={`card-status${problem ? " is-problem" : ""}`}>
-        {problem && (
-          <p class="card-status-text" title={masker.value.text(account.lastError ?? "")}>
-            {masker.value.text(account.lastError ?? "")}
-          </p>
-        )}
-        {!problem && <p class="card-status-text">{accountStatus(displayStatus).description}</p>}
+        <div class="card-status-body">
+          {problem && (
+            <p class="card-status-text" title={masker.value.text(account.lastError ?? "")}>
+              {masker.value.text(account.lastError ?? "")}
+            </p>
+          )}
+          {!problem && <p class="card-status-text">{accountStatus(displayStatus).description}</p>}
+          {flaggedAt && (
+            <p class="card-status-meta" title={new Date(flaggedAt).toLocaleString()}>
+              Detected <time dateTime={new Date(flaggedAt).toISOString()}>{formatDateTime(flaggedAt)}</time> ·{" "}
+              <RelativeTime ts={flaggedAt} />
+            </p>
+          )}
+        </div>
         {action}
       </div>
     );
@@ -730,7 +739,23 @@ function StatusDetail({ account, maxConcurrent }: { account: DashboardAccount; m
     const remaining = until - now.value;
     if (remaining > 0) return <div class="cell-sub num">Back in {formatDuration(remaining)}</div>;
   }
-  if ((displayStatus === "error" || displayStatus === "flagged") && account.lastError)
+  if (displayStatus === "flagged" && (account.lastError || account.flaggedAt))
+    return (
+      <>
+        {account.lastError && (
+          <div class="cell-sub truncate" title={masker.value.text(account.lastError)}>
+            {masker.value.text(account.lastError)}
+          </div>
+        )}
+        {account.flaggedAt && (
+          <div class="cell-sub" title={new Date(account.flaggedAt).toLocaleString()}>
+            Detected{" "}
+            <time dateTime={new Date(account.flaggedAt).toISOString()}>{formatDateTime(account.flaggedAt)}</time>
+          </div>
+        )}
+      </>
+    );
+  if (displayStatus === "error" && account.lastError)
     return (
       <div class="cell-sub truncate" title={masker.value.text(account.lastError)}>
         {masker.value.text(account.lastError)}

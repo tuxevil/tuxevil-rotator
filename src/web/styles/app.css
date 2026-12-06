@@ -3073,6 +3073,14 @@ a.hero-metric:hover {
   margin-top: 2px;
 }
 
+.card-status-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
 .card-status-text {
   flex: 1;
   min-width: 0;
@@ -3081,6 +3089,12 @@ a.hero-metric:hover {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   word-break: break-word;
+}
+
+.card-status-meta {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-3);
 }
 
 .card-status.is-problem .card-status-text {

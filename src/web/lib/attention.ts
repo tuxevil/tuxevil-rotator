@@ -21,6 +21,8 @@ export interface AttentionItem {
   hint?: string | null;
   /** Countdown target shown next to the title. */
   until?: number | null;
+  /** Timestamp when an account flag/ban was detected. */
+  detectedAt?: number | null;
   chips?: Array<{ label: string; tone: "ok" | "bad" | "neutral" }>;
   actions: AttentionAction[];
 }
@@ -210,6 +212,7 @@ export function buildAttention(
         id: `flagged:${account.email}`,
         severity: "critical",
         title: `${name(account.email)} is quarantined`,
+        ...(account.flaggedAt ? { detectedAt: account.flaggedAt } : {}),
         detail: truncate(
           account.lastError ||
             "Flagged after a provider enforcement signal. Keep it out of rotation until the provider restores access.",

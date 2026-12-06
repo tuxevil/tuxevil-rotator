@@ -7,7 +7,7 @@ import { useMemo, useState } from "preact/hooks";
 import type { DashboardOverview } from "../../dashboard-types.js";
 import { buildAttention, SEVERITY_ICON, SEVERITY_TONE, type AttentionAction, type AttentionItem } from "../lib/attention.js";
 import { buildProviderGroups, type ProviderGroup, type ModelPool } from "../lib/pools.js";
-import { formatClock, formatCompact, formatCount, formatDuration, formatMs, formatUsd, pluralize } from "../lib/format.js";
+import { formatClock, formatCompact, formatCount, formatDateTime, formatDuration, formatMs, formatUsd, pluralize } from "../lib/format.js";
 import {
   canServe,
   isCooling,
@@ -242,6 +242,14 @@ function AttentionRow({ item }: { item: AttentionItem }): JSX.Element {
           {item.until && item.until > now.value && (
             <span class="muted">
               · <Countdown until={item.until} /> left
+            </span>
+          )}
+          {item.detectedAt && (
+            <span class="muted" title={new Date(item.detectedAt).toLocaleString()}>
+              · Detected{" "}
+              <time dateTime={new Date(item.detectedAt).toISOString()}>
+                {formatDateTime(item.detectedAt)}
+              </time>
             </span>
           )}
         </div>

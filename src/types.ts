@@ -703,6 +703,7 @@ export interface AccountRuntime {
   consecutiveErrors: number;
   disabled: boolean; // permanently disabled (revoked token, etc.)
   flagged: boolean; // flagged for infringement/abuse by Google
+  flaggedAt?: number; // epoch ms when the flag/ban was first detected
   inFlightRequests: number;
   inFlightByModel: Record<string, number>;
   allowFreshWindowStartsOverride: boolean;
@@ -794,6 +795,7 @@ export interface PersistedState {
       quotaExhaustedAt: number;
       disabled: boolean;
       flagged: boolean;
+      flaggedAt?: number | null;
       flagReason?: string | null;
       antigravitySanction?: AntigravitySanction;
       allowFreshWindowStartsOverride?: boolean;
@@ -930,6 +932,7 @@ export interface AccountStatus {
   cooldownsByModel: Record<string, number>;
   lastUsed: number;
   lastError: string | null;
+  flaggedAt?: number | null;
   antigravitySanction?: AntigravitySanction;
   consecutiveErrors: number;
   hasValidToken: boolean;

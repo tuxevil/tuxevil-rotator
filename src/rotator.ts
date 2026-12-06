@@ -1008,6 +1008,11 @@ export class AccountRotator {
             const sanction = saved.antigravitySanction;
             account.antigravitySanction = sanction;
             account.lastError = sanction ? antigravityQuarantineReason(sanction.operation) : saved.flagReason ?? null;
+            if (typeof saved.flaggedAt === "number" && Number.isFinite(saved.flaggedAt) && saved.flaggedAt > 0) {
+              account.flaggedAt = saved.flaggedAt;
+            }
+          } else {
+            delete account.flaggedAt;
           }
           account.allowFreshWindowStartsOverride =
             saved.allowFreshWindowStartsOverride ?? false;
@@ -1235,6 +1240,7 @@ export class AccountRotator {
         quotaExhaustedAt: account.quotaExhaustedAt,
         disabled: account.disabled,
         flagged: account.flagged,
+        ...(account.flagged && account.flaggedAt ? { flaggedAt: account.flaggedAt } : {}),
         flagReason: account.flagged ? account.lastError : null,
         antigravitySanction: account.flagged ? account.antigravitySanction : undefined,
         allowFreshWindowStartsOverride: account.allowFreshWindowStartsOverride,
@@ -4429,6 +4435,7 @@ export class AccountRotator {
     }
     account.disabled = false;
     account.flagged = false;
+    delete account.flaggedAt;
     account.consecutiveErrors = 0;
     account.lastError = null;
     account.cooldownsByModel = {};
@@ -4456,7 +4463,9 @@ export class AccountRotator {
   ): Promise<boolean> {
     const account = this.accounts.find((a) => a.config.email === email);
     if (!account) return false;
+    const wasFlagged = account.flagged;
     account.flagged = true;
+    if (!wasFlagged || !account.flaggedAt) account.flaggedAt = Date.now();
     if (!account.antigravitySanction && !account.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX)) {
       account.lastError = reason;
     }
@@ -4470,6 +4479,7 @@ export class AccountRotator {
   async quarantineAccountAfterForbidden(account: AccountRuntime, sanction: AntigravitySanction): Promise<void> {
     if (account.antigravitySanction) return;
     account.flagged = true;
+    if (!account.flaggedAt) account.flaggedAt = Date.now();
     account.antigravitySanction = sanction;
     account.lastError = antigravityQuarantineReason(sanction.operation);
     this.reconcileDynamicCatalog();
@@ -4484,6 +4494,7 @@ export class AccountRotator {
     if (!account) return false;
     account.disabled = false;
     account.flagged = false;
+    delete account.flaggedAt;
     account.consecutiveErrors = 0;
     account.lastError = null;
     delete account.antigravitySanction;
@@ -5036,6 +5047,7 @@ export class AccountRotator {
     reason: string,
     options: { triggerProtectivePause?: boolean } = {},
   ): void {
+    if (!account.flagged || !account.flaggedAt) account.flaggedAt = Date.now();
     account.flagged = true;
     account.lastError = reason;
     account.inFlightRequests = 0;
@@ -5537,6 +5549,7 @@ export class AccountRotator {
         cooldownsByModel: a.cooldownsByModel,
         lastUsed: a.lastUsed,
         lastError: a.lastError,
+        ...(a.flagged && a.flaggedAt ? { flaggedAt: a.flaggedAt } : {}),
         antigravitySanction: a.flagged ? a.antigravitySanction : undefined,
         consecutiveErrors: a.consecutiveErrors,
         hasValidToken: !!(a.accessToken && a.tokenExpires > now),
@@ -5885,6 +5898,7 @@ export class AccountRotator {
       existing.disabled = false;
       if (!keepQuarantine) {
         existing.flagged = false;
+        delete existing.flaggedAt;
         existing.lastError = null;
       }
       existing.consecutiveErrors = 0;

@@ -1080,17 +1080,22 @@ describe("v2 routing and status", () => {
       }
       assert.equal(calls.length, expectedInitialCalls, "no additional calls to the provider after a sanction");
       assert.equal(account.flagged, true);
+      assert.equal(typeof account.flaggedAt, "number");
+      assert.ok(account.flaggedAt > 0, "records ban detection timestamp");
       assert.equal(account.invalidProviders?.["google-antigravity"], undefined);
       assert.match(account.lastError, new RegExp(`^Quarantined after 403 \\(${source}\\): .*violation of Terms of Service`));
       assert.deepEqual(account.antigravitySanction, { operation: source, httpStatus: 403, googleStatus: "PERMISSION_DENIED" });
       const saved = JSON.parse(readFileSync(join(testDir, "state.json"), "utf-8"));
       assert.equal(saved.accounts[email].flagged, true, "quarantine is written before the request completes");
+      assert.equal(saved.accounts[email].flaggedAt, account.flaggedAt);
       assert.equal(saved.accounts[email].flagReason, account.lastError);
       assert.deepEqual(saved.accounts[email].antigravitySanction, account.antigravitySanction);
 
       const restarted = new AccountRotator(config) as any;
       restarted.stopQuotaPolling();
       assert.equal(restarted.accounts[0].flagged, true);
+      assert.equal(restarted.accounts[0].flaggedAt, account.flaggedAt);
+      assert.equal(restarted.getStatus().accounts[0].flaggedAt, account.flaggedAt);
       assert.equal(restarted.accounts[0].lastError, account.lastError);
       assert.deepEqual(restarted.accounts[0].antigravitySanction, account.antigravitySanction);
       assert.equal(restarted.getStatus().protectivePauseRemaining, 0);
@@ -1108,8 +1113,11 @@ describe("v2 routing and status", () => {
         t.mock.method(restarted, "pollAllQuotas", async () => {});
         await restarted.addOrUpdateAccount({ ...config.accounts![0], refreshToken: "new-refresh-token" });
         assert.equal(restarted.getStatus().accounts[0].status, "flagged", "OAuth login cannot lift a provider sanction");
+        assert.equal(restarted.getStatus().accounts[0].flaggedAt, account.flaggedAt, "OAuth login preserves original ban timestamp");
         assert.equal(await restarted.restoreAccount(email), true);
         assert.equal(restarted.accounts[0].flagged, false, "explicit restore clears the local quarantine");
+        assert.equal(restarted.accounts[0].flaggedAt, undefined);
+        assert.equal(restarted.getStatus().accounts[0].flaggedAt, undefined);
         assert.equal(restarted.accounts[0].antigravitySanction, undefined);
       }
     });
