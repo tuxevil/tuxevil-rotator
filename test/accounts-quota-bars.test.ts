@@ -209,21 +209,28 @@ describe("Accounts Cards & List quota bars", () => {
     const cardMeters = collectNodes(cardTree, (el) => el.type === "span" && el.props.role === "meter");
     const rowMeters = collectNodes(rowTree, (el) => el.type === "span" && el.props.role === "meter");
 
-    // 6 pools + 6 windows (2 gem + 2 claude + 2 codex) = 12 Meter bars in BOTH views
-    assert.equal(cardMeters.length, 12);
-    assert.equal(rowMeters.length, 12);
+    // Pools with windows render their window bars directly (no duplicate summary bar):
+    // agy:gemini (2) + agy:claude (2) + ollama monthly (1) + ollama session (1) + codex (2) + zen (1) = 9 bars
+    assert.equal(cardMeters.length, 9);
+    assert.equal(rowMeters.length, 9);
 
     const cardLabels = cardMeters.map((m) => String(m.props["aria-label"]));
     const rowLabels = rowMeters.map((m) => String(m.props["aria-label"]));
     for (const expected of [
       "Gemini Models Five Hour Limit quota",
       "Gemini Models Weekly Limit quota",
+      "Claude and GPT models Five Hour Limit quota",
       "Claude and GPT models Weekly Limit quota",
+      "Monthly quota",
+      "Session quota",
+      "Codex 5h window quota",
       "Codex 7d window quota",
       "Zen quota",
     ]) {
       assert.ok(cardLabels.includes(expected), `Card missing bar for: ${expected}`);
       assert.ok(rowLabels.includes(expected), `Row missing bar for: ${expected}`);
     }
+    assert.ok(!cardLabels.includes("Gemini Models quota"), "Card must not render duplicate summary bar when windows exist");
+    assert.ok(!rowLabels.includes("Gemini Models quota"), "Row must not render duplicate summary bar when windows exist");
   });
 });

@@ -414,6 +414,7 @@ export const AccountRow = memo(function AccountRow({
           <div class="mini-pools">
             {pools.map((q) => {
               const providerInvalid = isQuotaProviderInvalid(account, q);
+              const hasWindows = !providerInvalid && Boolean(q.windows && q.windows.length > 0);
               const resetAt = q.resetTime ? Date.parse(q.resetTime) : null;
               const windowSummary = q.windows?.length
                 ? q.windows.map((w) => `${windowShortLabel(w)}: ${w.percentRemaining}%`).join(" · ")
@@ -428,29 +429,37 @@ export const AccountRow = memo(function AccountRow({
                       : `${q.displayName}: ${q.percentRemaining}% left · ${windowSummary}`
                   }
                 >
-                  <div class="mini-pool">
-                    <span class="mini-pool-name">{q.displayName}</span>
-                    {providerInvalid ? (
-                      <Meter value={null} label={`${q.displayName} cached quota`} size="sm" />
-                    ) : (
-                      <Meter value={q.percentRemaining} label={`${q.displayName} quota`} size="sm" />
-                    )}
-                    <span class={`num${providerInvalid ? " muted" : ""}`}>
-                      {providerInvalid ? "—" : `${q.percentRemaining}%`}
-                    </span>
-                    <span class="mini-pool-when">
+                  {hasWindows ? (
+                    <>
+                      <div class="mini-pool-head">
+                        <span class="mini-pool-name">{q.displayName}</span>
+                      </div>
+                      <QuotaWindowBars quota={q} variant="row" />
+                    </>
+                  ) : (
+                    <div class="mini-pool">
+                      <span class="mini-pool-name">{q.displayName}</span>
                       {providerInvalid ? (
-                        <span class="muted">Cached</span>
-                      ) : q.timerType !== "fresh" && resetAt && resetAt > now.value ? (
-                        <Countdown until={resetAt} />
-                      ) : q.timerType === "fresh" ? (
-                        <span class="muted">Idle</span>
+                        <Meter value={null} label={`${q.displayName} cached quota`} size="sm" />
                       ) : (
-                        <span class="muted">—</span>
+                        <Meter value={q.percentRemaining} label={`${q.displayName} quota`} size="sm" />
                       )}
-                    </span>
-                  </div>
-                  {!providerInvalid && <QuotaWindowBars quota={q} variant="row" />}
+                      <span class={`num${providerInvalid ? " muted" : ""}`}>
+                        {providerInvalid ? "—" : `${q.percentRemaining}%`}
+                      </span>
+                      <span class="mini-pool-when">
+                        {providerInvalid ? (
+                          <span class="muted">Cached</span>
+                        ) : q.timerType !== "fresh" && resetAt && resetAt > now.value ? (
+                          <Countdown until={resetAt} />
+                        ) : q.timerType === "fresh" ? (
+                          <span class="muted">Idle</span>
+                        ) : (
+                          <span class="muted">—</span>
+                        )}
+                      </span>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -647,6 +656,29 @@ function CardQuota({ account, quota, inactive }: { account: DashboardAccount; qu
         .map((w) => `${windowShortLabel(w)}: ${w.percentRemaining}%${w.active && w.resetTime ? ` (active)` : ""}`)
         .join(" · ")
     : timerLabel(quota.timerType);
+  const hasWindows = !providerInvalid && Boolean(quota.windows && quota.windows.length > 0);
+  const canStart =
+    !providerInvalid &&
+    idle &&
+    !inactive &&
+    inFlight === 0 &&
+    isKickstartable(quota, overview.value?.operatorControls.googleKickstartEnabled === true);
+
+  if (hasWindows) {
+    return (
+      <li
+        class="card-quota is-grouped"
+        title={`${quota.displayName}: ${quota.percentRemaining}% left · ${windowTitle}`}
+      >
+        <div class="card-quota-head">
+          <span class="card-quota-name">{quota.displayName}</span>
+          {canStart && <span class="card-quota-when">{when}</span>}
+        </div>
+        <QuotaWindowBars quota={quota} variant="card" />
+      </li>
+    );
+  }
+
   return (
     <li class={`card-quota${providerInvalid ? " is-inactive" : ""}`} title={providerInvalid ? `${quota.displayName}: cached quota; provider unavailable` : `${quota.displayName}: ${quota.percentRemaining}% left · ${windowTitle}`}>
       <span class="card-quota-name">{quota.displayName}</span>
@@ -657,7 +689,6 @@ function CardQuota({ account, quota, inactive }: { account: DashboardAccount; qu
       )}
       <span class={`card-quota-pct num${providerInvalid ? " muted" : ""}`}>{providerInvalid ? "—" : `${quota.percentRemaining}%`}</span>
       <span class="card-quota-when">{when}</span>
-      {!providerInvalid && <QuotaWindowBars quota={quota} variant="card" />}
     </li>
   );
 }
