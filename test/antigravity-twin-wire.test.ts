@@ -64,6 +64,11 @@ async function startServer(
 		const chunks: Buffer[] = [];
 		req.on("data", (chunk) => chunks.push(chunk));
 		req.on("end", () => {
+			if (req.url?.includes("writeTrajectoryAcls")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end("{}");
+				return;
+			}
 			const captured = { headers: req.headers, body: Buffer.concat(chunks) };
 			captures.push(captured);
 			const out = reply(captured, captures.length - 1);

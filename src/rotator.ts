@@ -4431,6 +4431,28 @@ export class AccountRotator {
     }
   }
 
+  async ensureProviderSession(
+    account: AccountRuntime,
+    providerId: string,
+    signal?: AbortSignal,
+    options?: { force?: boolean },
+  ): Promise<void> {
+    if (account.disabled || account.flagged) return;
+    if (this.quotaPollingStopped && !options?.force) return;
+    const adapter = getProviderAdapter(providerId);
+    if (!adapter.prepareSession) return;
+    try {
+      await adapter.prepareSession(account, {
+        signal,
+        log: (message) => this.log(message),
+        quarantineAccountAfterForbidden: (acc, sanction) =>
+          this.quarantineAccountAfterForbidden(acc, sanction),
+      });
+    } catch {
+      // Non-fatal: generation proceeds unless the session check itself flagged the account.
+    }
+  }
+
   async ensureValidTokenForProvider(
     account: AccountRuntime,
     providerId: string,

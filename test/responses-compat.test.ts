@@ -46,7 +46,17 @@ beforeEach(() => {
 async function listenServer(
 	handler: (req: IncomingMessage, res: ServerResponse) => void,
 ): Promise<{ server: ReturnType<typeof createServer>; url: string }> {
-	const server = createServer(handler);
+	const server = createServer((req, res) => {
+		if (req.url?.includes("writeTrajectoryAcls")) {
+			req.resume();
+			req.on("end", () => {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end("{}");
+			});
+			return;
+		}
+		handler(req, res);
+	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
 	const address = server.address();
 	if (!address || typeof address === "string") throw new Error("Server did not bind to a TCP port");

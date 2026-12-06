@@ -426,7 +426,10 @@ describe("v2 routing and status", () => {
   it("uses an advertised Pro Claude kickstart model and falls back after a 503", async () => {
     const originalFetch = globalThis.fetch;
     const requestedModels: string[] = [];
-    globalThis.fetch = (async (_input, init) => {
+    globalThis.fetch = (async (input, init) => {
+      if (String(input).includes("writeTrajectoryAcls")) {
+        return new Response("{}", { status: 200 });
+      }
       const body = JSON.parse(String(init?.body)) as { model?: string };
       requestedModels.push(body.model ?? "");
       return requestedModels.length === 1
@@ -488,7 +491,10 @@ describe("v2 routing and status", () => {
   it("falls back after a model-specific Claude 403 without invalidating the account", async () => {
     const originalFetch = globalThis.fetch;
     const requestedModels: string[] = [];
-    globalThis.fetch = (async (_input, init) => {
+    globalThis.fetch = (async (input, init) => {
+      if (String(input).includes("writeTrajectoryAcls")) {
+        return new Response("{}", { status: 200 });
+      }
       const body = JSON.parse(String(init?.body)) as { model?: string };
       requestedModels.push(body.model ?? "");
       return requestedModels.length === 1
@@ -1005,12 +1011,14 @@ describe("v2 routing and status", () => {
   });
 
   for (const [source, operation, expectedInitialCalls] of [
-    ["kickstart", "streamGenerateContent", 1],
-    ["fetchAvailableModels", "fetchAvailableModels", 1],
+    ["kickstart", "streamGenerateContent", 2],
     ["loadCodeAssist", "loadCodeAssist", 2],
-    ["listExperiments", "listExperiments", 3],
-    ["retrieveUserQuotaSummary", "retrieveUserQuotaSummary", 2],
-    ["fetchQuotaStatus", "fetchQuotaStatus", 2],
+    ["fetchAvailableModels", "fetchAvailableModels", 3],
+    ["retrieveUserQuotaSummary", "retrieveUserQuotaSummary", 4],
+    ["fetchAdminControls", "fetchAdminControls", 5],
+    ["fetchUserInfo", "fetchUserInfo", 6],
+    ["listExperiments", "listExperiments", 7],
+    ["fetchQuotaStatus", "fetchQuotaStatus", 9],
   ] as const) {
     it(`persists a ToS quarantine from ${operation} without pausing other accounts`, async (t) => {
       const config = makeConfig();
@@ -1026,7 +1034,6 @@ describe("v2 routing and status", () => {
       const account = rotator.accounts[0];
       account.accessToken = "test-access-token";
       account.tokenExpires = Date.now() + 60_000;
-      const { getCredentialGeneration } = await import("../src/account-identity.js");
       const shadowQuota = operation === "fetchQuotaStatus";
       const previousUseAicode = process.env.USE_AICODE;
       process.env.USE_AICODE = shadowQuota ? "true" : "false";
@@ -1035,13 +1042,7 @@ describe("v2 routing and status", () => {
         else process.env.USE_AICODE = previousUseAicode;
       });
       account.tokenScopes = ["https://www.googleapis.com/auth/aicode"];
-      const eligibilityProbe = operation === "loadCodeAssist" || operation === "listExperiments";
-      account.aicodeEligibility = eligibilityProbe ? undefined : {
-        credentialGeneration: getCredentialGeneration(account, "google-antigravity"),
-        checkedAt: Date.now(),
-        personalConsumer: shadowQuota,
-        darkLaunchAicodeQuotaStatus: shadowQuota,
-      };
+      account.aicodeEligibility = undefined;
 
       const calls: string[] = [];
       const message = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
@@ -1051,9 +1052,24 @@ describe("v2 routing and status", () => {
         if (url.includes(operation)) {
           return Response.json({ error: { code: 403, status: "PERMISSION_DENIED", message } }, { status: 403 });
         }
-        if (url.includes("loadCodeAssist")) return Response.json({ currentTier: { id: "standard-tier" } });
-        assert.match(url, /fetchAvailableModels/);
-        return Response.json({ models: { "gemini-3.8-flash-tiered": { quotaInfo: { remainingFraction: 1 } } } });
+        if (url.includes("loadCodeAssist")) return Response.json({ cloudaicompanionProject: "p", currentTier: { id: "standard-tier" } });
+        if (url.includes("fetchAvailableModels")) return Response.json({ models: { "gemini-3.8-flash-tiered": { quotaInfo: { remainingFraction: 1 } } } });
+        if (url.includes("listExperiments")) {
+          return Response.json({
+            flags: shadowQuota ? [{ name: "dark-launch-aicode-quota-status", boolValue: true }] : [],
+          });
+        }
+        if (
+          url.includes("oauth2/v2/userinfo") ||
+          url.includes("retrieveUserQuotaSummary") ||
+          url.includes("fetchAdminControls") ||
+          url.includes("fetchUserInfo") ||
+          url.includes("fetchConfig") ||
+          url.includes("writeTrajectoryAcls")
+        ) {
+          return Response.json({});
+        }
+        throw new Error(`Unexpected fetch URL in sanction test: ${url}`);
       });
 
       if (source === "kickstart") {

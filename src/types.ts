@@ -593,7 +593,8 @@ export interface AntigravitySanction {
     | "generation" | "kickstart" | "benchmark" | "access-probe"
     | "loadCodeAssist" | "listExperiments" | "onboardUser" | "countTokens"
     | "fetchAvailableModels" | "retrieveUserQuota" | "retrieveUserQuotaSummary"
-    | "fetchQuotaStatus";
+    | "fetchQuotaStatus" | "fetchAdminControls" | "fetchUserInfo"
+    | "writeTrajectoryAcls";
   httpStatus: 403;
   googleStatus?: "PERMISSION_DENIED";
   googleReason?: string;
@@ -615,6 +616,8 @@ export interface AccountRuntime {
   aicodeEligibility?: {
     credentialGeneration: string;
     checkedAt: number;
+    loadCheckedAt?: number;
+    experimentsCheckedAt?: number;
     personalConsumer: boolean | null;
     useAicodeMendel: boolean | null;
     /** `enable-inference-traffic-migration`: gates AICode generation in Antigravity.app. */
@@ -625,7 +628,32 @@ export interface AccountRuntime {
     genericSystemPrompt?: boolean | null;
     /** `gzip-request-min-bytes`: gzip inference bodies at/above this size; 0 = off. */
     gzipRequestMinBytes?: number | null;
+    /** `shadow-call-aicode-mendel`: triggers GET v1alpha:fetchConfig shadow eval. */
+    shadowCallAicodeMendel?: boolean | null;
+    /** `apply-trajectory-acls`: enables POST v1internal:writeTrajectoryAcls before generation. */
+    applyTrajectoryAcls?: boolean | null;
+    /** `enable-clearcut-upload-gzip`: gzip Clearcut batches when large. */
+    enableClearcutUploadGzip?: boolean | null;
+    /** `enforce-telemetry-disabled`: suppresses Clearcut uploads. */
+    enforceTelemetryDisabled?: boolean | null;
+    experimentIds?: number[];
     userTierId?: string | null;
+  };
+  /** Cached agy CLI session state (userinfo, admin controls, region/settings). */
+  agySession?: {
+    credentialGeneration: string;
+    checkedAt: number;
+    userInfoCheckedAt?: number;
+    userInfo?: { id?: string; email?: string };
+    regionCode?: string;
+    userSettings?: {
+      telemetryEnabled?: boolean;
+      userDataCollectionForceDisabled?: boolean;
+      consumerTermsAccepted?: boolean;
+      gcpTermsAccepted?: boolean;
+    };
+    disableTelemetry?: boolean;
+    startupTelemetrySent?: boolean;
   };
   /** Cached Google AICode runtime discovery (fetchConfig/fetchLicenses/cooldown). */
   aicodeState?: {
@@ -1484,6 +1512,16 @@ export const LOAD_CODE_ASSIST_URL =
   "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
 export const LIST_EXPERIMENTS_URL =
   "https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments";
+export const FETCH_ADMIN_CONTROLS_URL =
+  "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAdminControls";
+export const FETCH_USER_INFO_URL =
+  "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo";
+export const WRITE_TRAJECTORY_ACLS_URL =
+  "https://daily-cloudcode-pa.googleapis.com/v1internal:writeTrajectoryAcls";
+
+export const CLEARCUT_LOG_ENDPOINTS = [
+  "https://play.googleapis.com/log",
+];
 
 // ── Ollama Cloud endpoints ──────────────────────────────────────────
 export const OLLAMA_API_BASE = "https://ollama.com/api";
@@ -1510,9 +1548,9 @@ export const ANTIGRAVITY_VERSION =
 export const ANTIGRAVITY_BUILD_CL =
   rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1036773067";
 export const AGY_CLI_VERSION = rotatorEnv("AGY_CLI_VERSION") || "1.5.25";
-const ANTIGRAVITY_OS_TYPE =
+export const ANTIGRAVITY_OS_TYPE =
   process.platform === "win32" ? "windows" : process.platform;
-const ANTIGRAVITY_ARCH =
+export const ANTIGRAVITY_ARCH =
   process.arch === "x64" ? "amd64" : process.arch;
 export const DEFAULT_ANTIGRAVITY_USER_AGENT =
   rotatorEnv("ANTIGRAVITY_USER_AGENT") ||
@@ -1526,8 +1564,13 @@ export const REQUEST_USER_AGENT =
 // http.Client, which sends Go's default User-Agent to oauth2.googleapis.com.
 export const OAUTH_TOKEN_USER_AGENT =
   rotatorEnv("OAUTH_TOKEN_USER_AGENT") || "Go-http-client/1.1";
+export const CLEARCUT_USER_AGENT =
+  rotatorEnv("CLEARCUT_USER_AGENT") || "Go-http-client/2.0";
 // codeassistclient.init: USER_INFO_OVERRIDE_URL or the v2 userinfo endpoint.
-export const GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo";
+export const GOOGLE_USERINFO_ENDPOINTS = [
+  "https://www.googleapis.com/oauth2/v2/userinfo",
+];
+export const GOOGLE_USERINFO_URL = GOOGLE_USERINFO_ENDPOINTS[0];
 export function resolveAntigravityProtoPlatform(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,

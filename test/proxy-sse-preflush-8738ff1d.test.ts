@@ -64,6 +64,11 @@ describe("proxy SSE pre-flush rotation (8738ff1d)", () => {
     upstream = createServer((req: IncomingMessage, res: ServerResponse) => {
       req.resume();
       req.on("end", () => {
+        if (req.url?.includes("writeTrajectoryAcls")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("{}");
+          return;
+        }
         calls += 1;
         if (calls === 1) {
           res.writeHead(200, { "Content-Type": "text/event-stream" });

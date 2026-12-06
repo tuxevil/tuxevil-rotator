@@ -29,8 +29,13 @@ describe("forwardRequest bounded error body read (714bc6ca)", () => {
   it("retries and succeeds when upstream sends 503 headers and stalls the error body", async () => {
     let hits = 0;
     const server = http.createServer((req, res) => {
-      hits++;
       req.resume();
+      if (req.url?.includes("writeTrajectoryAcls")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      hits++;
       if (hits === 1) {
         res.writeHead(503, { "Content-Type": "application/json" });
         res.flushHeaders();

@@ -7,6 +7,8 @@ const STATE_LIMIT = 1000;
 type State = {
   conversationId: string;
   trajectoryId: string;
+  executionId: string;
+  createdAtMs: number;
   step: number;
   expiresAt: number;
 };
@@ -14,10 +16,17 @@ type State = {
 export type AgyConversationIds = {
   requestId: string;
   sessionId: string;
+  conversationId: string;
+  trajectoryId: string;
+  executionId: string;
+  createdAtMs: number;
+  step: number;
+  isNewTrajectory: boolean;
   labels: Record<string, string>;
 };
 
 const states = new Map<string, State>();
+const aclsWrittenTrajectories = new Set<string>();
 
 function stableUuid(value: string): string {
   const hex = createHash("sha256").update(value).digest("hex").slice(0, 32).split("");
@@ -53,10 +62,13 @@ export function nextAgyConversationIds(
   prune(now);
   const key = createHash("sha256").update(`${accountIdentity}\n${conversationSeed}`).digest("hex");
   const previous = states.get(key);
+  const isNewTrajectory = previous === undefined;
   const conversationId = previous?.conversationId ?? stableUuid(`agy-conversation\n${key}`);
   const state: State = {
     conversationId,
     trajectoryId: previous?.trajectoryId ?? randomUUID(),
+    executionId: previous?.executionId ?? randomUUID().replace(/-/g, ""),
+    createdAtMs: previous?.createdAtMs ?? now,
     step: (previous?.step ?? 0) + 1,
     expiresAt: now + STATE_TTL_MS,
   };
@@ -67,6 +79,12 @@ export function nextAgyConversationIds(
   return {
     requestId: `agent/${state.conversationId}/${now}/${state.trajectoryId}/${state.step}`,
     sessionId: computeAntigravitySessionId(state.conversationId),
+    conversationId: state.conversationId,
+    trajectoryId: state.trajectoryId,
+    executionId: state.executionId,
+    createdAtMs: state.createdAtMs,
+    step: state.step,
+    isNewTrajectory,
     labels: {
       cascade_id: state.conversationId,
       last_step_index: String(state.step - 1),
@@ -81,6 +99,22 @@ export function nextAgyConversationIds(
   };
 }
 
+export function hasAgyTrajectoryAclsWritten(trajectoryId: string): boolean {
+  return aclsWrittenTrajectories.has(trajectoryId);
+}
+
+export function markAgyTrajectoryAclsWritten(trajectoryId: string): void {
+  if (!trajectoryId) return;
+  aclsWrittenTrajectories.delete(trajectoryId);
+  aclsWrittenTrajectories.add(trajectoryId);
+  while (aclsWrittenTrajectories.size > STATE_LIMIT) {
+    const oldest = aclsWrittenTrajectories.values().next().value;
+    if (oldest === undefined) break;
+    aclsWrittenTrajectories.delete(oldest);
+  }
+}
+
 export function resetAgyConversationStateForTest(): void {
   states.clear();
+  aclsWrittenTrajectories.clear();
 }

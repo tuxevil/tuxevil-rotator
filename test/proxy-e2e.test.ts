@@ -48,7 +48,17 @@ type Capture = { url: string; headers: IncomingMessage["headers"]; body: string 
 type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
 async function listen(handler: Handler): Promise<{ url: string; close: () => Promise<void> }> {
-	const server = createServer(handler);
+	const server = createServer((req, res) => {
+		if (req.url?.includes("writeTrajectoryAcls")) {
+			req.resume();
+			req.on("end", () => {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end("{}");
+			});
+			return;
+		}
+		handler(req, res);
+	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
 	const address = server.address();
 	if (!address || typeof address === "string") throw new Error("bind failed");
@@ -913,6 +923,18 @@ describe("native Code Assist passthrough", () => {
 		const originalFetch = globalThis.fetch;
 		globalThis.fetch = (async (input, init) => {
 			const url = String(input);
+			if (url.includes("oauth2/v2/userinfo")) {
+				return new Response(JSON.stringify({ email: "quota-project@example.com" }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (url.includes("loadCodeAssist")) {
+				return new Response(JSON.stringify({ cloudaicompanionProject: "legacy-quota-project" }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
 			forwardedProject = JSON.parse(String(init?.body)).project;
 			assert.equal(forwardedProject, "legacy-quota-project");
 			if (url.includes("retrieveUserQuotaSummary")) {
@@ -922,12 +944,18 @@ describe("native Code Assist passthrough", () => {
 					headers: { "Content-Type": "application/json" },
 				});
 			}
-			fetchCount++;
-			return new Response(JSON.stringify({
-				models: {
-					"gemini-quota-discovered": { quotaInfo: { remainingFraction: 0.5 } },
-				},
-			}), {
+			if (url.includes("fetchAvailableModels")) {
+				fetchCount++;
+				return new Response(JSON.stringify({
+					models: {
+						"gemini-quota-discovered": { quotaInfo: { remainingFraction: 0.5 } },
+					},
+				}), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			return new Response("{}", {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
 			});
@@ -1025,10 +1053,19 @@ describe("native Code Assist passthrough", () => {
 			},
 		];
 		const originalFetch = globalThis.fetch;
-		globalThis.fetch = (async () => new Response(
-			JSON.stringify(responses.shift()),
-			{ status: 200, headers: { "Content-Type": "application/json" } },
-		)) as typeof fetch;
+		globalThis.fetch = (async (input) => {
+			const url = String(input);
+			if (url.includes("fetchAvailableModels")) {
+				return new Response(
+					JSON.stringify(responses.shift()),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			return new Response("{}", {
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			});
+		}) as typeof fetch;
 		const ctx = {
 			log: () => {},
 			markFlagged: () => {},

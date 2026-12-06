@@ -64,6 +64,11 @@ describe("Models page switches in the rotator", () => {
       let body = "";
       req.on("data", (chunk) => { body += chunk.toString(); });
       req.on("end", () => {
+        if (req.url?.includes("writeTrajectoryAcls")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("{}");
+          return;
+        }
         targets.push(JSON.parse(body).model);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: "restored" }] } }] }));

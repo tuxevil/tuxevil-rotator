@@ -3,15 +3,15 @@ import { fetchWithRetry } from "../../fetch-with-retry.js";
 import type { AccountAuthWarning, AccountRuntime } from "../../types.js";
 import {
   AICODE_SCOPE,
-  ANTIGRAVITY_CLIENT_METADATA,
+  ANTIGRAVITY_ENDPOINTS,
   LIST_EXPERIMENTS_URL,
   LOAD_CODE_ASSIST_URL,
 } from "../../types.js";
 import { DEFAULT_PROVIDER, getProviderProjectId } from "../credential-helpers.js";
 import { getAccountProxyDispatcher } from "../proxy-dispatcher.js";
 
-const AICODE_ELIGIBILITY_TTL_MS = 6 * 60 * 60 * 1000;
-const AICODE_ELIGIBILITY_RETRY_MS = 15 * 60 * 1000;
+const AICODE_ELIGIBILITY_TTL_MS = 5 * 60 * 1000;
+const AICODE_ELIGIBILITY_RETRY_MS = 5 * 60 * 1000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -72,12 +72,58 @@ export const INFERENCE_TRAFFIC_MIGRATION_FLAG = "enable-inference-traffic-migrat
 export const DARK_LAUNCH_AICODE_QUOTA_STATUS_FLAG = "dark-launch-aicode-quota-status";
 // Selects the antigravity_identity prompt variant in Antigravity.app.
 export const GENERIC_SYSTEM_PROMPT_FLAG = "generic-system-prompt";
+export const SHADOW_CALL_AICODE_MENDEL_FLAG = "shadow-call-aicode-mendel";
+export const APPLY_TRAJECTORY_ACLS_FLAG = "apply-trajectory-acls";
+export const ENABLE_CLEARCUT_UPLOAD_GZIP_FLAG = "enable-clearcut-upload-gzip";
+export const ENFORCE_TELEMETRY_DISABLED_FLAG = "enforce-telemetry-disabled";
+
+export function parseExperimentIds(raw: unknown): number[] | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.experimentIds)) return undefined;
+  const ids = raw.experimentIds.filter(
+    (entry): entry is number => typeof entry === "number" && Number.isFinite(entry),
+  );
+  return ids.length > 0 ? ids : undefined;
+}
+
+function resolveLoadCodeAssistUrl(): string {
+  const base = ANTIGRAVITY_ENDPOINTS[0]?.replace(/\/+$/, "");
+  return base ? `${base}/v1internal:loadCodeAssist` : LOAD_CODE_ASSIST_URL;
+}
+
+function resolveListExperimentsUrl(): string {
+  const base = ANTIGRAVITY_ENDPOINTS[0]?.replace(/\/+$/, "");
+  return base ? `${base}/v1internal:listExperiments` : LIST_EXPERIMENTS_URL;
+}
+
+function hasLoadCodeAssistProject(raw: unknown): boolean {
+  if (!isRecord(raw)) return false;
+  const cp = raw.cloudaicompanionProject;
+  if (typeof cp === "string" && cp.trim()) return true;
+  return isRecord(cp) && typeof cp.id === "string" && cp.id.trim().length > 0;
+}
 
 /**
  * Read a boolean experiment flag from a `listExperiments` (`{ flags }`) or
  * `fetchConfig.experimentConfig` (`{ experimentFlags }`) payload. Returns
  * null when the payload is not a flag list, false when the flag is absent.
  */
+export function parseExplicitExperimentBoolFlag(raw: unknown, name: string): boolean | null {
+  if (!isRecord(raw)) return null;
+  const flags = Array.isArray(raw.flags)
+    ? raw.flags
+    : Array.isArray(raw.experimentFlags)
+      ? raw.experimentFlags
+      : null;
+  if (!flags) return null;
+  for (const entry of flags) {
+    if (!isRecord(entry)) continue;
+    if (entry.name === name && typeof entry.boolValue === "boolean") {
+      return entry.boolValue;
+    }
+  }
+  return null;
+}
+
 export function parseExperimentBoolFlag(raw: unknown, name: string): boolean | null {
   if (!isRecord(raw)) return null;
   const flags = Array.isArray(raw.flags)
@@ -127,17 +173,113 @@ export function parseGzipRequestMinBytes(raw: unknown): number | null {
   return 0;
 }
 
-export async function refreshAicodeEligibilityIfNeeded(
+export async function refreshLoadCodeAssistIfNeeded(
   account: AccountRuntime,
   headers: Record<string, string>,
   isCurrentGeneration: () => boolean,
-  quarantineIfSanction?: (operation: "loadCodeAssist" | "listExperiments", status: number, body: string) => Promise<boolean>,
+  quarantineIfSanction?: (operation: "loadCodeAssist", status: number, body: string) => Promise<boolean>,
 ): Promise<void> {
-  if (
-    !hasGoogleAntigravityCredential(account) ||
-    !hasTokenScopes(account) ||
-    !account.accessToken
-  ) {
+  if (!hasGoogleAntigravityCredential(account) || !account.accessToken) {
+    return;
+  }
+
+  const gen = getCredentialGeneration(account, DEFAULT_PROVIDER);
+  const now = Date.now();
+  const prev =
+    account.aicodeEligibility?.credentialGeneration === gen
+      ? account.aicodeEligibility
+      : undefined;
+
+  const lastLoadAt = prev?.loadCheckedAt ?? prev?.checkedAt ?? 0;
+  if (prev && prev.personalConsumer !== null && now - lastLoadAt < AICODE_ELIGIBILITY_TTL_MS) {
+    return;
+  }
+
+  let personalConsumer = prev?.personalConsumer ?? null;
+  let userTierId = prev?.userTierId ?? null;
+  const dispatcher = getAccountProxyDispatcher(account, DEFAULT_PROVIDER);
+
+  try {
+    const knownProject = getProviderProjectId(account.config, DEFAULT_PROVIDER);
+    const loadCodeAssistUrl = resolveLoadCodeAssistUrl();
+    let lcRes = await fetchWithRetry(loadCodeAssistUrl, {
+      method: "POST",
+      headers,
+      // Match agy 1.5.25 loadCodeAssistFromCCPA: first probe sends only ideType.
+      body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
+      timeoutMs: 8000,
+      retries: 0,
+      dispatcher,
+    });
+    if (!isCurrentGeneration()) return;
+    if (lcRes.status === 403 && quarantineIfSanction) {
+      const errorText = await lcRes.text().catch(() => "");
+      if (!isCurrentGeneration() || (await quarantineIfSanction("loadCodeAssist", lcRes.status, errorText))) return;
+    }
+    if (lcRes.ok) {
+      let rawLoad: unknown = await lcRes.json().catch(() => null);
+      const parsedFirst = parseLoadCodeAssistPersonalConsumer(rawLoad);
+      if (!hasLoadCodeAssistProject(rawLoad) && parsedFirst.userTierId === null && knownProject) {
+        lcRes = await fetchWithRetry(loadCodeAssistUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            cloudaicompanionProject: knownProject,
+            metadata: { ideType: "ANTIGRAVITY" },
+          }),
+          timeoutMs: 8000,
+          retries: 0,
+          dispatcher,
+        });
+        if (!isCurrentGeneration()) return;
+        if (lcRes.status === 403 && quarantineIfSanction) {
+          const errorText = await lcRes.text().catch(() => "");
+          if (!isCurrentGeneration() || (await quarantineIfSanction("loadCodeAssist", lcRes.status, errorText))) return;
+        }
+        if (lcRes.ok) {
+          rawLoad = await lcRes.json().catch(() => rawLoad);
+        }
+      }
+      const parsed = parseLoadCodeAssistPersonalConsumer(rawLoad);
+      if (parsed.personalConsumer !== null) {
+        personalConsumer = parsed.personalConsumer;
+      }
+      if (parsed.userTierId !== null) {
+        userTierId = parsed.userTierId;
+      }
+    }
+  } catch {
+    // Non-fatal: keep cached/partial value and retry on next cycle.
+  }
+
+  if (!isCurrentGeneration()) return;
+  const completedAt = Date.now();
+  const base =
+    account.aicodeEligibility?.credentialGeneration === gen
+      ? account.aicodeEligibility
+      : undefined;
+  account.aicodeEligibility = {
+    ...(base ?? {
+      credentialGeneration: gen,
+      checkedAt: completedAt,
+      personalConsumer: null,
+      useAicodeMendel: null,
+    }),
+    credentialGeneration: gen,
+    checkedAt: completedAt,
+    loadCheckedAt: completedAt,
+    personalConsumer,
+    userTierId,
+  };
+}
+
+export async function refreshListExperimentsIfNeeded(
+  account: AccountRuntime,
+  headers: Record<string, string>,
+  isCurrentGeneration: () => boolean,
+  quarantineIfSanction?: (operation: "listExperiments", status: number, body: string) => Promise<boolean>,
+): Promise<void> {
+  if (!hasGoogleAntigravityCredential(account) || !account.accessToken) {
     return;
   }
 
@@ -150,130 +292,134 @@ export async function refreshAicodeEligibilityIfNeeded(
 
   const isComplete =
     prev !== undefined &&
-    prev.personalConsumer !== null &&
     prev.useAicodeMendel !== null &&
     prev.inferenceTrafficMigration !== undefined &&
     prev.inferenceTrafficMigration !== null &&
     prev.genericSystemPrompt !== undefined &&
     prev.genericSystemPrompt !== null;
   const ttl = isComplete ? AICODE_ELIGIBILITY_TTL_MS : AICODE_ELIGIBILITY_RETRY_MS;
-  if (prev && now - prev.checkedAt < ttl) {
+  const lastExpAt = prev?.experimentsCheckedAt ?? prev?.checkedAt ?? 0;
+  if (prev && isComplete && now - lastExpAt < ttl) {
     return;
   }
 
-  let personalConsumer = prev?.personalConsumer ?? null;
-  let userTierId = prev?.userTierId ?? null;
+  const projectId = getProviderProjectId(account.config, DEFAULT_PROVIDER);
+  if (!projectId) return;
+
   let useAicodeMendel = prev?.useAicodeMendel ?? null;
   let inferenceTrafficMigration = prev?.inferenceTrafficMigration ?? null;
   let darkLaunchAicodeQuotaStatus = prev?.darkLaunchAicodeQuotaStatus ?? null;
   let genericSystemPrompt = prev?.genericSystemPrompt ?? null;
   let gzipRequestMinBytes = prev?.gzipRequestMinBytes ?? null;
+  let shadowCallAicodeMendel = prev?.shadowCallAicodeMendel ?? null;
+  let applyTrajectoryAcls = prev?.applyTrajectoryAcls ?? null;
+  let enableClearcutUploadGzip = prev?.enableClearcutUploadGzip ?? null;
+  let enforceTelemetryDisabled = prev?.enforceTelemetryDisabled ?? null;
+  let experimentIds = prev?.experimentIds;
   const dispatcher = getAccountProxyDispatcher(account, DEFAULT_PROVIDER);
 
-  if (personalConsumer === null || now - (prev?.checkedAt ?? 0) >= AICODE_ELIGIBILITY_TTL_MS) {
-    try {
-      const knownProject = getProviderProjectId(account.config, DEFAULT_PROVIDER);
-      const lcRes = await fetchWithRetry(LOAD_CODE_ASSIST_URL, {
-        method: "POST",
-        headers,
-        // fetchLoadCodeAssistResponse sets cloudaicompanion_project only once
-        // the client knows the account's project.
-        body: JSON.stringify(
-          knownProject
-            ? { cloudaicompanionProject: knownProject, metadata: ANTIGRAVITY_CLIENT_METADATA }
-            : { metadata: ANTIGRAVITY_CLIENT_METADATA },
-        ),
-        timeoutMs: 8000,
-        retries: 0,
-        dispatcher,
-      });
-      if (!isCurrentGeneration()) return;
-      if (lcRes.status === 403 && quarantineIfSanction) {
-        const errorText = await lcRes.text().catch(() => "");
-        if (!isCurrentGeneration() || await quarantineIfSanction("loadCodeAssist", lcRes.status, errorText)) return;
-      }
-      if (lcRes.ok) {
-        const parsed = parseLoadCodeAssistPersonalConsumer(
-          await lcRes.json().catch(() => null),
-        );
-        if (parsed.personalConsumer !== null) {
-          personalConsumer = parsed.personalConsumer;
-        }
-        if (parsed.userTierId !== null) {
-          userTierId = parsed.userTierId;
-        }
-      }
-    } catch {
-      // Non-fatal: keep cached/partial value and retry on next cycle.
+  try {
+    const expRes = await fetchWithRetry(resolveListExperimentsUrl(), {
+      method: "POST",
+      headers,
+      // Match agy 1.5.25 ListExperiments: project only, no metadata.
+      body: JSON.stringify({
+        project: projectId,
+      }),
+      timeoutMs: 8000,
+      retries: 0,
+      dispatcher,
+    });
+    if (!isCurrentGeneration()) return;
+    if (expRes.status === 403 && quarantineIfSanction) {
+      const errorText = await expRes.text().catch(() => "");
+      if (!isCurrentGeneration() || (await quarantineIfSanction("listExperiments", expRes.status, errorText))) return;
     }
+    if (expRes.ok) {
+      const raw: unknown = await expRes.json().catch(() => null);
+      const mendel = parseUseAicodeMendel(raw);
+      if (mendel !== null) {
+        useAicodeMendel = mendel;
+      }
+      const migration = parseExperimentBoolFlag(raw, INFERENCE_TRAFFIC_MIGRATION_FLAG);
+      if (migration !== null) {
+        inferenceTrafficMigration = migration;
+      }
+      const darkLaunch = parseExperimentBoolFlag(raw, DARK_LAUNCH_AICODE_QUOTA_STATUS_FLAG);
+      if (darkLaunch !== null) {
+        darkLaunchAicodeQuotaStatus = darkLaunch;
+      }
+      const genericPrompt = parseExperimentBoolFlag(raw, GENERIC_SYSTEM_PROMPT_FLAG);
+      if (genericPrompt !== null) {
+        genericSystemPrompt = genericPrompt;
+      }
+      const gzipMin = parseGzipRequestMinBytes(raw);
+      if (gzipMin !== null) {
+        gzipRequestMinBytes = gzipMin;
+      }
+      const shadowMendel = parseExperimentBoolFlag(raw, SHADOW_CALL_AICODE_MENDEL_FLAG);
+      if (shadowMendel !== null) {
+        shadowCallAicodeMendel = shadowMendel;
+      }
+      const acls = parseExplicitExperimentBoolFlag(raw, APPLY_TRAJECTORY_ACLS_FLAG);
+      if (acls !== null) {
+        applyTrajectoryAcls = acls;
+      }
+      const clearcutGzip = parseExplicitExperimentBoolFlag(raw, ENABLE_CLEARCUT_UPLOAD_GZIP_FLAG);
+      if (clearcutGzip !== null) {
+        enableClearcutUploadGzip = clearcutGzip;
+      }
+      const enforceDisabled = parseExperimentBoolFlag(raw, ENFORCE_TELEMETRY_DISABLED_FLAG);
+      if (enforceDisabled !== null) {
+        enforceTelemetryDisabled = enforceDisabled;
+      }
+      const parsedIds = parseExperimentIds(raw);
+      if (parsedIds) {
+        experimentIds = parsedIds;
+      }
+    }
+  } catch {
+    // Non-fatal: keep cached/partial value and retry on next cycle.
   }
 
   if (!isCurrentGeneration()) return;
-  const projectId = getProviderProjectId(account.config, DEFAULT_PROVIDER);
-  if (
-    projectId &&
-    (useAicodeMendel === null ||
-      inferenceTrafficMigration === null ||
-      genericSystemPrompt === null ||
-      now - (prev?.checkedAt ?? 0) >= AICODE_ELIGIBILITY_TTL_MS)
-  ) {
-    try {
-      const expRes = await fetchWithRetry(LIST_EXPERIMENTS_URL, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          project: projectId,
-          metadata: ANTIGRAVITY_CLIENT_METADATA,
-        }),
-        timeoutMs: 8000,
-        retries: 0,
-        dispatcher,
-      });
-      if (!isCurrentGeneration()) return;
-      if (expRes.status === 403 && quarantineIfSanction) {
-        const errorText = await expRes.text().catch(() => "");
-        if (!isCurrentGeneration() || await quarantineIfSanction("listExperiments", expRes.status, errorText)) return;
-      }
-      if (expRes.ok) {
-        const raw: unknown = await expRes.json().catch(() => null);
-        const mendel = parseUseAicodeMendel(raw);
-        if (mendel !== null) {
-          useAicodeMendel = mendel;
-        }
-        const migration = parseExperimentBoolFlag(raw, INFERENCE_TRAFFIC_MIGRATION_FLAG);
-        if (migration !== null) {
-          inferenceTrafficMigration = migration;
-        }
-        const darkLaunch = parseExperimentBoolFlag(raw, DARK_LAUNCH_AICODE_QUOTA_STATUS_FLAG);
-        if (darkLaunch !== null) {
-          darkLaunchAicodeQuotaStatus = darkLaunch;
-        }
-        const genericPrompt = parseExperimentBoolFlag(raw, GENERIC_SYSTEM_PROMPT_FLAG);
-        if (genericPrompt !== null) {
-          genericSystemPrompt = genericPrompt;
-        }
-        const gzipMin = parseGzipRequestMinBytes(raw);
-        if (gzipMin !== null) {
-          gzipRequestMinBytes = gzipMin;
-        }
-      }
-    } catch {
-      // Non-fatal: keep cached/partial value and retry on next cycle.
-    }
-  }
-
-  if (!isCurrentGeneration()) return;
+  const completedAt = Date.now();
+  const base =
+    account.aicodeEligibility?.credentialGeneration === gen
+      ? account.aicodeEligibility
+      : undefined;
   account.aicodeEligibility = {
+    ...(base ?? {
+      credentialGeneration: gen,
+      checkedAt: completedAt,
+      personalConsumer: null,
+      useAicodeMendel: null,
+    }),
     credentialGeneration: gen,
-    checkedAt: Date.now(),
-    personalConsumer,
+    checkedAt: completedAt,
+    experimentsCheckedAt: completedAt,
     useAicodeMendel,
     inferenceTrafficMigration,
     darkLaunchAicodeQuotaStatus,
     genericSystemPrompt,
     gzipRequestMinBytes,
-    userTierId,
+    shadowCallAicodeMendel,
+    applyTrajectoryAcls,
+    enableClearcutUploadGzip,
+    enforceTelemetryDisabled,
+    ...(experimentIds ? { experimentIds } : {}),
   };
+}
+
+export async function refreshAicodeEligibilityIfNeeded(
+  account: AccountRuntime,
+  headers: Record<string, string>,
+  isCurrentGeneration: () => boolean,
+  quarantineIfSanction?: (operation: "loadCodeAssist" | "listExperiments", status: number, body: string) => Promise<boolean>,
+): Promise<void> {
+  await refreshLoadCodeAssistIfNeeded(account, headers, isCurrentGeneration, quarantineIfSanction);
+  if (!isCurrentGeneration() || account.flagged) return;
+  await refreshListExperimentsIfNeeded(account, headers, isCurrentGeneration, quarantineIfSanction);
 }
 
 export function buildAccountAuthWarning(

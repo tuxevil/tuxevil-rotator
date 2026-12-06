@@ -1433,6 +1433,10 @@ export async function benchmarkAccount(
 
   try {
     await rotator.ensureValidToken(account, benchmarkProvider.id);
+    await rotator.ensureProviderSession?.(account, benchmarkProvider.id, signal);
+    if (account.flagged) {
+      return benchmarkFailure(account, startedAt, account.lastError || "Account quarantined", ttfbMs);
+    }
     if (unavailable()) return unavailableResult;
     if (turnedOff()) return turnedOffResult;
     signal.throwIfAborted();
@@ -1781,6 +1785,7 @@ export async function withRotation<T>(
       // A parent account may carry Google + Codex credentials; refresh the
       // selected provider, never merely the account's primary provider.
       await provider.ensureValidToken(account);
+      await rotator.ensureProviderSession?.(account, provider.id, signal);
       if (requestIsOff(provider.id)) return modelOffOutcome();
       // The operator may also turn this provider off for just this account.
       if (rotator.isProviderOffForAccount?.(account, provider.id)) {
@@ -1789,10 +1794,12 @@ export async function withRotation<T>(
         return sendNoAccountsAvailable(`${provider.id} turned off for ${label}`);
       }
       if (rotator.getConfig?.().modelAccessShadow === true) logAccessPolicyShadow(account.config, provider.id, model, originalHeaders);
-      if (account.flagged) {
-        logRequestEnd("account-quarantined");
+      if (account.flagged || account.invalidProviders?.[provider.id]) {
+        logRequestEnd(account.flagged ? "account-quarantined" : "account-invalid");
         if (attempt < maxRetries) continue;
-        return sendNoAccountsAvailable(`${label} was quarantined`);
+        return sendNoAccountsAvailable(
+          account.flagged ? `${label} was quarantined` : `${label} credential invalidated`,
+        );
       }
       const credentialGeneration = getCredentialGeneration(account, provider.id);
       rotator.recordUpstreamAttempt(account);
@@ -2431,6 +2438,7 @@ async function handleProxyRequest(
         providerId,
       );
       await provider.ensureValidToken(account);
+      await rotator.ensureProviderSession?.(account, provider.id, clientController.signal);
       if (requestIsOff()) {
         sendModelOff();
         return;
@@ -2443,10 +2451,12 @@ async function handleProxyRequest(
         return;
       }
       if (rotator.getConfig?.().modelAccessShadow === true) logAccessPolicyShadow(account.config, provider.id, body.model, flattenHeaders(req.headers));
-      if (account.flagged) {
-        logRequestEnd("account-quarantined");
+      if (account.flagged || account.invalidProviders?.[provider.id]) {
+        logRequestEnd(account.flagged ? "account-quarantined" : "account-invalid");
         if (attempt < maxRetries) continue;
-        sendNoAccountsAvailable(`${label} was quarantined`);
+        sendNoAccountsAvailable(
+          account.flagged ? `${label} was quarantined` : `${label} credential invalidated`,
+        );
         return;
       }
       const credentialGeneration = getCredentialGeneration(account, provider.id);

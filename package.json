@@ -16,7 +16,7 @@
     "login": "tsx src/cli.ts login",
     "typecheck": "tsc --noEmit && tsc --noEmit -p src/web",
     "typecheck:test": "tsc --project tsconfig.test.json",
-    "test": "TUXEVIL_ROTATOR_ADMIN_TOKEN= PI_ROTATOR_ADMIN_TOKEN= ANTIGRAVITY_CLIENT_ID=test-client-id ANTIGRAVITY_CLIENT_SECRET=test-client-secret TUXEVIL_ROTATOR_DIR=/tmp/tuxevil-rotator-test node --import tsx/esm --test \"test/**/*.test.ts\"",
+    "test": "TUXEVIL_ROTATOR_ADMIN_TOKEN= PI_ROTATOR_ADMIN_TOKEN= TUXEVIL_ROTATOR_AGY_TELEMETRY=off ANTIGRAVITY_CLIENT_ID=test-client-id ANTIGRAVITY_CLIENT_SECRET=test-client-secret TUXEVIL_ROTATOR_DIR=/tmp/tuxevil-rotator-test node --import tsx/esm --test \"test/**/*.test.ts\"",
     "lint": "eslint src test scripts/dashboard-dev.ts",
     "evaluate:auto-quality": "tsx scripts/evaluate-aa-routing-selections.ts",
     "coverage": "c8 --reporter=text --reporter=html --check-coverage --lines=60 --branches=50 --functions=60 --statements=60 npm test",

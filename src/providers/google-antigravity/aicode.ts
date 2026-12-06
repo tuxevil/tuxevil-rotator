@@ -41,11 +41,15 @@ export function resolveAicodeEndpoint(): string {
 export function buildAicodeWireHeaders(
   account: AccountRuntime,
   originalHeaders: Record<string, string> = {},
+  options?: { includeContentType?: boolean },
 ): Record<string, string> {
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(options?.includeContentType === false
+      ? {}
+      : { "Content-Type": "application/json" }),
     Authorization: `Bearer ${account.accessToken ?? ""}`,
     "User-Agent": REQUEST_USER_AGENT,
+    "Accept-Encoding": "gzip",
   };
   let requestReason = "";
   for (const [key, value] of Object.entries(originalHeaders)) {
@@ -270,7 +274,9 @@ export async function fetchAicodeConfig(
       const endpoint = resolveAicodeEndpoint();
       const response = await fetchWithRetry(`${endpoint}/v1alpha:fetchConfig`, {
         method: "GET",
-        headers: buildAicodeWireHeaders(account, originalHeaders),
+        headers: buildAicodeWireHeaders(account, originalHeaders, {
+          includeContentType: false,
+        }),
         timeoutMs: 8000,
         retries: 0,
         dispatcher: getAccountProxyDispatcher(account, DEFAULT_PROVIDER),
@@ -338,7 +344,9 @@ export async function fetchAicodeLicenses(
       const endpoint = resolveAicodeEndpoint();
       const response = await fetchWithRetry(`${endpoint}/v1alpha:fetchLicenses`, {
         method: "GET",
-        headers: buildAicodeWireHeaders(account, originalHeaders),
+        headers: buildAicodeWireHeaders(account, originalHeaders, {
+          includeContentType: false,
+        }),
         timeoutMs: 8000,
         retries: 0,
         dispatcher: getAccountProxyDispatcher(account, DEFAULT_PROVIDER),
@@ -446,7 +454,9 @@ export async function fetchAicodeQuotaStatus(
     const endpoint = resolveAicodeEndpoint();
     const response = await fetchWithRetry(`${endpoint}/v1alpha:fetchQuotaStatus`, {
       method: "GET",
-      headers: buildAicodeWireHeaders(account, originalHeaders),
+      headers: buildAicodeWireHeaders(account, originalHeaders, {
+        includeContentType: false,
+      }),
       timeoutMs: 8000,
       retries: 0,
       signal,

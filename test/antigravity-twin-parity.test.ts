@@ -92,6 +92,11 @@ async function startCaptureServer(
 			body += chunk.toString();
 		});
 		req.on("end", () => {
+			if (req.url?.includes("writeTrajectoryAcls")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end("{}");
+				return;
+			}
 			const entry: CapturedHttpRequest = {
 				url: req.url || "",
 				headers: req.headers,

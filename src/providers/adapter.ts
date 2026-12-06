@@ -129,6 +129,24 @@ export interface ProviderAdapter {
   /** Poll current quota/usage and write it into account.quota. */
   fetchQuota(account: AccountRuntime, ctx: QuotaFetchContext): Promise<void>;
 
+  /** Ensure provider session metadata/bootstrap is fresh before inference. */
+  prepareSession?(
+    account: AccountRuntime,
+    ctx?: {
+      signal?: AbortSignal;
+      log?: (message: string) => void;
+      quarantineAccountAfterForbidden?: (
+        account: AccountRuntime,
+        sanction: AntigravitySanction,
+      ) => Promise<void>;
+      markProviderInvalid?: (
+        account: AccountRuntime,
+        providerId: string,
+        reason: string,
+      ) => void;
+    },
+  ): Promise<void>;
+
   // --- Request forwarding ---
   /** Build + send the upstream request, swapping in provider credentials. */
   forwardRequest(

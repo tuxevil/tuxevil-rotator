@@ -13,6 +13,7 @@ import type {
   QuotaWindow,
 } from "../../types.js";
 import {
+  ANTIGRAVITY_ENDPOINTS,
   QUOTA_API_URL,
   QUOTA_SUMMARY_API_URL,
   QUOTA_USER_AGENT,
@@ -40,7 +41,17 @@ import {
   DynamicModelRegistry,
   parseGoogleQuotaResponse,
 } from "./dynamic-catalog.js";
-import { refreshAicodeEligibilityIfNeeded } from "./aicode-eligibility.js";
+import {
+  refreshListExperimentsIfNeeded,
+  refreshLoadCodeAssistIfNeeded,
+} from "./aicode-eligibility.js";
+import {
+  completeAgySessionCycle,
+  fetchAdminControls,
+  fetchAntigravityUserInfo,
+  fetchOAuthUserInfo,
+  maybeShadowFetchAicodeConfig,
+} from "./agy-session.js";
 import { fetchAicodeQuotaStatus } from "./aicode.js";
 import { shouldShadowAicodeQuotaStatus } from "./aicode-forward.js";
 import {
@@ -840,7 +851,26 @@ export async function fetchProviderQuota(
   };
 
   try {
-    const response = await fetchWithRetry(QUOTA_API_URL, {
+    await fetchOAuthUserInfo(account, isCurrentGeneration);
+    if (!isCurrentGeneration() || account.flagged) return;
+
+    await refreshLoadCodeAssistIfNeeded(
+      account,
+      quotaHeaders,
+      isCurrentGeneration,
+      quarantineIfSanction,
+    );
+    if (!isCurrentGeneration() || account.flagged) return;
+
+    const ccpaBase = ANTIGRAVITY_ENDPOINTS[0]?.replace(/\/+$/, "");
+    const modelsUrl = ccpaBase && ccpaBase !== "https://daily-cloudcode-pa.googleapis.com"
+      ? `${ccpaBase}/v1internal:fetchAvailableModels`
+      : QUOTA_API_URL;
+    const summaryUrl = ccpaBase && ccpaBase !== "https://daily-cloudcode-pa.googleapis.com"
+      ? `${ccpaBase}/v1internal:retrieveUserQuotaSummary`
+      : QUOTA_SUMMARY_API_URL;
+
+    const response = await fetchWithRetry(modelsUrl, {
       method: "POST",
       headers: quotaHeaders,
       body: JSON.stringify({
@@ -877,29 +907,11 @@ export async function fetchProviderQuota(
     const data = parseGoogleQuotaResponse(rawData);
     if (!data) return;
 
-    await refreshAicodeEligibilityIfNeeded(
-      account,
-      quotaHeaders,
-      isCurrentGeneration,
-      quarantineIfSanction,
-    );
-    if (!isCurrentGeneration() || account.flagged) return;
-
     const hasModels = Object.keys(data.models).length > 0;
     let summary: GoogleQuotaSummaryResponse | null = null;
-    if (shouldShadowAicodeQuotaStatus(account)) {
-      // Shadow-only, like Antigravity.app: the result never replaces CCPA quota.
-      let sanction: string | undefined;
-      await fetchAicodeQuotaStatus(account, quotaHeaders, undefined, (errorText) => {
-        sanction = errorText;
-      }).catch(() => null);
-      if (!isCurrentGeneration()) return;
-      if (sanction && await quarantineIfSanction("fetchQuotaStatus", 403, sanction)) return;
-    }
-
     if (hasModels) {
       try {
-        const summaryResponse = await fetchWithRetry(QUOTA_SUMMARY_API_URL, {
+        const summaryResponse = await fetchWithRetry(summaryUrl, {
           method: "POST",
           headers: quotaHeaders,
           body: JSON.stringify({ project: projectId }),
@@ -920,6 +932,48 @@ export async function fetchProviderQuota(
       }
       if (!isCurrentGeneration()) return;
     }
+
+    await fetchAdminControls(
+      account,
+      projectId,
+      quotaHeaders,
+      isCurrentGeneration,
+      quarantineIfSanction,
+    );
+    if (!isCurrentGeneration() || account.flagged) return;
+
+    await fetchAntigravityUserInfo(
+      account,
+      projectId,
+      quotaHeaders,
+      isCurrentGeneration,
+      quarantineIfSanction,
+    );
+    if (!isCurrentGeneration() || account.flagged) return;
+
+    await refreshListExperimentsIfNeeded(
+      account,
+      quotaHeaders,
+      isCurrentGeneration,
+      quarantineIfSanction,
+    );
+    if (!isCurrentGeneration() || account.flagged) return;
+
+    await maybeShadowFetchAicodeConfig(account, isCurrentGeneration);
+    if (!isCurrentGeneration() || account.flagged) return;
+
+    if (shouldShadowAicodeQuotaStatus(account)) {
+      // Shadow-only, like Antigravity.app: the result never replaces CCPA quota.
+      let sanction: string | undefined;
+      await fetchAicodeQuotaStatus(account, quotaHeaders, undefined, (errorText) => {
+        sanction = errorText;
+      }).catch(() => null);
+      if (!isCurrentGeneration()) return;
+      if (sanction && await quarantineIfSanction("fetchQuotaStatus", 403, sanction)) return;
+    }
+
+    await completeAgySessionCycle(account, isCurrentGeneration);
+    if (!isCurrentGeneration() || account.flagged) return;
 
     const oldQuota = account.quota || [];
     const poolOverrides = buildSummaryModelPoolMap(data, summary);
