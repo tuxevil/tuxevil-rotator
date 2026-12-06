@@ -4,6 +4,7 @@ import { classifyAccessObservation, observeAccessAttempt, logAccessPolicyShadow 
 import { serveModelAccessApi, serveProviderPlanApi } from "./model-access-api.js";
 import { createUsageLimitsHandler, USAGE_LIMITS_PATH } from "./usage-limits.js";
 import { carriesUsageReadToken } from "./usage-limits-auth.js";
+import { serveServingCreditsApi } from "./serving-credits.js";
 // HTTP reverse proxy - forwards requests to Antigravity with credential rotation
 
 import {
@@ -3542,6 +3543,24 @@ export function startProxy(
     }
 
     // OpenAI-compatible adapter route (additive; does not affect native v1internal route)
+    if (method === "GET" && pathname === "/v1/credits") {
+      serveServingCreditsApi(req, res, rotator).catch((err) => {
+        log(`Serving credits error: ${err}`, rotator, "error");
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+        }
+        res.end(
+          JSON.stringify({
+            error: {
+              message: "Internal credits error",
+              type: "server_error",
+            },
+          }),
+        );
+      });
+      return;
+    }
+
     if (method === "GET" && pathname === "/v1/models") {
       serveOpenAIModels(res, rotator);
       return;
