@@ -2788,13 +2788,23 @@ a.hero-metric:hover {
 .mini-pools {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  min-width: 180px;
+  gap: 8px;
+  min-width: 240px;
+}
+
+.mini-pool-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mini-pool-group.is-inactive {
+  opacity: 0.55;
 }
 
 .mini-pool {
   display: grid;
-  grid-template-columns: 72px minmax(40px, 1fr) 36px;
+  grid-template-columns: minmax(84px, 128px) minmax(56px, 1fr) 36px minmax(46px, auto);
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
@@ -2802,6 +2812,7 @@ a.hero-metric:hover {
 
 .mini-pool-name {
   color: var(--text-2);
+  font-weight: 560;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2810,6 +2821,59 @@ a.hero-metric:hover {
 .mini-pool .num {
   text-align: right;
   color: var(--text-2);
+}
+
+.mini-pool-when {
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.mini-pool-windows {
+  list-style: none;
+  margin: 0;
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mini-pool-window,
+.card-quota-window {
+  display: grid;
+  grid-template-columns: minmax(46px, 58px) minmax(52px, 1fr) 34px minmax(46px, auto);
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.quota-win-label {
+  color: var(--text-3);
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quota-win-pct {
+  text-align: right;
+  font-weight: 560;
+}
+
+.quota-win-when {
+  text-align: right;
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.mini-pool-window.is-empty .quota-win-label,
+.card-quota-window.is-empty .quota-win-label {
+  color: var(--bad);
 }
 
 /* Account cards */
@@ -3031,22 +3095,14 @@ a.hero-metric:hover {
 
 .card-quota-windows {
   grid-column: 1 / -1;
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  padding-left: 2px;
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-
-.card-quota-window {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.card-quota-window.is-empty {
-  color: var(--bad);
+  flex-direction: column;
+  gap: 5px;
 }
 
 .card-quota-name {
@@ -6470,11 +6526,16 @@ dialog::backdrop {
   }
 
   .mini-pools {
-    min-width: 150px;
+    min-width: 190px;
   }
 
   .mini-pool {
-    grid-template-columns: 64px minmax(30px, 1fr) 32px;
+    grid-template-columns: minmax(68px, 96px) minmax(40px, 1fr) 32px minmax(40px, auto);
+  }
+
+  .mini-pool-window,
+  .card-quota-window {
+    grid-template-columns: minmax(42px, 52px) minmax(36px, 1fr) 30px minmax(38px, auto);
   }
 
   .stat-value {

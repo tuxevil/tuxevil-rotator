@@ -64,8 +64,6 @@ const COLUMNS: Array<{ key: AccountSortKey; label: string; class?: string; defau
 
 type AccountsView = "cards" | "list";
 
-const CARD_QUOTAS = 5;
-
 export function AccountsPage(): JSX.Element {
   const all = accounts.value;
   const params = query.value;
@@ -312,7 +310,54 @@ export function accountMenuItems(account: DashboardAccount, options: { includeOp
   return items;
 }
 
-const AccountRow = memo(function AccountRow({
+function sortAccountQuotas(account: DashboardAccount): ModelQuota[] {
+  return [...(account.quota || [])].sort(
+    (a, b) => providerRank(quotaProvider(a)) - providerRank(quotaProvider(b)),
+  );
+}
+
+function QuotaWindowBars({
+  quota,
+  variant,
+}: {
+  quota: ModelQuota;
+  variant: "card" | "row";
+}): JSX.Element | null {
+  if (!quota.windows || quota.windows.length === 0) return null;
+  const listClass = variant === "card" ? "card-quota-windows" : "mini-pool-windows";
+  const rowClass = variant === "card" ? "card-quota-window" : "mini-pool-window";
+  return (
+    <ul class={listClass} aria-label={`${quota.displayName} quota windows`}>
+      {quota.windows.map((w) => {
+        const winReset = w.resetTime ? Date.parse(w.resetTime) : null;
+        const shortLabel = windowShortLabel(w);
+        const isActive = Boolean(w.active && winReset && winReset > now.value);
+        return (
+          <li
+            key={w.id}
+            class={`${rowClass}${w.percentRemaining === 0 ? " is-empty" : ""}`}
+            title={w.description || `${w.label || shortLabel}: ${w.percentRemaining}% left`}
+          >
+            <span class="quota-win-label">{shortLabel}</span>
+            <Meter
+              value={w.percentRemaining}
+              label={`${quota.displayName} ${w.label || shortLabel} quota`}
+              size="sm"
+            />
+            <span class={`quota-win-pct num${w.percentRemaining === 0 ? " tone-text-bad" : ""}`}>
+              {w.percentRemaining}%
+            </span>
+            <span class="quota-win-when">
+              {isActive && winReset ? <Countdown until={winReset} /> : <span class="muted">Idle</span>}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+export const AccountRow = memo(function AccountRow({
   account,
   displayName,
   displayEmail,
@@ -326,7 +371,7 @@ const AccountRow = memo(function AccountRow({
   maxConcurrent: number;
 }): JSX.Element {
   const href = accountPath(account.email);
-  const pools = [...(account.quota || [])].sort((a, b) => providerRank(quotaProvider(a)) - providerRank(quotaProvider(b)));
+  const pools = sortAccountQuotas(account);
   const inactive = isOutOfService(account);
   const health = Math.round((account.healthScore || 0) * 100);
   return (
@@ -367,15 +412,48 @@ const AccountRow = memo(function AccountRow({
           <span class="muted">No data yet</span>
         ) : (
           <div class="mini-pools">
-            {pools.slice(0, 3).map((q) => {
+            {pools.map((q) => {
               const providerInvalid = isQuotaProviderInvalid(account, q);
-              return <div key={q.modelKey} class={`mini-pool${providerInvalid ? " is-inactive" : ""}`} title={providerInvalid ? `${q.displayName}: cached quota; provider unavailable` : `${q.displayName}: ${q.percentRemaining}% left`}>
-                <span class="mini-pool-name">{q.displayName}</span>
-                {providerInvalid ? <span class="muted">Cached</span> : <Meter value={q.percentRemaining} label={`${q.displayName} quota`} size="sm" />}
-                <span class={`num${providerInvalid ? " muted" : ""}`}>{providerInvalid ? "—" : `${q.percentRemaining}%`}</span>
-              </div>;
+              const resetAt = q.resetTime ? Date.parse(q.resetTime) : null;
+              const windowSummary = q.windows?.length
+                ? q.windows.map((w) => `${windowShortLabel(w)}: ${w.percentRemaining}%`).join(" · ")
+                : timerLabel(q.timerType);
+              return (
+                <div
+                  key={q.modelKey}
+                  class={`mini-pool-group${providerInvalid ? " is-inactive" : ""}`}
+                  title={
+                    providerInvalid
+                      ? `${q.displayName}: cached quota; provider unavailable`
+                      : `${q.displayName}: ${q.percentRemaining}% left · ${windowSummary}`
+                  }
+                >
+                  <div class="mini-pool">
+                    <span class="mini-pool-name">{q.displayName}</span>
+                    {providerInvalid ? (
+                      <Meter value={null} label={`${q.displayName} cached quota`} size="sm" />
+                    ) : (
+                      <Meter value={q.percentRemaining} label={`${q.displayName} quota`} size="sm" />
+                    )}
+                    <span class={`num${providerInvalid ? " muted" : ""}`}>
+                      {providerInvalid ? "—" : `${q.percentRemaining}%`}
+                    </span>
+                    <span class="mini-pool-when">
+                      {providerInvalid ? (
+                        <span class="muted">Cached</span>
+                      ) : q.timerType !== "fresh" && resetAt && resetAt > now.value ? (
+                        <Countdown until={resetAt} />
+                      ) : q.timerType === "fresh" ? (
+                        <span class="muted">Idle</span>
+                      ) : (
+                        <span class="muted">—</span>
+                      )}
+                    </span>
+                  </div>
+                  {!providerInvalid && <QuotaWindowBars quota={q} variant="row" />}
+                </div>
+              );
             })}
-            {pools.length > 3 && <span class="cell-sub">+{pools.length - 3} more</span>}
           </div>
         )}
       </td>
@@ -405,7 +483,7 @@ function monogram(name: string): { text: string; hue: number } {
   return { text: text.toUpperCase(), hue: MONOGRAM_HUES[hash % MONOGRAM_HUES.length] };
 }
 
-const AccountCard = memo(function AccountCard({
+export const AccountCard = memo(function AccountCard({
   account,
   displayName,
   displayEmail,
@@ -420,7 +498,7 @@ const AccountCard = memo(function AccountCard({
 }): JSX.Element {
   const href = accountPath(account.email);
   const meta = accountStatus(account.status);
-  const pools = [...(account.quota || [])].sort((a, b) => providerRank(quotaProvider(a)) - providerRank(quotaProvider(b)));
+  const pools = sortAccountQuotas(account);
   const inactive = isOutOfService(account);
   const health = Math.round((account.healthScore || 0) * 100);
   const mark = monogram(displayName);
@@ -477,14 +555,9 @@ const AccountCard = memo(function AccountCard({
         <p class="card-quotas-empty">No quota reported yet.</p>
       ) : (
         <ul class="card-quotas">
-          {pools.slice(0, CARD_QUOTAS).map((quota) => (
+          {pools.map((quota) => (
             <CardQuota key={quota.modelKey} account={account} quota={quota} inactive={inactive} />
           ))}
-          {pools.length > CARD_QUOTAS && (
-            <li class="card-quotas-more">
-              <Link href={href}>+{pools.length - CARD_QUOTAS} more</Link>
-            </li>
-          )}
         </ul>
       )}
 
@@ -577,27 +650,14 @@ function CardQuota({ account, quota, inactive }: { account: DashboardAccount; qu
   return (
     <li class={`card-quota${providerInvalid ? " is-inactive" : ""}`} title={providerInvalid ? `${quota.displayName}: cached quota; provider unavailable` : `${quota.displayName}: ${quota.percentRemaining}% left · ${windowTitle}`}>
       <span class="card-quota-name">{quota.displayName}</span>
-      {providerInvalid ? <span class="muted">Cached</span> : <Meter value={quota.percentRemaining} label={`${quota.displayName} quota`} />}
+      {providerInvalid ? (
+        <Meter value={null} label={`${quota.displayName} cached quota`} />
+      ) : (
+        <Meter value={quota.percentRemaining} label={`${quota.displayName} quota`} />
+      )}
       <span class={`card-quota-pct num${providerInvalid ? " muted" : ""}`}>{providerInvalid ? "—" : `${quota.percentRemaining}%`}</span>
       <span class="card-quota-when">{when}</span>
-      {!providerInvalid && quota.windows && quota.windows.length > 0 && (
-        <div class="card-quota-windows">
-          {quota.windows.map((w) => {
-            const winReset = w.resetTime ? Date.parse(w.resetTime) : null;
-            return (
-              <span key={w.id} class={`card-quota-window${w.percentRemaining === 0 ? " is-empty" : ""}`}>
-                <span>{windowShortLabel(w)}</span>
-                <span class="num">{w.percentRemaining}%</span>
-                {w.active && winReset && winReset > now.value && (
-                  <span class="muted">
-                    · <Countdown until={winReset} />
-                  </span>
-                )}
-              </span>
-            );
-          })}
-        </div>
-      )}
+      {!providerInvalid && <QuotaWindowBars quota={quota} variant="card" />}
     </li>
   );
 }
