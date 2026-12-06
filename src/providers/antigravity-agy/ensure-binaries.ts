@@ -12,6 +12,7 @@ import { resolveLanguageServerBinary } from "./ls-manager.js";
 
 const installLogger = logger.child("provider/antigravity-agy/install");
 const INSTALL_TIMEOUT_MS = 10 * 60_000;
+export const DEFAULT_AGY_AUTO_INSTALL = true;
 
 export interface EnsureAgyBinariesResult {
   installed: boolean;
@@ -46,15 +47,26 @@ export function getAgyInstallScriptPath(
   return join(getPackageRootDir(), "scripts", filename);
 }
 
-export function isAgyAutoInstallDisabled(): boolean {
-  const raw = (
+function rawAgyAutoInstallSetting(): string {
+  return (
     rotatorEnv("AGY_AUTO_INSTALL") ||
     process.env.ANTIGRAVITY_AGY_AUTO_INSTALL ||
+    process.env.AGY_AUTO_INSTALL ||
     ""
   )
     .trim()
     .toLowerCase();
+}
+
+export function isAgyAutoInstallDisabled(): boolean {
+  const raw = rawAgyAutoInstallSetting();
   return raw === "0" || raw === "false" || raw === "off" || raw === "no";
+}
+
+export function isAgyAutoInstallEnabled(): boolean {
+  const raw = rawAgyAutoInstallSetting();
+  if (!raw) return DEFAULT_AGY_AUTO_INSTALL;
+  return !isAgyAutoInstallDisabled();
 }
 
 function defaultRunInstallScript(
@@ -148,7 +160,7 @@ async function runEnsureAgyBinariesOnce(
   const autoInstallEnabled =
     options?.autoInstall !== undefined
       ? options.autoInstall
-      : !isAgyAutoInstallDisabled();
+      : isAgyAutoInstallEnabled();
   if (!autoInstallEnabled) {
     const missing = [
       ...(missingLs ? ["language_server"] : []),

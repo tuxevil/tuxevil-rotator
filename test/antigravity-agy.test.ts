@@ -66,9 +66,11 @@ import {
   parseAgyCliModelsOutput,
 } from "../src/providers/antigravity-agy/catalog.js";
 import {
+  DEFAULT_AGY_AUTO_INSTALL,
   antigravityAgyAdapter,
   ensureAgyBinaries,
   getAgyInstallScriptPath,
+  isAgyAutoInstallEnabled,
 } from "../src/providers/antigravity-agy/index.js";
 import { createGoogleStreamAccumulator } from "../src/providers/google-antigravity/forward.js";
 import { getProviderAdapter, isKnownProvider } from "../src/providers/registry.js";
@@ -912,6 +914,55 @@ describe("antigravity-agy provider", () => {
           }),
         /auto-install is disabled/,
       );
+
+      // Default without explicit options.autoInstall or env vars must be true
+      const prevTux = process.env.TUXEVIL_ROTATOR_AGY_AUTO_INSTALL;
+      const prevPi = process.env.PI_ROTATOR_AGY_AUTO_INSTALL;
+      const prevAnti = process.env.ANTIGRAVITY_AGY_AUTO_INSTALL;
+      const prevBare = process.env.AGY_AUTO_INSTALL;
+      delete process.env.TUXEVIL_ROTATOR_AGY_AUTO_INSTALL;
+      delete process.env.PI_ROTATOR_AGY_AUTO_INSTALL;
+      delete process.env.ANTIGRAVITY_AGY_AUTO_INSTALL;
+      delete process.env.AGY_AUTO_INSTALL;
+      try {
+        assert.equal(DEFAULT_AGY_AUTO_INSTALL, true);
+        assert.equal(isAgyAutoInstallEnabled(), true);
+
+        let defaultRan = false;
+        let ready = false;
+        const resDefault = await ensureAgyBinaries({
+          platform: "linux",
+          checkLs: () => (ready ? "/home/user/.local/share/antigravity/resources/bin/language_server" : null),
+          checkAgy: () => "/home/user/.local/bin/agy",
+          runScript: async () => {
+            defaultRan = true;
+            ready = true;
+          },
+        });
+        assert.equal(defaultRan, true);
+        assert.equal(resDefault.installed, true);
+
+        process.env.AGY_AUTO_INSTALL = "false";
+        assert.equal(isAgyAutoInstallEnabled(), false);
+        await assert.rejects(
+          () =>
+            ensureAgyBinaries({
+              platform: "linux",
+              checkLs: () => null,
+              checkAgy: () => null,
+            }),
+          /auto-install is disabled/,
+        );
+      } finally {
+        if (prevTux === undefined) delete process.env.TUXEVIL_ROTATOR_AGY_AUTO_INSTALL;
+        else process.env.TUXEVIL_ROTATOR_AGY_AUTO_INSTALL = prevTux;
+        if (prevPi === undefined) delete process.env.PI_ROTATOR_AGY_AUTO_INSTALL;
+        else process.env.PI_ROTATOR_AGY_AUTO_INSTALL = prevPi;
+        if (prevAnti === undefined) delete process.env.ANTIGRAVITY_AGY_AUTO_INSTALL;
+        else process.env.ANTIGRAVITY_AGY_AUTO_INSTALL = prevAnti;
+        if (prevBare === undefined) delete process.env.AGY_AUTO_INSTALL;
+        else process.env.AGY_AUTO_INSTALL = prevBare;
+      }
     });
   });
 });

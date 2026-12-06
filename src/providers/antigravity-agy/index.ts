@@ -154,8 +154,11 @@ export {
   validateAgyCredentials,
 } from "./login.js";
 export {
+  DEFAULT_AGY_AUTO_INSTALL,
   ensureAgyBinaries,
   getAgyInstallScriptPath,
+  isAgyAutoInstallDisabled,
+  isAgyAutoInstallEnabled,
   type EnsureAgyBinariesOptions,
   type EnsureAgyBinariesResult,
 } from "./ensure-binaries.js";
