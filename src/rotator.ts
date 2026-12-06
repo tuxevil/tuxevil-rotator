@@ -34,6 +34,7 @@ import {
   resolveDisplayModelKey,
 } from "./types.js";
 import { dynamicCatalog } from "./providers/google-antigravity/dynamic-catalog.js";
+import { reconcileQuotaRowReset } from "./quota-reset.js";
 import { isDeprecatedAntigravityModel } from "./providers/google-antigravity/deprecated-models.js";
 import {
   reportFlagEvent,
@@ -312,6 +313,8 @@ export class AccountRotator {
   private quotaRepollRequested = new WeakSet<AccountRuntime>();
   private quotaRepollIncludeAgy = new WeakSet<AccountRuntime>();
   private quotaPollCycle: Promise<void> | null = null;
+  private lastServeQuotaRefreshAt = new WeakMap<AccountRuntime, number>();
+  private static readonly SERVE_QUOTA_REFRESH_DEBOUNCE_MS = 15_000;
   private inFlightRefreshes = new WeakMap<AccountRuntime, Map<string, Promise<void>>>();
   private requestCursorIndex = -1;
   private requestWaiters: AccountRequestWaiter[] = [];
@@ -1007,6 +1010,26 @@ export class AccountRotator {
           }
           account.allowFreshWindowStartsOverride =
             saved.allowFreshWindowStartsOverride ?? false;
+          if (Array.isArray(saved.quota) && saved.quota.length > 0) {
+            account.quota = saved.quota
+              .filter(
+                (q) =>
+                  q &&
+                  typeof q.modelKey === "string" &&
+                  (!q.providerId || hasCredential(account.config, q.providerId)),
+              )
+              .map((q) => ({
+                ...q,
+                ...(q.windows ? { windows: q.windows.map((w) => ({ ...w })) } : {}),
+              }));
+          }
+          if (
+            typeof saved.lastQuotaPoll === "number" &&
+            Number.isFinite(saved.lastQuotaPoll) &&
+            saved.lastQuotaPoll > 0
+          ) {
+            account.lastQuotaPoll = saved.lastQuotaPoll;
+          }
         }
         // A legacy email switch cannot identify one of several project/workspace
         // accounts. New state is authoritative so changed identities do not
@@ -1033,6 +1056,7 @@ export class AccountRotator {
             account.cooldownsByModel[model] = now + maxCooldown;
           }
         }
+        this.reconcileExpiredQuotaWindows(account, now);
       }
       this.log("Loaded persisted state");
       if (prunedDeprecatedModels) {
@@ -1213,6 +1237,15 @@ export class AccountRotator {
         flagReason: account.flagged ? account.lastError : null,
         antigravitySanction: account.flagged ? account.antigravitySanction : undefined,
         allowFreshWindowStartsOverride: account.allowFreshWindowStartsOverride,
+        ...(account.quota.length > 0
+          ? {
+              quota: account.quota.map((q) => ({
+                ...q,
+                ...(q.windows ? { windows: q.windows.map((w) => ({ ...w })) } : {}),
+              })),
+            }
+          : {}),
+        ...(account.lastQuotaPoll > 0 ? { lastQuotaPoll: account.lastQuotaPoll } : {}),
       };
     }
     try {
@@ -1544,7 +1577,11 @@ export class AccountRotator {
     if (!cooldownChanged && JSON.stringify(account.cooldownsByModel) !== cooldownsBefore) {
       cooldownChanged = true;
     }
-    if (cooldownChanged || snapshotRevision !== dynamicCatalog.snapshotRevision) {
+    if (
+      quotaPublished ||
+      cooldownChanged ||
+      snapshotRevision !== dynamicCatalog.snapshotRevision
+    ) {
       this.scheduleStateSave();
     }
     if (cooldownChanged) this.requestWaiterDrain();
@@ -1737,6 +1774,7 @@ export class AccountRotator {
 
   // Get quota % for a specific model on an account. Returns -1 if no data.
   private getModelQuota(account: AccountRuntime, modelKey: string): number {
+    this.reconcileExpiredQuotaWindows(account, Date.now());
     const quotaKey = this.resolveQuotaLookupKey(account, modelKey);
     const q = this.findAccountQuotaRow(account, quotaKey);
     if (!q && quotaKey === "monthly") {
@@ -3252,6 +3290,7 @@ export class AccountRotator {
       }
       try {
         await this.ensureValidTokenForModel(current, modelKey);
+        this.scheduleServeQuotaRefresh(current, { force: current.lastQuotaPoll === 0 });
         return current;
       } catch (err) {
         if (modelKey && state) {
@@ -3451,6 +3490,7 @@ export class AccountRotator {
     if (forRequest) {
       this.startRequest(account, modelKey, getProviderIdForPoolKey(modelKey));
     }
+    const previousActiveIndex = this.modelState.get(modelKey)?.activeAccountIndex;
     const newIdx = this.accounts.indexOf(account);
     if (forRequest && this.isSharedStickyPool(modelKey) && newIdx !== this.defaultIndex) {
       // The shared account can no longer serve: the replacement takes over all models.
@@ -3474,6 +3514,11 @@ export class AccountRotator {
     try {
       await this.saveState();
       await this.ensureValidTokenForModel(account, modelKey);
+      if (forRequest) {
+        this.scheduleServeQuotaRefresh(account, {
+          force: previousActiveIndex !== newIdx || account.lastQuotaPoll === 0,
+        });
+      }
       return account;
     } catch (err) {
       if (forRequest) {
@@ -3515,6 +3560,9 @@ export class AccountRotator {
       try {
         await this.saveState();
         await this.ensureValidToken(best);
+        if (forRequest) {
+          this.scheduleServeQuotaRefresh(best, { force: best.lastQuotaPoll === 0 });
+        }
         return best;
       } catch (err) {
         if (forRequest) {
@@ -3608,6 +3656,7 @@ export class AccountRotator {
       state.requestsOnActiveAccount >= this.config.requestsPerRotation;
 
     this.scheduleStateSave();
+    this.scheduleServeQuotaRefresh(account);
     if (shouldRotate) {
       this.log(
         `${account.config.label || account.config.email} [${modelKey}]: hit rotation threshold (${state.requestsOnActiveAccount}/${this.config.requestsPerRotation})`,
@@ -4143,23 +4192,42 @@ export class AccountRotator {
     // Keep the dashboard aligned with provider truth. The quota endpoint can
     // report an untouched 100% pool while generation has already exhausted it.
     if (modelKey !== "__default__" && cooldownMs > 0 && zeroQuotaDisplay) {
-      const quota = account.quota.find(
+      const quotaProviders = new Set<string | undefined>([
+        DEFAULT_PROVIDER,
+        ANTIGRAVITY_AGY_PROVIDER_ID,
+        "ollama",
+        "openai-codex",
+        undefined,
+      ]);
+      const resetIso = new Date(now + cooldownMs).toISOString();
+      const timerType = modelKey === "monthly"
+        ? "monthly"
+        : cooldownMs < 6 * 60 * 60 * 1000
+          ? "5h"
+          : "7d";
+      let quota = account.quota.find(
         (candidate) =>
           candidate.modelKey === modelKey &&
-          (candidate.providerId === DEFAULT_PROVIDER ||
-            candidate.providerId === "ollama" ||
-            candidate.providerId === "openai-codex" ||
-            candidate.providerId === undefined),
+          quotaProviders.has(candidate.providerId),
       );
+      if (!quota) {
+        const inferredProvider = getProviderIdForPoolKey(modelKey);
+        if (quotaProviders.has(inferredProvider)) {
+          quota = {
+            modelKey,
+            displayName: this.formatExhaustedQuotaDisplayName(modelKey),
+            providerId: inferredProvider,
+            percentRemaining: 0,
+            resetTime: resetIso,
+            timerType,
+          };
+          account.quota.push(quota);
+        }
+      }
       if (quota) {
-        const resetIso = new Date(now + cooldownMs).toISOString();
         quota.percentRemaining = 0;
         quota.resetTime = resetIso;
-        quota.timerType = quota.modelKey === "monthly"
-          ? "monthly"
-          : cooldownMs < 6 * 60 * 60 * 1000
-            ? "5h"
-            : "7d";
+        quota.timerType = timerType;
         if (quota.windows?.length) {
           const targetWin = quota.windows.find(
             (w) =>
@@ -4171,8 +4239,17 @@ export class AccountRotator {
             targetWin.resetTime = resetIso;
             targetWin.active = true;
           }
+          const earliest = quota.windows
+            .filter((w) => w.active && Boolean(w.resetTime))
+            .map((w) => w.resetTime as string)
+            .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+          if (earliest) {
+            quota.resetTime = earliest;
+          }
         }
       }
+    } else if (!zeroQuotaDisplay) {
+      this.scheduleServeQuotaRefresh(account, { force: true });
     }
 
     const errorDetail = errorText ? ` | ${errorText}` : "";
@@ -5157,12 +5234,64 @@ export class AccountRotator {
     return this.resolvePoolKey(account, modelPool ?? dynamicPool ?? "__default__");
   }
 
+  private scheduleServeQuotaRefresh(
+    account: AccountRuntime,
+    options?: { force?: boolean },
+  ): void {
+    if (this.quotaPollingStopped || account.disabled || account.flagged) return;
+    const now = Date.now();
+    const lastAttempt = this.lastServeQuotaRefreshAt.get(account) ?? 0;
+    if (
+      !options?.force &&
+      account.lastQuotaPoll > 0 &&
+      now - lastAttempt < AccountRotator.SERVE_QUOTA_REFRESH_DEBOUNCE_MS
+    ) {
+      return;
+    }
+    this.lastServeQuotaRefreshAt.set(account, now);
+    void this.pollAccountQuota(account, { skipAgy: false }).catch(() => undefined);
+  }
+
+  private formatExhaustedQuotaDisplayName(modelKey: string): string {
+    if (modelKey === AGY_QUOTA_POOL_GEMINI) return "AGY Gemini";
+    if (modelKey === AGY_QUOTA_POOL_CLAUDE) return "AGY Claude / GPT";
+    if (modelKey === CODEX_QUOTA_MODEL_KEY) return "Codex";
+    return QUOTA_MODEL_KEYS[modelKey]?.display ?? modelKey;
+  }
+
+  private reconcileExpiredQuotaWindows(
+    account: AccountRuntime,
+    now = Date.now(),
+  ): boolean {
+    if (account.quota.length === 0) return false;
+    let anyChanged = false;
+    const nextQuota: ModelQuota[] = [];
+    for (const row of account.quota) {
+      const reconciled = reconcileQuotaRowReset(row, now);
+      nextQuota.push(reconciled.quota);
+      if (reconciled.changed) {
+        anyChanged = true;
+        const cooldown = account.cooldownsByModel[row.modelKey];
+        if (cooldown !== undefined && cooldown <= now) {
+          delete account.cooldownsByModel[row.modelKey];
+        }
+      }
+    }
+    if (anyChanged) {
+      account.quota = nextQuota;
+      this.scheduleStateSave();
+      this.requestWaiterDrain();
+    }
+    return anyChanged;
+  }
+
   private isRoutableForModel(
     account: AccountRuntime,
     modelKey: string,
     now: number,
     autoScope?: AutoAccountScope,
   ): boolean {
+    this.reconcileExpiredQuotaWindows(account, now);
     modelKey = this.resolvePoolKey(account, modelKey);
     if (!this.isProviderEligibleForKey(account, modelKey)) return false;
     if (!this.isAvailableForModel(account, modelKey, now, autoScope)) return false;
@@ -5287,6 +5416,9 @@ export class AccountRotator {
 
   getStatus(): StatusResponse {
     const now = Date.now();
+    for (const account of this.accounts) {
+      this.reconcileExpiredQuotaWindows(account, now);
+    }
     this.refreshHealthScores();
 
     // Build per-model active account map from accounts that can actually serve now.

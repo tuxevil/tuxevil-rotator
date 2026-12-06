@@ -798,6 +798,8 @@ export interface PersistedState {
       antigravitySanction?: AntigravitySanction;
       allowFreshWindowStartsOverride?: boolean;
       disabledProviders?: string[];
+      quota?: ModelQuota[];
+      lastQuotaPoll?: number;
     }
   >;
 }

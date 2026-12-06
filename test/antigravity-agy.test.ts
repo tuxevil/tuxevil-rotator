@@ -81,7 +81,8 @@ import { validateAccountConfig } from "../src/validators.js";
 import { normalizeAccountConfig } from "../src/config-normalize.js";
 import { resolveModelRoute, type ModelCatalogSource } from "../src/model-catalog.js";
 import { AccountRotator } from "../src/rotator.js";
-import { initDb } from "../src/db-store.js";
+import { classifyUpstreamResponse } from "../src/proxy.js";
+import { initDb, setCachedState } from "../src/db-store.js";
 import type { Config } from "../src/types.js";
 
 function fakeIdToken(claims: Record<string, unknown>): string {
@@ -1192,6 +1193,249 @@ describe("antigravity-agy provider", () => {
       setTimeout(() => rejectLate(new AgyRpcError("unavailable", "upstream died")), 15);
       await assert.rejects(() => lateDeferred.result.response.text(), /upstream died/);
       await lateDeferred.completed;
+    });
+
+    it("persists quota bars across restarts, zeroes AGY quota on exhaustion, and restores expired bars at countdown zero", async () => {
+      await initDb();
+      agyModelCatalog.clearForTest();
+
+      agyModelCatalog.updateModels([
+        {
+          id: "gemini-4-hydrogen-low",
+          modelEnum: "MODEL_GOOGLE_GEMINI_4_HYDROGEN_LOW",
+          displayName: "Gemini 4 Hydrogen (Low)",
+          quotaPool: AGY_QUOTA_POOL_GEMINI,
+          contextWindow: 1_048_576,
+        },
+      ]);
+
+      const cfg = {
+        proxyPort: 51200,
+        requestsPerRotation: 0,
+        rotateOnQuotaDrop: 0,
+        quotaPollIntervalMs: 300_000,
+        routingPolicy: "sticky-quota",
+        accounts: [
+          {
+            email: "agy-persist@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-agy-persist",
+                refreshToken: "rt-agy",
+              },
+            ],
+          },
+        ],
+      } as unknown as Config;
+
+      let rotator1: any;
+      let rotator2: any;
+      let rotator3: any;
+      try {
+        rotator1 = new AccountRotator(cfg);
+        rotator1.stopQuotaPolling();
+        const acc1 = rotator1.accounts[0];
+
+        // 1. classifyUpstreamResponse parses AGY 429 "Resets in 2h38m48s." (not hardcoded 30m)
+        const rateLimitAction = await classifyUpstreamResponse(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 429,
+                status: "RESOURCE_EXHAUSTED",
+                message:
+                  "transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 2h38m48s.",
+              },
+            }),
+            { status: 429 },
+          ),
+          "https://127.0.0.1:42000",
+          acc1,
+          "gemini-4-hydrogen-low",
+          AGY_QUOTA_POOL_GEMINI,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(rateLimitAction.kind, "rate-limited");
+        assert.equal(rateLimitAction.providerResourceExhausted, true);
+        assert.equal(rateLimitAction.cooldownMs, ((2 * 60 + 38) * 60 + 48) * 1000);
+
+        // 2. Seed windows (expired 5h in the past + active weekly; plus active 5h about to be exhausted)
+        const future5h = new Date(Date.now() + 90_000).toISOString();
+        const future7d = new Date(Date.now() + 7 * 24 * 3600_000).toISOString();
+        acc1.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 65,
+            resetTime: future5h,
+            timerType: "5h",
+            windows: [
+              {
+                id: "gemini-5h",
+                window: "5h",
+                label: "5h limit",
+                percentRemaining: 65,
+                resetTime: future5h,
+                durationMs: 5 * 3600_000,
+                active: true,
+              },
+              {
+                id: "gemini-weekly",
+                window: "weekly",
+                label: "Weekly limit",
+                percentRemaining: 90,
+                resetTime: future7d,
+                durationMs: 7 * 24 * 3600_000,
+                active: true,
+              },
+            ],
+          },
+        ];
+        acc1.lastQuotaPoll = Date.now();
+
+        // 3. markExhausted zeroes AGY quota immediately and sets resetTime
+        rotator1.markExhausted(
+          acc1,
+          "gemini-4-hydrogen-low",
+          rateLimitAction.cooldownMs,
+          "RESOURCE_EXHAUSTED",
+        );
+        assert.equal(acc1.quota[0].percentRemaining, 0);
+        assert.equal(acc1.quota[0].windows[0].percentRemaining, 0);
+        assert.ok(Date.parse(acc1.quota[0].windows[0].resetTime) > Date.now() + 2 * 3600_000);
+        await rotator1.saveState();
+
+        // 4. Restart restores persisted quota bars & lastQuotaPoll immediately without polling
+        rotator2 = new AccountRotator(cfg);
+        rotator2.stopQuotaPolling();
+        const statusAfterRestart = rotator2.getStatus();
+        assert.equal(statusAfterRestart.accounts[0].quota.length, 1);
+        assert.equal(statusAfterRestart.accounts[0].quota[0].percentRemaining, 0);
+        assert.equal(statusAfterRestart.accounts[0].quota[0].windows?.[1]?.percentRemaining, 90);
+
+        // 5. When 5h countdown hits 0 (resetTime <= now), bars restore in memory to 100% / dominant active window
+        const past5h = new Date(Date.now() - 1000).toISOString();
+        rotator2.accounts[0].quota[0].windows![0].resetTime = past5h;
+        rotator2.accounts[0].cooldownsByModel[AGY_QUOTA_POOL_GEMINI] = Date.now() - 1000;
+        const statusAfterExpiry = rotator2.getStatus();
+        const restoredPool = statusAfterExpiry.accounts[0].quota[0];
+        assert.equal(restoredPool.windows![0].percentRemaining, 100);
+        assert.equal(restoredPool.windows![0].active, false);
+        assert.equal(restoredPool.windows![0].resetTime, null);
+        // Weekly (90%) is still active, so pool becomes dominant 90% / 7d
+        assert.equal(restoredPool.percentRemaining, 90);
+        assert.equal(restoredPool.timerType, "7d");
+
+        // 6. When persisted state has ALL windows already elapsed at boot, loadState restores to 100% / fresh
+        rotator2.accounts[0].quota[0].windows![1].resetTime = past5h;
+        await rotator2.saveState();
+        rotator3 = new AccountRotator(cfg);
+        rotator3.stopQuotaPolling();
+        assert.equal(rotator3.getStatus().accounts[0].quota[0].percentRemaining, 100);
+        assert.equal(rotator3.getStatus().accounts[0].quota[0].timerType, "fresh");
+      } finally {
+        for (const r of [rotator1, rotator2, rotator3]) {
+          if (r?.stateSaveTimer) {
+            clearTimeout(r.stateSaveTimer);
+            r.stateSaveTimer = null;
+          }
+        }
+        agyModelCatalog.clearForTest();
+        await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
+
+    it("refreshes quota immediately when an account starts serving and after completing a request", async () => {
+      await initDb();
+      agyModelCatalog.clearForTest();
+
+      agyModelCatalog.updateModels([
+        {
+          id: "gemini-4-hydrogen-low",
+          modelEnum: "MODEL_GOOGLE_GEMINI_4_HYDROGEN_LOW",
+          displayName: "Gemini 4 Hydrogen (Low)",
+          quotaPool: AGY_QUOTA_POOL_GEMINI,
+          contextWindow: 1_048_576,
+        },
+      ]);
+
+      const origFetchQuota = antigravityAgyAdapter.fetchQuota;
+      const origEnsureValid = antigravityAgyAdapter.ensureValidToken;
+      let pollCount = 0;
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+      antigravityAgyAdapter.fetchQuota = async (acc) => {
+        pollCount += 1;
+        acc.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: pollCount === 1 ? 100 : 88,
+            resetTime: new Date(Date.now() + 5 * 3600_000).toISOString(),
+            timerType: "5h",
+          },
+        ];
+        acc.lastQuotaPoll = Date.now();
+      };
+
+      const cfg = {
+        proxyPort: 51200,
+        requestsPerRotation: 0,
+        rotateOnQuotaDrop: 0,
+        quotaPollIntervalMs: 300_000,
+        routingPolicy: "sticky-quota",
+        accounts: [
+          {
+            email: "serve-refresh@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-serve-refresh",
+                refreshToken: "rt-serve",
+              },
+            ],
+          },
+        ],
+      } as unknown as Config;
+
+      let rotator: any;
+      try {
+        rotator = new AccountRotator(cfg);
+        rotator.setAgyModels(["gemini-4-hydrogen-low"]);
+        // Clear constructor's initial poll timer so only serve-triggered refreshes run
+        clearTimeout(rotator.quotaInitialPollTimer);
+        rotator.quotaInitialPollTimer = null;
+        clearTimeout(rotator.quotaPollTimer);
+        rotator.quotaPollTimer = null;
+
+        // First serve triggers immediate background quota poll
+        const selected = await rotator.getActiveAccount("gemini-4-hydrogen-low", ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(selected?.config.email, "serve-refresh@agy.test");
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(pollCount, 1);
+        assert.equal(rotator.accounts[0].quota[0].percentRemaining, 100);
+
+        // Next recordRequest respects debounce inside 15s, then refreshes once past debounce
+        rotator.lastServeQuotaRefreshAt.set(rotator.accounts[0], Date.now() - 20_000);
+        rotator.recordRequest(rotator.accounts[0], "gemini-4-hydrogen-low", ANTIGRAVITY_AGY_PROVIDER_ID);
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(pollCount, 2);
+        assert.equal(rotator.accounts[0].quota[0].percentRemaining, 88);
+      } finally {
+        rotator?.stopQuotaPolling();
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+        antigravityAgyAdapter.fetchQuota = origFetchQuota;
+        antigravityAgyAdapter.ensureValidToken = origEnsureValid;
+        agyModelCatalog.clearForTest();
+        await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
     });
   });
 });

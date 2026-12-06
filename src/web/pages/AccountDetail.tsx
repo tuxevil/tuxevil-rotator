@@ -2,6 +2,7 @@
 
 import type { JSX } from "preact";
 import type { AccountTier, ModelQuota } from "../../types.js";
+import { reconcileQuotaRowReset } from "../../quota-reset.js";
 import type { DashboardAccount, DashboardOverview } from "../../dashboard-types.js";
 import { formatCount, formatUsd } from "../lib/format.js";
 import {
@@ -278,7 +279,8 @@ function ProviderProblems({ account }: { account: DashboardAccount }): JSX.Eleme
   );
 }
 
-function QuotaRow({ account, quota, inactive }: { account: DashboardAccount; quota: ModelQuota; inactive: boolean }): JSX.Element {
+function QuotaRow({ account, quota: rawQuota, inactive }: { account: DashboardAccount; quota: ModelQuota; inactive: boolean }): JSX.Element {
+  const quota = reconcileQuotaRowReset(rawQuota, now.value).quota;
   const inFlight = (account.inFlightByModel || {})[quota.modelKey] || 0;
   const resetAt = quota.resetTime ? Date.parse(quota.resetTime) : null;
   // Predictions are keyed by account email; show the forecast on the pool that runs out first.

@@ -29,6 +29,7 @@ import { getCredentialGeneration } from "./account-identity.js";
 import type { AccountRotator } from "./rotator.js";
 import { COMPACT_SESSION_REQUIRED } from "./conversation-guard.js";
 import { DEFAULT_PROVIDER, getProviderAdapter, getProviderForAccount, findProviderForModel, isKnownProvider } from "./providers/registry.js";
+import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
 import {
   isProviderModelOff,
   isRequestOff,
@@ -515,7 +516,9 @@ export async function classifyUpstreamResponse(
     const cooldownMs = transientRateLimit
       ? BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS
       : providerResourceExhausted
-        ? providerId === DEFAULT_PROVIDER || providerId === "openai-codex"
+        ? providerId === DEFAULT_PROVIDER ||
+            providerId === ANTIGRAVITY_AGY_PROVIDER_ID ||
+            providerId === "openai-codex"
           ? parseRetryAfterMs(
               errorText,
               response.headers,

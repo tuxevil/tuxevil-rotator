@@ -6,6 +6,7 @@ import type { JSX } from "preact";
 import { memo } from "preact/compat";
 import { useMemo } from "preact/hooks";
 import type { DashboardAccount } from "../../dashboard-types.js";
+import { reconcileQuotaRowReset } from "../../quota-reset.js";
 import type { ModelQuota } from "../../types.js";
 import {
   ACCOUNT_FILTERS,
@@ -328,12 +329,13 @@ function QuotaWindowBars({
   quota: ModelQuota;
   variant: "card" | "row";
 }): JSX.Element | null {
-  if (!quota.windows || quota.windows.length === 0) return null;
+  const effectiveQuota = reconcileQuotaRowReset(quota, now.value).quota;
+  if (!effectiveQuota.windows || effectiveQuota.windows.length === 0) return null;
   const listClass = variant === "card" ? "card-quota-windows" : "mini-pool-windows";
   const rowClass = variant === "card" ? "card-quota-window" : "mini-pool-window";
   return (
-    <ul class={listClass} aria-label={`${quota.displayName} quota windows`}>
-      {quota.windows.map((w) => {
+    <ul class={listClass} aria-label={`${effectiveQuota.displayName} quota windows`}>
+      {effectiveQuota.windows.map((w) => {
         const winReset = w.resetTime ? Date.parse(w.resetTime) : null;
         const shortLabel = windowShortLabel(w);
         const isActive = Boolean(w.active && winReset && winReset > now.value);
@@ -346,7 +348,7 @@ function QuotaWindowBars({
             <span class="quota-win-label">{shortLabel}</span>
             <Meter
               value={w.percentRemaining}
-              label={`${quota.displayName} ${w.label || shortLabel} quota`}
+              label={`${effectiveQuota.displayName} ${w.label || shortLabel} quota`}
               size="sm"
             />
             <span class={`quota-win-pct num${w.percentRemaining === 0 ? " tone-text-bad" : ""}`}>
@@ -417,7 +419,8 @@ export const AccountRow = memo(function AccountRow({
           <span class="muted">No data yet</span>
         ) : (
           <div class="mini-pools">
-            {pools.map((q) => {
+            {pools.map((rawQuota) => {
+              const q = reconcileQuotaRowReset(rawQuota, now.value).quota;
               const providerInvalid = isQuotaProviderInvalid(account, q);
               const hasWindows = !providerInvalid && Boolean(q.windows && q.windows.length > 0);
               const resetAt = q.resetTime ? Date.parse(q.resetTime) : null;
@@ -628,7 +631,8 @@ function CardStatus({ account, maxConcurrent }: { account: DashboardAccount; max
   return detail ? <div class="card-status">{detail}</div> : null;
 }
 
-function CardQuota({ account, quota, inactive }: { account: DashboardAccount; quota: ModelQuota; inactive: boolean }): JSX.Element {
+function CardQuota({ account, quota: rawQuota, inactive }: { account: DashboardAccount; quota: ModelQuota; inactive: boolean }): JSX.Element {
+  const quota = reconcileQuotaRowReset(rawQuota, now.value).quota;
   const providerInvalid = isQuotaProviderInvalid(account, quota);
   const resetAt = quota.resetTime ? Date.parse(quota.resetTime) : null;
   const inFlight = (account.inFlightByModel || {})[quota.modelKey] || 0;
