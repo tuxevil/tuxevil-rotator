@@ -153,7 +153,8 @@ export const api = {
   disable: (email: string) => request("POST", `/api/disable/${enc(email)}`),
   quarantine: (email: string) => request("POST", `/api/quarantine/${enc(email)}`),
   restore: (email: string) => request("POST", `/api/restore/${enc(email)}`),
-  remove: (email: string) => request("POST", `/api/remove-account/${enc(email)}`),
+  remove: (email: string, provider?: string) =>
+    request("POST", `/api/remove-account/${enc(email)}${provider ? `?provider=${enc(provider)}` : ""}`),
   setTier: (email: string, tier: AccountTier) =>
     request("POST", `/api/set-tier/${enc(email)}/${enc(tier)}`),
   setAccountFreshOverride: (email: string, on: boolean) =>

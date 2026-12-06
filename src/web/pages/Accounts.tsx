@@ -305,7 +305,12 @@ export function accountMenuItems(account: DashboardAccount, options: { includeOp
       onSelect: () => void actions.setFreshOverride(account.email, !account.allowFreshWindowStartsOverride),
     },
     "separator",
-    { label: "Remove account…", icon: "trash", danger: true, onSelect: () => void actions.remove(account.email) },
+    {
+      label: "Remove account…",
+      icon: "trash",
+      danger: true,
+      onSelect: () => void actions.remove(account.email, providerIds(account)),
+    },
   );
   return items;
 }

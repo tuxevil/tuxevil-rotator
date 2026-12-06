@@ -45,9 +45,11 @@ import {
   applyConfigDefaults,
   saveAccountsConfig,
   removeAccountFromConfig,
+  removeProviderFromAccountConfig,
   mergeCredentials,
   normalizeAccountConfig,
 } from "./account-store.js";
+import { getQuotaItemProviderId } from "./providers/credential-helpers.js";
 import { isHostedOAuthConfigured } from "./providers/google-antigravity/oauth.js";
 import {
   AGY_QUOTA_POOL_CLAUDE,
@@ -5696,7 +5698,7 @@ export class AccountRotator {
     void this.pollAllQuotas();
   }
 
-  async removeAccount(email: string): Promise<boolean> {
+  async removeAccount(email: string, providerId?: string): Promise<boolean> {
     const idx = this.accounts.findIndex((a) => a.config.email === email);
     if (idx < 0) return false;
     const account = this.accounts[idx];
@@ -5707,6 +5709,58 @@ export class AccountRotator {
       );
       return false;
     }
+
+    if (providerId) {
+      const { changed, remaining } = removeProviderFromAccountConfig(
+        account.config,
+        providerId,
+      );
+      if (!changed) return false;
+      if (remaining) {
+        account.config = remaining;
+        const configIdx = this.config.accounts.findIndex((a) => a.email === email);
+        if (configIdx >= 0) this.config.accounts[configIdx] = remaining;
+        account.quota = account.quota.filter(
+          (q) => getQuotaItemProviderId(q) !== providerId,
+        );
+        if (account.invalidProviders) {
+          delete account.invalidProviders[providerId];
+          if (Object.keys(account.invalidProviders).length === 0) {
+            delete account.invalidProviders;
+          }
+        }
+        if (account.providerCooldowns) {
+          delete account.providerCooldowns[providerId];
+          if (Object.keys(account.providerCooldowns).length === 0) {
+            delete account.providerCooldowns;
+          }
+        }
+        if (account.providerTokens) {
+          delete account.providerTokens[providerId];
+          if (Object.keys(account.providerTokens).length === 0) {
+            delete account.providerTokens;
+          }
+        }
+        if (account.disabledProviders) {
+          const nextDisabled = account.disabledProviders.filter((id) => id !== providerId);
+          account.disabledProviders = nextDisabled.length > 0 ? nextDisabled : undefined;
+        }
+        if (providerId === DEFAULT_PROVIDER) {
+          account.accessToken = null;
+          account.tokenExpires = 0;
+          delete account.tokenScopes;
+          delete account.aicodeEligibility;
+          delete account.aicodeState;
+          delete account.antigravitySanction;
+        }
+        this.reconcileDynamicCatalog();
+        await removeAccountFromConfig(email, providerId);
+        await this.saveState();
+        this.log(`${email}: removed provider ${providerId}`);
+        return true;
+      }
+    }
+
     this.accounts.splice(idx, 1);
     const configIdx = this.config.accounts.findIndex((a) => a.email === email);
     if (configIdx >= 0) this.config.accounts.splice(configIdx, 1);

@@ -2,8 +2,9 @@
 
 import { signal } from "@preact/signals";
 import type { AccountTier } from "../../types.js";
+import { providerIds, providerLabel } from "../lib/status.js";
 import { api } from "./api.js";
-import { masker, refreshSnapshot } from "./store.js";
+import { masker, overview, refreshSnapshot } from "./store.js";
 
 export type ToastTone = "info" | "success" | "error";
 
@@ -26,6 +27,12 @@ export function dismissToast(id: number): void {
   toasts.value = toasts.value.filter((t) => t.id !== id);
 }
 
+export interface ConfirmChoice {
+  value: string;
+  label: string;
+  description?: string;
+}
+
 export interface ConfirmOptions {
   title: string;
   body: string;
@@ -33,18 +40,40 @@ export interface ConfirmOptions {
   danger?: boolean;
   /** Require typing this text before confirming (irreversible actions). */
   typeToConfirm?: string;
+  /** When set, the operator must choose one target option before confirming. */
+  choices?: ConfirmChoice[];
+  confirmLabelForChoice?: (choice: string | null) => string;
 }
 
 export interface ConfirmRequest extends ConfirmOptions {
   resolve: (ok: boolean) => void;
+  resolveChoice?: (choice: string | null) => void;
 }
 
 export const confirmRequest = signal<ConfirmRequest | null>(null);
 
+function dismissPendingConfirm(): void {
+  confirmRequest.value?.resolve(false);
+  confirmRequest.value?.resolveChoice?.(null);
+}
+
 export function confirmAction(options: ConfirmOptions): Promise<boolean> {
   return new Promise((resolve) => {
-    confirmRequest.value?.resolve(false);
+    dismissPendingConfirm();
     confirmRequest.value = { ...options, resolve };
+  });
+}
+
+export function confirmChoice(
+  options: ConfirmOptions & { choices: ConfirmChoice[] },
+): Promise<string | null> {
+  return new Promise((resolveChoice) => {
+    dismissPendingConfirm();
+    confirmRequest.value = {
+      ...options,
+      resolve: () => undefined,
+      resolveChoice,
+    };
   });
 }
 
@@ -109,7 +138,54 @@ export const actions = {
     });
   },
 
-  async remove(email: string) {
+  async remove(email: string, providers?: string[]) {
+    const knownProviders =
+      providers && providers.length > 0
+        ? providers
+        : providerIds(overview.value?.accounts.find((a) => a.email === email) ?? {});
+
+    if (knownProviders.length > 1) {
+      const choice = await confirmChoice({
+        title: `Remove ${name(email)}?`,
+        body: `${name(email)} is linked to ${knownProviders.map(providerLabel).join(", ")}. Choose which provider to remove or remove it from all of them.`,
+        confirmLabel: "Remove account",
+        confirmLabelForChoice: (picked) => {
+          if (picked === "__all__") {
+            return knownProviders.length === 2 ? "Remove from both" : "Remove all providers";
+          }
+          return picked ? `Remove ${providerLabel(picked)}` : "Remove account";
+        },
+        danger: true,
+        typeToConfirm: "remove",
+        choices: [
+          ...knownProviders.map((providerId) => ({
+            value: providerId,
+            label: `Remove from ${providerLabel(providerId)} only`,
+            description: `Deletes ${providerLabel(providerId)} credentials and keeps the remaining provider(s) on ${name(email)}.`,
+          })),
+          {
+            value: "__all__",
+            label:
+              knownProviders.length === 2
+                ? "Remove from both providers"
+                : `Remove from all ${knownProviders.length} providers`,
+            description: "Deletes the account and all stored credentials from the rotator.",
+          },
+        ],
+      });
+      if (!choice) return null;
+      if (choice !== "__all__") {
+        return run(() => api.remove(email, choice), {
+          success: `${name(email)} removed from ${providerLabel(choice)}`,
+          failure: `Could not remove ${providerLabel(choice)} from ${name(email)}`,
+        });
+      }
+      return run(() => api.remove(email), {
+        success: `${name(email)} removed`,
+        failure: `Could not remove ${name(email)}`,
+      });
+    }
+
     const ok = await confirmAction({
       title: `Remove ${name(email)}?`,
       body: "The account and its stored credentials are deleted from the rotator. This cannot be undone; you would have to sign in again to add it back.",

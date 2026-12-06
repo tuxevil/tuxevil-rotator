@@ -3274,7 +3274,9 @@ export function startProxy(
         res.end(JSON.stringify({ ok: false, error: "Invalid URL encoding" }));
         return;
       }
-      void serveRemoveAccountApi(res, rotator, email);
+      const provider =
+        new URL(url, "http://localhost").searchParams.get("provider")?.trim() || undefined;
+      void serveRemoveAccountApi(res, rotator, email, provider);
       return;
     }
 

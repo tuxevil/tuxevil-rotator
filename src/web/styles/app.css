@@ -2894,6 +2894,7 @@ a.hero-metric:hover {
 
 .account-card {
   position: relative;
+  z-index: 1;
   isolation: isolate;
   display: flex;
   flex-direction: column;

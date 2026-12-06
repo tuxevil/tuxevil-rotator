@@ -362,12 +362,25 @@ export function Popover({
 export function ConfirmHost(): JSX.Element {
   const request = confirmRequest.value;
   const [typed, setTyped] = useState("");
-  useEffect(() => setTyped(""), [request]);
+  const [selectedChoice, setSelectedChoice] = useState<string | null>(null);
+  useEffect(() => {
+    setTyped("");
+    setSelectedChoice(null);
+  }, [request]);
   const settle = (ok: boolean) => {
+    if (request?.resolveChoice) {
+      request.resolveChoice(ok ? selectedChoice : null);
+    }
     request?.resolve(ok);
     confirmRequest.value = null;
   };
-  const blocked = Boolean(request?.typeToConfirm) && typed.trim().toLowerCase() !== request?.typeToConfirm;
+  const missingChoice = Boolean(request?.choices?.length) && !selectedChoice;
+  const blocked =
+    missingChoice ||
+    (Boolean(request?.typeToConfirm) && typed.trim().toLowerCase() !== request?.typeToConfirm);
+  const confirmLabel = request?.confirmLabelForChoice
+    ? request.confirmLabelForChoice(selectedChoice)
+    : (request?.confirmLabel ?? "Confirm");
   return (
     <Dialog
       open={Boolean(request)}
@@ -382,12 +395,35 @@ export function ConfirmHost(): JSX.Element {
             disabled={blocked}
             onClick={() => settle(true)}
           >
-            {request?.confirmLabel ?? "Confirm"}
+            {confirmLabel}
           </Button>
         </>
       }
     >
       <p class="confirm-body">{request?.body}</p>
+      {request?.choices && request.choices.length > 0 && (
+        <fieldset class="radio-cards">
+          <legend class="field-label">Target to remove</legend>
+          {request.choices.map((choice) => {
+            const checked = selectedChoice === choice.value;
+            return (
+              <label key={choice.value} class={`radio-card${checked ? " is-checked" : ""}`}>
+                <input
+                  type="radio"
+                  name="confirm-choice"
+                  value={choice.value}
+                  checked={checked}
+                  onChange={() => setSelectedChoice(choice.value)}
+                />
+                <span>
+                  <strong>{choice.label}</strong>
+                  {choice.description && <span class="radio-card-text">{choice.description}</span>}
+                </span>
+              </label>
+            );
+          })}
+        </fieldset>
+      )}
       {request?.typeToConfirm && (
         <label class="field">
           <span class="field-label">

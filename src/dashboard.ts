@@ -159,10 +159,11 @@ export async function serveRemoveAccountApi(
   res: ServerResponse,
   rotator: AccountRotator,
   email: string,
+  provider?: string,
 ): Promise<void> {
-  const ok = await rotator.removeAccount(email);
+  const ok = await rotator.removeAccount(email, provider);
   res.writeHead(ok ? 200 : 400, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ ok, email }));
+  res.end(JSON.stringify({ ok, email, ...(provider ? { provider } : {}) }));
 }
 
 export async function serveSetTierApi(
