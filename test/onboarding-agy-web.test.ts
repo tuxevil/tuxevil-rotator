@@ -471,7 +471,7 @@ describe("CLI login Antigravity AGY and action=start flows", () => {
     const { res, state } = mockRes();
     serveCliLogin(res, undefined, "antigravity-agy");
     assert.equal(state.statusCode, 200);
-    const scriptMatch = state.body.match(/<script>([\s\S]*?)<\/script>/);
+    const scriptMatch = state.body.match(/<script>([\s\S]*?)<\/script>/i);
     assert.ok(scriptMatch, "expected inline <script> in /login-cli page");
     assert.doesNotMatch(
       scriptMatch[1],

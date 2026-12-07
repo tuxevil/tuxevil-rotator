@@ -1740,7 +1740,7 @@ async function handleAgyCliLogin(
     res.end(
       JSON.stringify({
         ok: false,
-        error: detail || "Unable to complete Antigravity AGY login.",
+        error: "Unable to complete Antigravity AGY login.",
       }),
     );
   }
