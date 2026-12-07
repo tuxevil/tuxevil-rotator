@@ -1,5 +1,5 @@
 import type { JSX } from "preact";
-import { useEffect, useId, useState } from "preact/hooks";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { Dialog } from "./overlays.js";
 import { Button } from "./ui.js";
 import { api } from "../state/api.js";
@@ -82,6 +82,7 @@ export function AddAccountDialog(): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const pendingAgySessionRef = useRef<string | null>(null);
 
   const errorId = useId();
   const statusId = useId();
@@ -89,6 +90,19 @@ export function AddAccountDialog(): JSX.Element {
   const agyJsonId = useId();
   const emailId = useId();
   const apiKeyId = useId();
+
+  const cancelPendingAgySession = () => {
+    const pending = pendingAgySessionRef.current;
+    if (!pending) return;
+    pendingAgySessionRef.current = null;
+    void api
+      .cliLogin({
+        provider: "antigravity-agy",
+        action: "cancel",
+        session: pending,
+      })
+      .catch(() => undefined);
+  };
 
   const resetFlowState = () => {
     setAuthUrl(null);
@@ -120,12 +134,17 @@ export function AddAccountDialog(): JSX.Element {
   };
 
   useEffect(() => {
-    if (!modal.open) return;
+    if (!modal.open) {
+      cancelPendingAgySession();
+      return;
+    }
     setSelectedProvider(modal.preselectedProvider);
     setShowPicker(modal.preselectedProvider === null);
     setAgyStatus(null);
     resetFlowState();
   }, [modal.open, modal.preselectedProvider]);
+
+  useEffect(() => () => cancelPendingAgySession(), []);
 
   useEffect(() => {
     if (!modal.open || selectedProvider !== "antigravity-agy") return;
@@ -173,11 +192,13 @@ export function AddAccountDialog(): JSX.Element {
   };
 
   const selectProvider = (provider: AddAccountProviderId) => {
+    cancelPendingAgySession();
     setSelectedProvider(provider);
     resetFlowState();
   };
 
   const handleClose = () => {
+    cancelPendingAgySession();
     resetFlowState();
     closeAddAccount();
   };
@@ -186,6 +207,9 @@ export function AddAccountDialog(): JSX.Element {
     provider: "antigravity-agy" | "google-antigravity" | "openai-codex",
     openImmediately = false,
   ) => {
+    if (provider === "antigravity-agy") {
+      cancelPendingAgySession();
+    }
     const preopened = openImmediately ? preopenAuthTab() : null;
     setBusy(true);
     setError(null);
@@ -194,6 +218,9 @@ export function AddAccountDialog(): JSX.Element {
       const res = await api.cliLogin({ provider, action: "start" });
       if (!res.authUrl || !res.session) {
         throw new Error(res.error || "Server did not return a sign-in URL.");
+      }
+      if (provider === "antigravity-agy") {
+        pendingAgySessionRef.current = res.session;
       }
       setAuthUrl(res.authUrl);
       setSessionId(res.session);
@@ -237,6 +264,9 @@ export function AddAccountDialog(): JSX.Element {
       const msg = `${label} ${res.isNew ? "added to" : "updated in"} ${providerLabel(provider)}.`;
       setSuccessMessage(msg);
       toast(msg, "success");
+      if (provider === "antigravity-agy") {
+        pendingAgySessionRef.current = null;
+      }
       setAuthUrl(null);
       setSessionId(null);
       setRedirectUrl("");

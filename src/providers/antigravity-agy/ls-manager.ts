@@ -138,6 +138,7 @@ export interface ManagedLsHandle extends LsConnectionHandle {
   geminiDir: string | null;
   mode: AgyAuthMode;
   lastUsedAt: number;
+  inFlight: number;
   exited: boolean;
   exitPromise: Promise<void>;
   kill(): Promise<void>;
@@ -335,6 +336,7 @@ export async function spawnLanguageServerProcess(opts: {
     geminiDir: opts.geminiDir ?? null,
     mode: opts.forceFileStorage ? "file" : "keychain",
     lastUsedAt: Date.now(),
+    inFlight: 0,
     get exited() {
       return exited;
     },
@@ -366,14 +368,16 @@ export class AgyLanguageServerManager {
   private async reapIdleWorkers(): Promise<void> {
     const now = Date.now();
     for (const [accountId, handle] of this.workers.entries()) {
-      if (handle.exited || now - handle.lastUsedAt > LS_IDLE_TTL_MS) {
+      if (handle.exited || (handle.inFlight === 0 && now - handle.lastUsedAt > LS_IDLE_TTL_MS)) {
         this.workers.delete(accountId);
         await handle.kill().catch(() => undefined);
       }
     }
     if (
       this.keychainHandle &&
-      (this.keychainHandle.exited || now - this.keychainHandle.lastUsedAt > LS_IDLE_TTL_MS)
+      (this.keychainHandle.exited ||
+        (this.keychainHandle.inFlight === 0 &&
+          now - this.keychainHandle.lastUsedAt > LS_IDLE_TTL_MS))
     ) {
       const h = this.keychainHandle;
       this.keychainHandle = null;
@@ -450,17 +454,29 @@ export class AgyLanguageServerManager {
   ): Promise<{ result: T; cleanupDone: Promise<void> }> {
     this.ensureReaper();
     const handle = await this.getOrSpawnIsolatedWorker(entry);
+    handle.inFlight++;
     handle.lastUsedAt = Date.now();
+    let decremented = false;
+    const releaseInFlight = () => {
+      if (!decremented) {
+        decremented = true;
+        handle.inFlight = Math.max(0, handle.inFlight - 1);
+        handle.lastUsedAt = Date.now();
+      }
+    };
     const finalize = async (completed: Promise<void>): Promise<void> => {
       try {
         await completed;
       } finally {
-        handle.lastUsedAt = Date.now();
+        releaseInFlight();
         if (handle.geminiDir) {
           const updated = await readIsolatedTokenFile(handle.geminiDir).catch(() => null);
           if (updated) {
             await this.vault.absorbRefreshedCredential(entry.sub, updated).catch(() => undefined);
           }
+        }
+        if (handle.inFlight === 0) {
+          await this.evictExcessIdleWorkers().catch(() => undefined);
         }
       }
     };
@@ -531,16 +547,25 @@ export class AgyLanguageServerManager {
     return startPromise;
   }
 
-  private async evictIfFull(): Promise<void> {
-    const maxWorkers = Math.max(
+  private getMaxWorkers(): number {
+    return Math.max(
       1,
       Number.parseInt(process.env.ANTIGRAVITY_AGY_MAX_WORKERS || "", 10) ||
         DEFAULT_MAX_WORKERS,
     );
-    while (this.workers.size >= maxWorkers) {
+  }
+
+  private async evictIdleWorkersDownTo(limit: number): Promise<void> {
+    for (const [id, handle] of this.workers.entries()) {
+      if (handle.exited) {
+        this.workers.delete(id);
+      }
+    }
+    while (this.workers.size > limit) {
       let oldestId: string | null = null;
       let oldestAt = Infinity;
       for (const [id, handle] of this.workers.entries()) {
+        if (handle.inFlight > 0) continue;
         if (handle.lastUsedAt < oldestAt) {
           oldestAt = handle.lastUsedAt;
           oldestId = id;
@@ -553,6 +578,14 @@ export class AgyLanguageServerManager {
         await victim.kill().catch(() => undefined);
       }
     }
+  }
+
+  private async evictIfFull(): Promise<void> {
+    await this.evictIdleWorkersDownTo(Math.max(0, this.getMaxWorkers() - 1));
+  }
+
+  private async evictExcessIdleWorkers(): Promise<void> {
+    await this.evictIdleWorkersDownTo(this.getMaxWorkers());
   }
 
   private async withKeychainHandleLifetime<T>(
@@ -608,13 +641,22 @@ export class AgyLanguageServerManager {
         });
       }
       const handle = this.keychainHandle;
+      handle.inFlight++;
       handle.lastUsedAt = Date.now();
+      let decremented = false;
+      const releaseInFlight = () => {
+        if (!decremented) {
+          decremented = true;
+          handle.inFlight = Math.max(0, handle.inFlight - 1);
+          handle.lastUsedAt = Date.now();
+        }
+      };
 
       const finalize = async (completed: Promise<void>): Promise<void> => {
         try {
           await completed;
         } finally {
-          handle.lastUsedAt = Date.now();
+          releaseInFlight();
           // Sync any token renewal performed by language_server in keychain back into vault
           try {
             const store = new SystemKeychainStore({
@@ -632,9 +674,14 @@ export class AgyLanguageServerManager {
         }
       };
 
-      const { result, completed } = await fn(handle, entry);
-      const cleanupDone = finalize(completed);
-      return { result, cleanupDone };
+      try {
+        const { result, completed } = await fn(handle, entry);
+        const cleanupDone = finalize(completed);
+        return { result, cleanupDone };
+      } catch (err) {
+        releaseInFlight();
+        throw err;
+      }
     } catch (err) {
       releaseOnce();
       throw err;

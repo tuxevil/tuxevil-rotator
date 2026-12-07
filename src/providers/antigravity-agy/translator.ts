@@ -491,9 +491,11 @@ export function createDeferredGeminiSseResponseFromUnary(
   rpcPromise: Promise<LsGetModelResponseResponse>,
   fallbackModel: string,
   onDone?: () => void,
+  onCancel?: () => void,
 ): Response {
   const encoder = new TextEncoder();
   let settled = false;
+  let cancelled = false;
   const markDone = () => {
     if (!settled) {
       settled = true;
@@ -504,15 +506,25 @@ export function createDeferredGeminiSseResponseFromUnary(
     async start(controller) {
       try {
         const res = await rpcPromise;
+        if (cancelled) return;
         controller.enqueue(encoder.encode(buildGeminiSseFrameFromUnary(res, fallbackModel)));
         controller.close();
       } catch (err) {
-        controller.error(err);
+        if (!cancelled) {
+          controller.error(err);
+        }
       } finally {
         markDone();
       }
     },
-    cancel() {
+    async cancel() {
+      cancelled = true;
+      try {
+        onCancel?.();
+      } catch {
+        // ignore cancel hook errors
+      }
+      await rpcPromise.catch(() => undefined);
       markDone();
     },
   });
@@ -530,9 +542,27 @@ export function createGeminiSseResponseFromStream(
   frames: AsyncIterable<LsStreamModelResponseFrame>,
   fallbackModel: string,
   onDone?: () => void,
+  onCancel?: () => void,
 ): Response {
   const encoder = new TextEncoder();
+  const iterator = frames[Symbol.asyncIterator]();
   let settled = false;
+  let cancelled = false;
+  let loopStarted = false;
+  let resolveLoopDone!: () => void;
+  const loopDone = new Promise<void>((resolve) => {
+    resolveLoopDone = resolve;
+  });
+  let closePromise: Promise<void> | null = null;
+  const closeIterator = (): Promise<void> => {
+    if (!closePromise) {
+      closePromise = Promise.resolve()
+        .then(() => iterator.return?.())
+        .then(() => undefined)
+        .catch(() => undefined);
+    }
+    return closePromise;
+  };
   const markDone = () => {
     if (!settled) {
       settled = true;
@@ -541,9 +571,13 @@ export function createGeminiSseResponseFromStream(
   };
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      loopStarted = true;
       let emittedAny = false;
       try {
-        for await (const frame of frames) {
+        while (!cancelled) {
+          const next = await iterator.next();
+          if (next.done || cancelled) break;
+          const frame = next.value;
           const parts: Array<Record<string, unknown>> = [];
           if (frame.deltaThinking) {
             parts.push({ thought: true, text: frame.deltaThinking });
@@ -573,29 +607,45 @@ export function createGeminiSseResponseFromStream(
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
         }
 
-        if (!emittedAny) {
-          const fallbackPayload = {
-            response: {
-              candidates: [
-                {
-                  content: { role: "model", parts: [{ text: "" }] },
-                  finishReason: "STOP",
-                  index: 0,
-                },
-              ],
-              modelVersion: fallbackModel,
-            },
-          };
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(fallbackPayload)}\n\n`));
+        if (!cancelled) {
+          if (!emittedAny) {
+            const fallbackPayload = {
+              response: {
+                candidates: [
+                  {
+                    content: { role: "model", parts: [{ text: "" }] },
+                    finishReason: "STOP",
+                    index: 0,
+                  },
+                ],
+                modelVersion: fallbackModel,
+              },
+            };
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(fallbackPayload)}\n\n`));
+          }
+          controller.close();
         }
-        controller.close();
       } catch (err) {
-        controller.error(err);
+        if (!cancelled) {
+          controller.error(err);
+        }
       } finally {
+        await closeIterator();
+        resolveLoopDone();
         markDone();
       }
     },
-    cancel() {
+    async cancel() {
+      cancelled = true;
+      try {
+        onCancel?.();
+      } catch {
+        // ignore cancel hook errors
+      }
+      await closeIterator();
+      if (loopStarted) {
+        await loopDone;
+      }
       markDone();
     },
   });

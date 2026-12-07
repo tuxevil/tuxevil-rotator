@@ -574,6 +574,26 @@ function showResult(html) {
   document.getElementById('result').innerHTML = html;
 }
 
+function showResultError(message) {
+  const container = document.getElementById('result');
+  const errDiv = document.createElement('div');
+  errDiv.className = 'note error';
+  errDiv.textContent = message;
+  container.innerHTML = '';
+  container.appendChild(errDiv);
+}
+
+function showResultSuccess(buildContent) {
+  const container = document.getElementById('result');
+  const div = document.createElement('div');
+  div.className = 'note';
+  div.style.borderLeftColor = 'var(--accent)';
+  div.style.background = 'rgba(30,107,82,0.12)';
+  buildContent(div);
+  container.innerHTML = '';
+  container.appendChild(div);
+}
+
 const agyStartBtn = document.getElementById('agyStartBtn');
 const agyAuthLink = document.getElementById('agyAuthLink');
 const agyPasteForm = document.getElementById('agyPasteForm');
@@ -612,11 +632,22 @@ async function loadAgyStatus() {
           });
           const resData = await r.json();
           if (resData.ok) {
-            showResult('<div class="note" style="border-left-color:var(--accent);background:rgba(30,107,82,0.12);"><strong>' + escapeHtml(resData.email || '') + '</strong> imported into <code>antigravity-agy</code>.</div>');
+            showResultSuccess((div) => {
+              const strong = document.createElement('strong');
+              strong.textContent = resData.email || '';
+              const code = document.createElement('code');
+              code.textContent = 'antigravity-agy';
+              div.appendChild(strong);
+              div.appendChild(document.createTextNode(' imported into '));
+              div.appendChild(code);
+              div.appendChild(document.createTextNode('.'));
+            });
             void loadAgyStatus();
           } else {
-            showResult('<div class="note error">' + escapeHtml(resData.error || 'Import failed') + '</div>');
+            showResultError(resData.error || 'Import failed');
           }
+        } catch (err) {
+          showResultError('Request failed: ' + (err && err.message ? err.message : String(err)));
         } finally {
           btn.disabled = false;
         }
@@ -647,10 +678,15 @@ async function loadAgyStatus() {
           });
           const resData = await r.json();
           if (resData.ok) {
-            showResult('<div class="note" style="border-left-color:var(--accent);background:rgba(30,107,82,0.12);">Imported ' + (resData.importedCount || 0) + ' Antigravity AGY account(s).</div>');
+            showResultSuccess((div) => {
+              div.textContent = 'Imported ' + (resData.importedCount || 0) + ' Antigravity AGY account(s).';
+            });
+            void loadAgyStatus();
           } else {
-            showResult('<div class="note error">' + escapeHtml(resData.error || 'Import failed') + '</div>');
+            showResultError(resData.error || 'Import failed');
           }
+        } catch (err) {
+          showResultError('Request failed: ' + (err && err.message ? err.message : String(err)));
         } finally {
           btn.disabled = false;
         }
@@ -1607,6 +1643,25 @@ async function handleAgyCliLogin(
         }),
       );
     }
+    return;
+  }
+
+  if (action === "cancel") {
+    const sessionId = body.session;
+    if (typeof sessionId === "string" && sessionId.length > 0 && sessionId.length <= 256) {
+      const session = cliLoginSessions.get(sessionId);
+      if (session && session.provider === ANTIGRAVITY_AGY_PROVIDER_ID) {
+        cliLoginSessions.delete(sessionId);
+        await session.agySession?.abort().catch(() => undefined);
+      }
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+      }),
+    );
     return;
   }
 

@@ -1535,6 +1535,9 @@ export class AccountRotator {
         try {
           await this.ensureValidTokenForProvider(account, pid);
           if (account.disabled || account.flagged) break;
+          const prevLastQuotaPoll = account.lastQuotaPoll;
+          const prevQuotaJson = JSON.stringify(account.quota);
+          const prevTier = account.config.tier;
           await getProviderAdapter(pid).fetchQuota(account, providerQuotaCtx);
           if (account.flagged) break;
           if (pid === DEFAULT_PROVIDER) {
@@ -1550,7 +1553,13 @@ export class AccountRotator {
               if (changed) this.scheduleStateSave();
             }
           }
-          quotaPublished = true;
+          const providerUpdatedQuota =
+            account.lastQuotaPoll !== prevLastQuotaPoll ||
+            JSON.stringify(account.quota) !== prevQuotaJson ||
+            account.config.tier !== prevTier;
+          if (providerUpdatedQuota) {
+            quotaPublished = true;
+          }
         } catch (err) {
           // One invalid provider credential must not suppress sibling pools.
           if (pid === ANTIGRAVITY_AGY_PROVIDER_ID) {

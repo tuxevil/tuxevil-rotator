@@ -119,10 +119,36 @@ function Resolve-WindowsHubUrl {
   return "$FALLBACK_HUB_BASE/$osTag/$exeName"
 }
 
+function Assert-Sha256([string]$FilePath, [string]$ExpectedHash) {
+  if (-not $ExpectedHash) { return }
+  $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+  $expected = $ExpectedHash.Trim().ToLowerInvariant()
+  if ($actual -ne $expected) {
+    throw "SHA-256 mismatch for $FilePath (expected $expected, got $actual)."
+  }
+}
+
+function Get-FirstEnv([string[]]$Names) {
+  foreach ($n in $Names) {
+    $v = [Environment]::GetEnvironmentVariable($n)
+    if ($v -and $v.Trim()) { return $v.Trim() }
+  }
+  return $null
+}
+
 function Install-AgyCli {
   Write-Info "Installing agy CLI via official PowerShell bootstrapper..."
-  $scriptText = Invoke-RestMethod -Uri $AGY_CLI_INSTALL_URL -TimeoutSec 30
-  Invoke-Expression $scriptText
+  $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-cli-install-" + [System.Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+  try {
+    $scriptPath = Join-Path $workDir "install-agy-cli.ps1"
+    Invoke-WebRequest -Uri $AGY_CLI_INSTALL_URL -OutFile $scriptPath -UseBasicParsing -TimeoutSec 30
+    $expectedSha = Get-FirstEnv @("TUXEVIL_ROTATOR_AGY_CLI_SHA256", "PI_ROTATOR_AGY_CLI_SHA256", "AGY_CLI_SHA256")
+    Assert-Sha256 $scriptPath $expectedSha
+    & $scriptPath
+  } finally {
+    Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 
 function Install-LanguageServer {
@@ -135,6 +161,8 @@ function Install-LanguageServer {
     $installerPath = Join-Path $workDir "Antigravity-setup.exe"
     Write-Info "Downloading Antigravity installer from $url..."
     Invoke-WebRequest -Uri $url -OutFile $installerPath -UseBasicParsing -TimeoutSec 300
+    $expectedSha = Get-FirstEnv @("TUXEVIL_ROTATOR_AGY_LS_SHA256", "PI_ROTATOR_AGY_LS_SHA256", "AGY_LS_SHA256")
+    Assert-Sha256 $installerPath $expectedSha
 
     $sevenZip = Find-SevenZip
     if ($sevenZip) {

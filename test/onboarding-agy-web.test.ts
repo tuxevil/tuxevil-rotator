@@ -466,4 +466,104 @@ describe("CLI login Antigravity AGY and action=start flows", () => {
     assert.equal(failState.statusCode, 400);
     assert.match(failState.body, /installer network unreachable/);
   });
+
+  it("does not reference server-side escapeHtml inside /login-cli browser script", () => {
+    const { res, state } = mockRes();
+    serveCliLogin(res, undefined, "antigravity-agy");
+    assert.equal(state.statusCode, 200);
+    const scriptMatch = state.body.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch, "expected inline <script> in /login-cli page");
+    assert.doesNotMatch(
+      scriptMatch[1],
+      /\bescapeHtml\s*\(/,
+      "inline browser script must not call server-only escapeHtml()",
+    );
+  });
+
+  it("aborts pending antigravity-agy session on action=cancel and rejects fast if agy exited before code submission", async () => {
+    const vaultDir = mkdtempSync(join(tmpdir(), "agy-vault-cancel-"));
+    const vault = new AgyAccountVault({
+      dataDir: vaultDir,
+      loginStore: memoryLoginStore,
+      desktopUserDataDir: null,
+    });
+    const rotator = { async addOrUpdateAccount() {} };
+
+    let abortedCount = 0;
+    const expectedState = "cancel-state-99";
+    const authUrl =
+      `https://accounts.google.com/o/oauth2/auth?redirect_uri=${encodeURIComponent(ANTIGRAVITY_CODE_REDIRECT_URI)}&state=${expectedState}`;
+
+    const startReq = mockReq({ provider: "antigravity-agy", action: "start" });
+    const { res: startRes, state: startState } = mockRes();
+    await handleCliLoginApi(startReq, startRes, rotator, {
+      agyVault: vault,
+      ensureAgyBinaries: async () => ({
+        installed: false,
+        languageServerPath: "/tmp/language_server",
+        agyPath: "/tmp/agy",
+      }),
+      startAgySession: async () => ({
+        authorizationUrl: authUrl,
+        parsedUrl: {
+          authorizationUrl: authUrl,
+          redirectUri: ANTIGRAVITY_CODE_REDIRECT_URI,
+          state: expectedState,
+        },
+        async complete() {
+          throw new Error("should not complete after cancel");
+        },
+        async abort() {
+          abortedCount++;
+        },
+      }),
+    });
+    assert.equal(startState.statusCode, 200);
+    const { session } = JSON.parse(startState.body) as { session: string };
+    assert.ok(session);
+
+    const cancelReq = mockReq({ provider: "antigravity-agy", action: "cancel", session });
+    const { res: cancelRes, state: cancelState } = mockRes();
+    await handleCliLoginApi(cancelReq, cancelRes, rotator, { agyVault: vault });
+    assert.equal(cancelState.statusCode, 200);
+    assert.equal(abortedCount, 1);
+
+    // Subsequent complete must report expired/invalid session.
+    const completeReq = mockReq({
+      provider: "antigravity-agy",
+      action: "complete",
+      session,
+      redirectUrl: `${ANTIGRAVITY_CODE_REDIRECT_URI}?state=${expectedState}&code=abc`,
+    });
+    const { res: compRes, state: compState } = mockRes();
+    await handleCliLoginApi(completeReq, compRes, rotator, { agyVault: vault });
+    assert.equal(compState.statusCode, 400);
+
+    // Fast-fail when agy acp --login exits before code submission (no EPIPE / 10m hang).
+    const dir = mkdtempSync(join(tmpdir(), "agy-acp-early-exit-"));
+    const fakeAgy = join(dir, "fake-agy-early-exit");
+    writeFileSync(
+      fakeAgy,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "acp" ] && [ "$2" = "--login" ]; then',
+        `  echo "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=early-exit-state&response_type=code"`,
+        "  exit 1",
+        "fi",
+        "exit 1",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const earlySession = await startAgyAcpSession({ agyBin: fakeAgy, timeoutMs: 5000 });
+    await new Promise((r) => setTimeout(r, 80));
+    const startedAt = Date.now();
+    await assert.rejects(
+      () => earlySession.complete("some-code", vault),
+      /exited before receiving|failed with exit code/,
+    );
+    assert.ok(Date.now() - startedAt < 2000, "early exit must reject immediately without hanging");
+  });
 });

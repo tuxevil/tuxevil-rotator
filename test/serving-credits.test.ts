@@ -172,4 +172,60 @@ describe("serving credits endpoint", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("hides account email and enforces Virtual Key model scope even when pool/model is requested", () => {
+    const claudeAccount = makeAccount({
+      id: "acc-claude",
+      email: "private-claude@example.com",
+      activeForModels: ["agy:claude"],
+      lastUsed: 200,
+      quota: [makeQuota("agy:claude", 64, "2026-12-07T03:00:00Z")],
+    });
+    const geminiAccount = makeAccount({
+      id: "acc-gemini",
+      email: "private-gemini@example.com",
+      activeForModels: ["agy:gemini"],
+      lastUsed: 999_999,
+      quota: [makeQuota("agy:gemini", 82, "2026-12-07T02:04:55Z")],
+    });
+    const rotator = makeRotator([claudeAccount, geminiAccount]);
+    const geminiOnlyKey = {
+      tokenHash: "hash-1",
+      keyName: "gemini-key",
+      keyAlias: "rk-gem...",
+      createdAt: "2026-12-07T00:00:00Z",
+      blocked: false,
+      models: ["gemini-2.5-pro"],
+    };
+
+    // In-scope request omits upstream account email
+    const allowed = buildServingCreditsSnapshot(rotator, {
+      requestedPool: "agy:gemini",
+      key: geminiOnlyKey,
+    });
+    assert.equal(allowed.account, null);
+    assert.equal(allowed.pool, "agy:gemini");
+    assert.equal(allowed.credits, 82);
+
+    // Out-of-scope explicit pool must NOT return claude quota or leak account
+    const denied = buildServingCreditsSnapshot(rotator, {
+      requestedPool: "agy:claude",
+      key: geminiOnlyKey,
+    });
+    assert.equal(denied.account, null);
+    assert.equal(denied.pool, null);
+    assert.deepEqual(denied.pools, []);
+    assert.equal(denied.credits, 0);
+
+    // Default request with key scoped to non-existent provider must NOT fall back to out-of-scope accounts
+    const codexOnlyKey = {
+      ...geminiOnlyKey,
+      keyName: "codex-key",
+      models: ["gpt-5.4-codex"],
+    };
+    const noMatch = buildServingCreditsSnapshot(rotator, { key: codexOnlyKey });
+    assert.equal(noMatch.account, null);
+    assert.equal(noMatch.pool, null);
+    assert.deepEqual(noMatch.pools, []);
+  });
 });

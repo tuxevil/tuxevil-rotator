@@ -30,12 +30,62 @@ import {
  */
 export const AGY_UNARY_PREHEADER_GRACE_MS = 5_000;
 
-function mapRpcErrorToResponse(err: AgyRpcError): Response {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeErrorDetail(detail: unknown): Record<string, unknown> | null {
+  if (!isRecord(detail)) return null;
+  if (typeof detail["@type"] === "string") {
+    return detail;
+  }
+  // Connect-RPC details wrap protobuf Any messages as `{ type, value, debug }`.
+  if (isRecord(detail.debug)) {
+    const debug = detail.debug;
+    if (typeof debug["@type"] === "string") {
+      return debug;
+    }
+    if (typeof detail.type === "string" && detail.type.trim()) {
+      const normalizedType = detail.type.includes("/")
+        ? detail.type
+        : `type.googleapis.com/${detail.type}`;
+      return { "@type": normalizedType, ...debug };
+    }
+    return debug;
+  }
+  return detail;
+}
+
+function extractRpcErrorDetails(rawBody: string): Record<string, unknown>[] {
+  const trimmed = rawBody.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  const details: Record<string, unknown>[] = [];
+  for (const entry of Array.isArray(parsed) ? parsed : [parsed]) {
+    if (!isRecord(entry)) continue;
+    const errorObj = isRecord(entry.error) ? entry.error : entry;
+    if (!Array.isArray(errorObj.details)) continue;
+    for (const rawDetail of errorObj.details) {
+      const normalized = normalizeErrorDetail(rawDetail);
+      if (normalized) details.push(normalized);
+    }
+  }
+  return details;
+}
+
+export function mapRpcErrorToResponse(err: AgyRpcError): Response {
+  const details = extractRpcErrorDetails(err.rawBody);
   const body = JSON.stringify({
     error: {
       code: err.httpStatus,
       message: err.message,
       status: err.connectCode.toUpperCase(),
+      ...(details.length > 0 ? { details } : {}),
     },
   });
   return new Response(body, {
@@ -46,13 +96,35 @@ function mapRpcErrorToResponse(err: AgyRpcError): Response {
   });
 }
 
+function createLinkedAbortController(parent?: AbortSignal): {
+  controller: AbortController;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  if (!parent) {
+    return { controller, cleanup: () => {} };
+  }
+  if (parent.aborted) {
+    controller.abort(parent.reason);
+    return { controller, cleanup: () => {} };
+  }
+  const onAbort = () => controller.abort(parent.reason);
+  parent.addEventListener("abort", onAbort, { once: true });
+  return {
+    controller,
+    cleanup: () => parent.removeEventListener("abort", onAbort),
+  };
+}
+
 export async function forwardUnaryWithPreheaderGrace(params: {
   rpcPromise: Promise<import("./ls-client.js").LsGetModelResponseResponse>;
   endpoint: string;
   model: string;
   graceMs?: number;
+  onCancel?: () => void;
+  onSettled?: () => void;
 }): Promise<{ result: ForwardedResponse; completed: Promise<void> }> {
-  const { rpcPromise, endpoint, model } = params;
+  const { rpcPromise, endpoint, model, onCancel, onSettled } = params;
   const graceMs = Math.max(0, params.graceMs ?? AGY_UNARY_PREHEADER_GRACE_MS);
 
   type RaceOutcome =
@@ -76,6 +148,7 @@ export async function forwardUnaryWithPreheaderGrace(params: {
   if (timer) clearTimeout(timer);
 
   if (outcome.kind === "ok") {
+    onSettled?.();
     return {
       result: {
         endpoint,
@@ -85,6 +158,7 @@ export async function forwardUnaryWithPreheaderGrace(params: {
     };
   }
   if (outcome.kind === "err") {
+    onSettled?.();
     if (outcome.err instanceof AgyRpcError) {
       return {
         result: {
@@ -104,7 +178,15 @@ export async function forwardUnaryWithPreheaderGrace(params: {
   return {
     result: {
       endpoint,
-      response: createDeferredGeminiSseResponseFromUnary(rpcPromise, model, resolveCompleted),
+      response: createDeferredGeminiSseResponseFromUnary(
+        rpcPromise,
+        model,
+        () => {
+          onSettled?.();
+          resolveCompleted();
+        },
+        onCancel,
+      ),
     },
     completed,
   };
@@ -134,18 +216,26 @@ export async function forwardAgyRequest(
     const { request, canStream } = buildGetModelResponseRequest(body, modelEnum);
 
     if (canStream) {
+      const { controller: streamAbort, cleanup: cleanupSignalLink } =
+        createLinkedAbortController(signal);
+      let iter: AsyncIterator<import("./ls-client.js").LsStreamModelResponseFrame> | null = null;
       try {
-        const frames = streamModelResponse(handle, request, signal);
+        const frames = streamModelResponse(handle, request, streamAbort.signal);
         // Pull the first frame before returning so pre-stream RPC errors
         // (429 / 401 / 403 / 400) surface as HTTP error Responses for rotation.
-        const iter = frames[Symbol.asyncIterator]();
+        iter = frames[Symbol.asyncIterator]();
         const first = await iter.next();
+        const activeIter = iter;
         const replay = async function* () {
-          if (!first.done) yield first.value;
-          while (true) {
-            const next = await iter.next();
-            if (next.done) break;
-            yield next.value;
+          try {
+            if (!first.done) yield first.value;
+            while (true) {
+              const next = await activeIter.next();
+              if (next.done) break;
+              yield next.value;
+            }
+          } finally {
+            await activeIter.return?.().catch?.(() => undefined);
           }
         };
         let resolveCompleted!: () => void;
@@ -155,11 +245,24 @@ export async function forwardAgyRequest(
         return {
           result: {
             endpoint: handle.baseUrl,
-            response: createGeminiSseResponseFromStream(replay(), body.model, resolveCompleted),
+            response: createGeminiSseResponseFromStream(
+              replay(),
+              body.model,
+              () => {
+                cleanupSignalLink();
+                resolveCompleted();
+              },
+              () => {
+                streamAbort.abort();
+              },
+            ),
           },
           completed,
         };
       } catch (err) {
+        streamAbort.abort();
+        await iter?.return?.().catch?.(() => undefined);
+        cleanupSignalLink();
         if (err instanceof AgyRpcError) {
           return {
             result: {
@@ -173,11 +276,15 @@ export async function forwardAgyRequest(
       }
     }
 
-    const rpcPromise = getModelResponse(handle, request, signal);
+    const { controller: unaryAbort, cleanup: cleanupUnarySignal } =
+      createLinkedAbortController(signal);
+    const rpcPromise = getModelResponse(handle, request, unaryAbort.signal);
     return forwardUnaryWithPreheaderGrace({
       rpcPromise,
       endpoint: handle.baseUrl,
       model: body.model,
+      onCancel: () => unaryAbort.abort(),
+      onSettled: cleanupUnarySignal,
     });
   });
 }

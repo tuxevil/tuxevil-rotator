@@ -142,17 +142,64 @@ resolve_hub_url() {
   printf '%s/%s/Antigravity.%s\n' "$FALLBACK_HUB_BASE" "$os_tag" "$ext"
 }
 
+verify_sha256() {
+  local file_path="$1"
+  local expected="${2:-}"
+  if [ -z "$expected" ]; then
+    return 0
+  fi
+  local actual=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file_path" | awk '{print tolower($1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file_path" | awk '{print tolower($1)}')"
+  else
+    err "SHA-256 verification requested but neither sha256sum nor shasum is installed."
+    return 1
+  fi
+  local expected_lower
+  expected_lower="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+  if [ "$actual" != "$expected_lower" ]; then
+    err "SHA-256 mismatch for $file_path (expected $expected_lower, got $actual)."
+    return 1
+  fi
+}
+
+_CLI_WORK_DIR=""
+_LS_WORK_DIR=""
+_LS_DMG_MOUNT=""
+
+cleanup_temp_artifacts() {
+  if [ -n "${_LS_DMG_MOUNT:-}" ] && [ -d "${_LS_DMG_MOUNT}" ]; then
+    hdiutil detach "${_LS_DMG_MOUNT}" -quiet >/dev/null 2>&1 || hdiutil detach -force "${_LS_DMG_MOUNT}" -quiet >/dev/null 2>&1 || true
+  fi
+  _LS_DMG_MOUNT=""
+  if [ -n "${_LS_WORK_DIR:-}" ]; then
+    rm -rf "${_LS_WORK_DIR}"
+    _LS_WORK_DIR=""
+  fi
+  if [ -n "${_CLI_WORK_DIR:-}" ]; then
+    rm -rf "${_CLI_WORK_DIR}"
+    _CLI_WORK_DIR=""
+  fi
+}
+trap cleanup_temp_artifacts EXIT
+
 install_agy_cli() {
   log "Installing agy CLI to $HOME/.local/bin/agy..."
   mkdir -p "$HOME/.local/bin"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 2 --connect-timeout 15 "$AGY_CLI_INSTALL_URL" | bash -s -- -d "$HOME/.local/bin"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO- "$AGY_CLI_INSTALL_URL" | bash -s -- -d "$HOME/.local/bin"
-  else
-    err "Neither curl nor wget is available to install agy CLI."
+  _CLI_WORK_DIR="$(mktemp -d)"
+  local installer_script="${_CLI_WORK_DIR}/install-agy-cli.sh"
+  download_file "$AGY_CLI_INSTALL_URL" "$installer_script"
+  if [ ! -s "$installer_script" ]; then
+    err "Downloaded agy CLI installer script is empty."
     return 1
   fi
+  local expected_sha="${TUXEVIL_ROTATOR_AGY_CLI_SHA256:-${PI_ROTATOR_AGY_CLI_SHA256:-${AGY_CLI_SHA256:-}}}"
+  verify_sha256 "$installer_script" "$expected_sha"
+  bash "$installer_script" -d "$HOME/.local/bin"
+  rm -rf "${_CLI_WORK_DIR}"
+  _CLI_WORK_DIR=""
   if [ -x "$HOME/.local/bin/agy" ]; then
     chmod 755 "$HOME/.local/bin/agy" || true
   fi
@@ -190,21 +237,16 @@ install_language_server() {
   target_bin="$target_dir/language_server"
   mkdir -p "$target_dir"
 
-  local url work_dir archive_path dmg_mount=""
+  local url archive_path
   url="$(resolve_hub_url "$os_tag" "$ext")"
-  work_dir="$(mktemp -d)"
-  archive_path="$work_dir/Antigravity.$ext"
-
-  cleanup_ls_tmp() {
-    if [ -n "${dmg_mount:-}" ] && [ -d "$dmg_mount" ]; then
-      hdiutil detach "$dmg_mount" -quiet >/dev/null 2>&1 || hdiutil detach -force "$dmg_mount" -quiet >/dev/null 2>&1 || true
-    fi
-    rm -rf "$work_dir"
-  }
-  trap cleanup_ls_tmp EXIT
+  _LS_WORK_DIR="$(mktemp -d)"
+  _LS_DMG_MOUNT=""
+  archive_path="${_LS_WORK_DIR}/Antigravity.$ext"
 
   log "Downloading Antigravity ($os_tag) from $url..."
   download_file "$url" "$archive_path"
+  local expected_sha="${TUXEVIL_ROTATOR_AGY_LS_SHA256:-${PI_ROTATOR_AGY_LS_SHA256:-${AGY_LS_SHA256:-}}}"
+  verify_sha256 "$archive_path" "$expected_sha"
 
   if [ "$os" = "Linux" ]; then
     local member
@@ -214,19 +256,19 @@ install_language_server() {
       return 1
     fi
     log "Extracting $member..."
-    local extract_dir="$work_dir/extract"
+    local extract_dir="${_LS_WORK_DIR}/extract"
     mkdir -p "$extract_dir"
     tar -xzf "$archive_path" -C "$extract_dir" "$member"
     cp "$extract_dir/$member" "$target_bin.tmp"
     chmod 755 "$target_bin.tmp"
     mv -f "$target_bin.tmp" "$target_bin"
   else
-    dmg_mount="$work_dir/mnt"
-    mkdir -p "$dmg_mount"
+    _LS_DMG_MOUNT="${_LS_WORK_DIR}/mnt"
+    mkdir -p "${_LS_DMG_MOUNT}"
     log "Mounting $archive_path..."
-    hdiutil attach "$archive_path" -nobrowse -readonly -mountpoint "$dmg_mount" >/dev/null
+    hdiutil attach "$archive_path" -nobrowse -readonly -mountpoint "${_LS_DMG_MOUNT}" >/dev/null
     local src_bin
-    src_bin="$(find "$dmg_mount" -maxdepth 6 -type f -path '*/Contents/Resources/bin/language_server' | head -n 1 || true)"
+    src_bin="$(find "${_LS_DMG_MOUNT}" -maxdepth 6 -type f -path '*/Contents/Resources/bin/language_server' | head -n 1 || true)"
     if [ -z "$src_bin" ] || [ ! -f "$src_bin" ]; then
       err "Could not locate Contents/Resources/bin/language_server inside mounted DMG"
       return 1
@@ -234,12 +276,11 @@ install_language_server() {
     cp "$src_bin" "$target_bin.tmp"
     chmod 755 "$target_bin.tmp"
     mv -f "$target_bin.tmp" "$target_bin"
-    hdiutil detach "$dmg_mount" -quiet >/dev/null 2>&1 || hdiutil detach -force "$dmg_mount" -quiet >/dev/null 2>&1 || true
-    dmg_mount=""
+    hdiutil detach "${_LS_DMG_MOUNT}" -quiet >/dev/null 2>&1 || hdiutil detach -force "${_LS_DMG_MOUNT}" -quiet >/dev/null 2>&1 || true
+    _LS_DMG_MOUNT=""
   fi
 
-  cleanup_ls_tmp
-  trap - EXIT
+  cleanup_temp_artifacts
   log "Installed language_server at $target_bin"
 }
 

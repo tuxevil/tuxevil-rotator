@@ -215,9 +215,6 @@ export function findAgyBinary(): string | null {
       ? [
           join(localAppData, "agy", "bin", "agy.exe"),
           join(localAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
-          "agy.exe",
-          "agy.cmd",
-          "antigravity.exe",
         ]
       : [
           join(homedir(), ".local", "bin", "agy"),
@@ -231,11 +228,14 @@ export function findAgyBinary(): string | null {
   }
 
   const pathDirs = (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":");
-  const names = process.platform === "win32" ? ["agy.exe", "agy.cmd"] : ["agy", "antigravity"];
+  const names =
+    process.platform === "win32"
+      ? ["agy.exe", "agy.cmd", "antigravity.exe"]
+      : ["agy", "antigravity"];
   for (const dir of pathDirs) {
     if (!dir) continue;
     for (const name of names) {
-      const full = `${dir}/${name}`;
+      const full = join(dir, name);
       if (existsSync(full)) return full;
     }
   }
@@ -488,6 +488,12 @@ async function submitAgyLoginCode(
     );
   }
 
+  if (child.exitCode !== null || child.signalCode !== null || child.killed) {
+    throw new Error(
+      `agy acp --login exited before receiving the authorization code (exit=${String(child.exitCode)}, signal=${String(child.signalCode)}).`,
+    );
+  }
+
   let stdoutTail = "";
   let stderrTail = "";
   const appendTail = (prev: string, chunk: Buffer | string): string => {
@@ -503,33 +509,70 @@ async function submitAgyLoginCode(
   child.stdout.on("data", onStdout);
   child.stderr.on("data", onStderr);
 
-  child.stdin.write(`${validated}\n`, "utf8");
-  child.stdin.end();
-
   try {
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        cleanup();
-        reject(new Error("Timed out waiting for `agy acp --login` to finish."));
-      }, timeoutMs);
-
-      child.once("exit", (code) => {
+      let settled = false;
+      const finish = (err?: Error): void => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
+        child.off("exit", onExit);
+        child.off("error", onChildError);
+        child.stdin.off("error", onStdinError);
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
         if (code === 0) {
-          resolve();
+          finish();
         } else {
           const detail = (stderrTail || stdoutTail).trim().split(/\r?\n/).slice(-3).join(" | ");
-          reject(
+          finish(
             new Error(
-              `agy acp --login failed with exit code ${String(code)}${detail ? `: ${detail}` : ""}`,
+              `agy acp --login failed with exit code ${String(code ?? signal)}${detail ? `: ${detail}` : ""}`,
             ),
           );
         }
-      });
-      child.once("error", (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
+      };
+
+      const onChildError = (err: Error) => {
+        finish(err);
+      };
+
+      const onStdinError = (err: NodeJS.ErrnoException) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          onExit(child.exitCode, child.signalCode);
+          return;
+        }
+        finish(
+          new Error(
+            `Failed writing authorization code to agy acp --login stdin (${err.code || err.message})`,
+          ),
+        );
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        finish(new Error("Timed out waiting for `agy acp --login` to finish."));
+      }, timeoutMs);
+
+      child.once("exit", onExit);
+      child.once("error", onChildError);
+      child.stdin.on("error", onStdinError);
+
+      if (child.exitCode !== null || child.signalCode !== null) {
+        onExit(child.exitCode, child.signalCode);
+        return;
+      }
+
+      if (child.stdin.destroyed || !child.stdin.writable) {
+        finish(new Error("agy acp --login stdin is closed; start a new sign-in session."));
+        return;
+      }
+
+      child.stdin.write(`${validated}\n`, "utf8");
+      child.stdin.end();
     });
     return stdoutTail;
   } finally {

@@ -160,7 +160,7 @@ export const googleAntigravityAdapter: ProviderAdapter = {
     account: AccountRuntime,
     ctx: QuotaFetchContext,
   ): Promise<void> {
-    await fetchProviderQuota(account, ctx);
+    await runCoalescedAgyPreflight(account, () => fetchProviderQuota(account, ctx));
   },
 
   async prepareSession(account, ctx): Promise<void> {

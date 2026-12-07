@@ -38,10 +38,12 @@ import {
   validateLoginResponse,
 } from "../src/providers/antigravity-agy/acp-login.js";
 import {
+  AgyLanguageServerManager,
   LS_API_SERVER_URL,
   LS_CLOUD_CODE_ENDPOINT,
   PORT_PATTERN,
   buildBaseLsArgs,
+  type ManagedLsHandle,
 } from "../src/providers/antigravity-agy/ls-manager.js";
 import {
   AgyRpcError,
@@ -54,7 +56,15 @@ import {
   createGeminiSseResponseFromStream,
   createGeminiSseResponseFromUnary,
 } from "../src/providers/antigravity-agy/translator.js";
-import { forwardUnaryWithPreheaderGrace } from "../src/providers/antigravity-agy/forward.js";
+import {
+  forwardUnaryWithPreheaderGrace,
+  mapRpcErrorToResponse,
+} from "../src/providers/antigravity-agy/forward.js";
+import {
+  parseAntigravityAiPolicyRequired,
+  parseAntigravityLocationBlock,
+  parseAntigravityValidationRequired,
+} from "../src/providers/google-antigravity/account-sanction.js";
 import {
   parseAgyUsageCliOutput,
   parseRetrieveUserQuotaSummary,
@@ -1556,6 +1566,181 @@ describe("antigravity-agy provider", () => {
         antigravityAgyAdapter.ensureValidToken = origEnsureValid;
         agyModelCatalog.clearForTest();
         await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
+
+    it("preserves Google ErrorInfo details in mapRpcErrorToResponse for 403 classification", async () => {
+      const validationRaw = JSON.stringify({
+        code: "permission_denied",
+        message: "Account verification required",
+        details: [
+          {
+            type: "google.rpc.ErrorInfo",
+            debug: {
+              reason: "VALIDATION_REQUIRED",
+              metadata: { validation_url: "https://accounts.google.com/verify/example" },
+            },
+          },
+        ],
+      });
+      const valResp = mapRpcErrorToResponse(
+        new AgyRpcError("permission_denied", "Account verification required", validationRaw),
+      );
+      assert.equal(valResp.status, 403);
+      const valText = await valResp.text();
+      assert.equal(
+        parseAntigravityValidationRequired(ANTIGRAVITY_AGY_PROVIDER_ID, 403, valText),
+        "https://accounts.google.com/verify/example",
+      );
+
+      const aiPolicyRaw = JSON.stringify({
+        error: {
+          code: 403,
+          status: "PERMISSION_DENIED",
+          message: "Policy required",
+          details: [
+            {
+              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+              reason: "AI_POLICY_REQUIRED",
+              metadata: { pa_id: "policy-42" },
+            },
+          ],
+        },
+      });
+      const policyResp = mapRpcErrorToResponse(
+        new AgyRpcError("permission_denied", "Policy required", aiPolicyRaw),
+      );
+      assert.equal(
+        parseAntigravityAiPolicyRequired(ANTIGRAVITY_AGY_PROVIDER_ID, 403, await policyResp.text()),
+        "policy-42",
+      );
+
+      const locationRaw = JSON.stringify({
+        details: [
+          {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            reason: "LOCATION_NOT_ELIGIBLE",
+          },
+        ],
+      });
+      const locResp = mapRpcErrorToResponse(
+        new AgyRpcError("permission_denied", "Region blocked", locationRaw),
+      );
+      assert.equal(
+        parseAntigravityLocationBlock(ANTIGRAVITY_AGY_PROVIDER_ID, 403, await locResp.text()),
+        "LOCATION_NOT_ELIGIBLE",
+      );
+    });
+
+    it("closes upstream stream before resolving onDone when SSE reader cancels", async () => {
+      const events: string[] = [];
+      let releaseStream!: () => void;
+      const streamGate = new Promise<void>((resolve) => {
+        releaseStream = resolve;
+      });
+      const frames: AsyncIterable<{ deltaText?: string }> = {
+        [Symbol.asyncIterator]() {
+          let yielded = false;
+          return {
+            async next() {
+              if (!yielded) {
+                yielded = true;
+                return { value: { deltaText: "chunk-1" }, done: false };
+              }
+              await streamGate;
+              return { value: undefined, done: true };
+            },
+            async return() {
+              events.push("iter-return-start");
+              releaseStream();
+              await new Promise((r) => setTimeout(r, 15));
+              events.push("iter-return-end");
+              return { value: undefined, done: true };
+            },
+          };
+        },
+      };
+
+      let onDoneAt = -1;
+      const resp = createGeminiSseResponseFromStream(
+        frames,
+        "gemini-4-neon-high",
+        () => {
+          onDoneAt = events.length;
+          events.push("onDone");
+        },
+        () => {
+          events.push("onCancel");
+        },
+      );
+
+      const reader = resp.body!.getReader();
+      const firstChunk = await reader.read();
+      assert.equal(firstChunk.done, false);
+      await reader.cancel();
+
+      assert.ok(events.includes("onCancel"));
+      assert.ok(events.includes("iter-return-end"));
+      assert.ok(onDoneAt > events.indexOf("iter-return-end"), `expected onDone after iter-return-end, got ${JSON.stringify(events)}`);
+    });
+
+    it("does not evict or reap active language_server handles while inFlight > 0", async () => {
+      const manager = new AgyLanguageServerManager();
+      const workersMap = (manager as unknown as { workers: Map<string, ManagedLsHandle> }).workers;
+      let killedBusy = false;
+      let killedIdle = false;
+
+      const makeFakeHandle = (
+        accountId: string,
+        inFlight: number,
+        lastUsedAt: number,
+        onKill: () => void,
+      ): ManagedLsHandle => ({
+        accountId,
+        port: 12345,
+        baseUrl: "https://127.0.0.1:12345",
+        csrfToken: "csrf",
+        pid: 99999,
+        geminiDir: null,
+        mode: "file",
+        lastUsedAt,
+        inFlight,
+        exited: false,
+        exitPromise: new Promise(() => {}),
+        async kill() {
+          onKill();
+        },
+      });
+
+      const ancient = Date.now() - 60 * 60 * 1000;
+      workersMap.set(
+        "busy-acc",
+        makeFakeHandle("busy-acc", 1, ancient, () => {
+          killedBusy = true;
+        }),
+      );
+      workersMap.set(
+        "idle-acc",
+        makeFakeHandle("idle-acc", 0, ancient + 1000, () => {
+          killedIdle = true;
+        }),
+      );
+
+      const prevMax = process.env.ANTIGRAVITY_AGY_MAX_WORKERS;
+      process.env.ANTIGRAVITY_AGY_MAX_WORKERS = "1";
+      try {
+        await (manager as unknown as { evictIfFull(): Promise<void> }).evictIfFull();
+        assert.equal(killedIdle, true, "idle worker should be evicted");
+        assert.equal(killedBusy, false, "active in-flight worker must not be evicted");
+        assert.equal(workersMap.has("busy-acc"), true);
+
+        await (manager as unknown as { reapIdleWorkers(): Promise<void> }).reapIdleWorkers();
+        assert.equal(killedBusy, false, "active in-flight worker must not be reaped past idle TTL");
+        assert.equal(workersMap.has("busy-acc"), true);
+      } finally {
+        if (prevMax === undefined) delete process.env.ANTIGRAVITY_AGY_MAX_WORKERS;
+        else process.env.ANTIGRAVITY_AGY_MAX_WORKERS = prevMax;
+        workersMap.clear();
       }
     });
   });

@@ -266,7 +266,7 @@ export const api = {
 
   cliLogin: (payload: {
     provider: string;
-    action?: "status" | "start" | "complete" | "import-json" | "import-current" | "import-cc-switch";
+    action?: "status" | "start" | "complete" | "cancel" | "import-json" | "import-current" | "import-cc-switch";
     session?: string;
     redirectUrl?: string;
     accountsJson?: unknown;

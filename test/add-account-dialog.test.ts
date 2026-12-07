@@ -397,4 +397,76 @@ describe("AddAccountDialog provider selection and preselection", () => {
       root.remove();
     }
   });
+
+  it("cancels a pending antigravity-agy session when the dialog is closed before completion", async () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    overview.value = null;
+
+    const calls: Array<{ provider: string; action?: string; session?: string }> = [];
+    api.cliLogin = (async (payload) => {
+      calls.push({ provider: payload.provider, action: payload.action, session: payload.session });
+      if (payload.action === "status") {
+        return {
+          ok: true,
+          provider: "antigravity-agy",
+          acpAvailable: true,
+          acpSupported: true,
+          keychainAvailable: false,
+          uncollectedLogin: null,
+          ccSwitchDetected: null,
+        };
+      }
+      if (payload.action === "start") {
+        return {
+          ok: true,
+          provider: "antigravity-agy",
+          session: "agy-pending-cancel-1",
+          authUrl: "https://accounts.google.com/o/oauth2/auth?state=s-cancel",
+        };
+      }
+      return { ok: true, provider: "antigravity-agy" };
+    }) as typeof api.cliLogin;
+
+    const originalWindowOpen = window.open;
+    window.open = (() => null) as typeof window.open;
+    try {
+      await act(async () => {
+        render(preact.createElement(AddAccountDialog, {}), root);
+        openAddAccount("antigravity-agy");
+      });
+      const startBtn = Array.from(root.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Sign in with Google"),
+      );
+      assert.ok(startBtn);
+      await act(async () => {
+        startBtn.click();
+      });
+
+      const cancelBtn = Array.from(root.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Cancel",
+      );
+      assert.ok(cancelBtn);
+      await act(async () => {
+        cancelBtn.click();
+      });
+
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.provider === "antigravity-agy" &&
+            c.action === "cancel" &&
+            c.session === "agy-pending-cancel-1",
+        ),
+        `expected cancel call for pending AGY session, got: ${JSON.stringify(calls)}`,
+      );
+    } finally {
+      window.open = originalWindowOpen;
+      await act(() => {
+        closeAddAccount();
+        render(null, root);
+      });
+      root.remove();
+    }
+  });
 });
