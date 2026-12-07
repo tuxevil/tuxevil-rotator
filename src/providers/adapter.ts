@@ -55,6 +55,10 @@ export interface QuotaFetchContext {
     providerId: string,
     durationMs: number,
   ): void;
+  /** Optional refresh granularity hint (`quota-only` skips auth/user/models checks). */
+  refreshMode?: "full" | "quota-only";
+  /** When true, ask upstream caches (like language_server's 5m cache) to bypass and revalidate. */
+  forceRefresh?: boolean;
 }
 
 export type CredentialValidationResult =

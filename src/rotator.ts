@@ -313,9 +313,11 @@ export class AccountRotator {
   private quotaRepollRequested = new WeakSet<AccountRuntime>();
   private quotaRepollIncludeAgy = new WeakSet<AccountRuntime>();
   private quotaRepollForceCooldownSync = new WeakSet<AccountRuntime>();
+  private quotaRepollFullAgy = new WeakSet<AccountRuntime>();
+  private quotaRepollForceRefresh = new WeakSet<AccountRuntime>();
   private quotaPollCycle: Promise<void> | null = null;
   private lastServeQuotaRefreshAt = new WeakMap<AccountRuntime, number>();
-  private static readonly SERVE_QUOTA_REFRESH_DEBOUNCE_MS = 15_000;
+  private static readonly SERVE_QUOTA_REFRESH_DEBOUNCE_MS = 60_000;
   private inFlightRefreshes = new WeakMap<AccountRuntime, Map<string, Promise<void>>>();
   private requestCursorIndex = -1;
   private requestWaiters: AccountRequestWaiter[] = [];
@@ -1447,15 +1449,28 @@ export class AccountRotator {
 
   pollAccountQuota(
     account: AccountRuntime,
-    options?: { skipAgy?: boolean; forceCooldownSync?: boolean },
+    options?: {
+      skipAgy?: boolean;
+      forceCooldownSync?: boolean;
+      agyRefreshMode?: "full" | "quota-only";
+      forceRefresh?: boolean;
+    },
   ): Promise<boolean> {
     const allowAgy = options?.skipAgy !== true;
     const forceCooldownSync = options?.forceCooldownSync === true;
+    const agyRefreshMode: "full" | "quota-only" = options?.agyRefreshMode ?? "full";
+    const forceRefresh = options?.forceRefresh === true;
     if (allowAgy) {
       this.quotaRepollIncludeAgy.add(account);
+      if (agyRefreshMode === "full") {
+        this.quotaRepollFullAgy.add(account);
+      }
     }
     if (forceCooldownSync) {
       this.quotaRepollForceCooldownSync.add(account);
+    }
+    if (forceRefresh) {
+      this.quotaRepollForceRefresh.add(account);
     }
     const inFlight = this.quotaPolls.get(account);
     if (inFlight) {
@@ -1467,6 +1482,8 @@ export class AccountRotator {
       let quotaPublished = false;
       let nextAllowAgy = allowAgy;
       let nextForceSync = forceCooldownSync;
+      let nextAgyMode: "full" | "quota-only" = agyRefreshMode;
+      let nextForceRefresh = forceRefresh;
       do {
         this.quotaRepollRequested.delete(account);
         if (this.quotaRepollIncludeAgy.delete(account)) {
@@ -1475,11 +1492,24 @@ export class AccountRotator {
         if (this.quotaRepollForceCooldownSync.delete(account)) {
           nextForceSync = true;
         }
+        if (this.quotaRepollFullAgy.delete(account)) {
+          nextAgyMode = "full";
+        }
+        if (this.quotaRepollForceRefresh.delete(account)) {
+          nextForceRefresh = true;
+        }
         quotaPublished =
-          (await this.pollAccountQuotaOnce(account, nextAllowAgy, nextForceSync)) ||
-          quotaPublished;
+          (await this.pollAccountQuotaOnce(
+            account,
+            nextAllowAgy,
+            nextForceSync,
+            nextAgyMode,
+            nextForceRefresh,
+          )) || quotaPublished;
         nextAllowAgy = false;
         nextForceSync = false;
+        nextAgyMode = "quota-only";
+        nextForceRefresh = false;
       } while (this.quotaRepollRequested.has(account));
       return quotaPublished;
     })();
@@ -1488,6 +1518,8 @@ export class AccountRotator {
       this.quotaPolls.delete(account);
       this.quotaRepollIncludeAgy.delete(account);
       this.quotaRepollForceCooldownSync.delete(account);
+      this.quotaRepollFullAgy.delete(account);
+      this.quotaRepollForceRefresh.delete(account);
     });
     this.quotaPolls.set(account, tracked);
     return tracked;
@@ -1497,6 +1529,8 @@ export class AccountRotator {
     account: AccountRuntime,
     allowAgy = true,
     forceCooldownSync = false,
+    agyRefreshMode: "full" | "quota-only" = "full",
+    forceRefresh = false,
   ): Promise<boolean> {
     if (account.disabled || account.flagged) return false;
     let quotaPublished = false;
@@ -1531,6 +1565,8 @@ export class AccountRotator {
           ...quotaCtx,
           reportQuotaPollFlag: (acc, statusCode, errorText) =>
             this.reportQuotaPollFlag(acc, statusCode, errorText, "quota-poll", pid),
+          refreshMode: pid === ANTIGRAVITY_AGY_PROVIDER_ID ? agyRefreshMode : undefined,
+          forceRefresh: pid === ANTIGRAVITY_AGY_PROVIDER_ID ? forceRefresh : undefined,
         };
         try {
           await this.ensureValidTokenForProvider(account, pid);
@@ -3614,8 +3650,11 @@ export class AccountRotator {
       await this.saveState();
       await this.ensureValidTokenForModel(account, modelKey);
       if (forRequest) {
+        const switchedOrCold = previousActiveIndex !== newIdx || account.lastQuotaPoll === 0;
         this.scheduleServeQuotaRefresh(account, {
-          force: previousActiveIndex !== newIdx || account.lastQuotaPoll === 0,
+          force: switchedOrCold,
+          mode: switchedOrCold ? "full" : "quota-only",
+          forceRefresh: true,
         });
       }
       return account;
@@ -4348,7 +4387,11 @@ export class AccountRotator {
         }
       }
     } else if (!zeroQuotaDisplay) {
-      this.scheduleServeQuotaRefresh(account, { force: true });
+      this.scheduleServeQuotaRefresh(account, {
+        force: true,
+        mode: "quota-only",
+        forceRefresh: true,
+      });
     }
 
     const errorDetail = errorText ? ` | ${errorText}` : "";
@@ -4584,6 +4627,8 @@ export class AccountRotator {
     const refreshed = await this.pollAccountQuota(account, {
       skipAgy: false,
       forceCooldownSync: true,
+      agyRefreshMode: "full",
+      forceRefresh: true,
     });
     this.reconcileExpiredQuotaWindows(account, Date.now());
     await this.saveState();
@@ -5389,7 +5434,11 @@ export class AccountRotator {
 
   private scheduleServeQuotaRefresh(
     account: AccountRuntime,
-    options?: { force?: boolean },
+    options?: {
+      force?: boolean;
+      mode?: "full" | "quota-only";
+      forceRefresh?: boolean;
+    },
   ): void {
     if (this.quotaPollingStopped || account.disabled || account.flagged) return;
     const now = Date.now();
@@ -5402,7 +5451,17 @@ export class AccountRotator {
       return;
     }
     this.lastServeQuotaRefreshAt.set(account, now);
-    void this.pollAccountQuota(account, { skipAgy: false }).catch(() => undefined);
+    const needsFull =
+      options?.mode === "full" ||
+      account.lastQuotaPoll === 0 ||
+      agyModelCatalog.getModelIds().length === 0;
+    const agyRefreshMode: "full" | "quota-only" = needsFull ? "full" : "quota-only";
+    const forceRefresh = options?.forceRefresh ?? true;
+    void this.pollAccountQuota(account, {
+      skipAgy: false,
+      agyRefreshMode,
+      forceRefresh,
+    }).catch(() => undefined);
   }
 
   private formatExhaustedQuotaDisplayName(modelKey: string): string {

@@ -325,13 +325,46 @@ function inferTierFromAuthStatus(
   return undefined;
 }
 
+function applyQuotaSummaryRows(
+  account: AccountRuntime,
+  quotaRes: LsRetrieveUserQuotaSummaryResponse | null | undefined,
+): void {
+  if (!quotaRes) return;
+  const rows = parseRetrieveUserQuotaSummary(quotaRes);
+  if (rows.length === 0) return;
+  const other = (account.quota ?? []).filter(
+    (q) => q.providerId !== ANTIGRAVITY_AGY_PROVIDER_ID,
+  );
+  account.quota = sortQuotaPools([...other, ...rows]);
+  account.lastPollByProvider ??= {};
+  account.lastPollByProvider[ANTIGRAVITY_AGY_PROVIDER_ID] = rows
+    .map((q) => {
+      const remain = q.resetTime ? formatQuotaResetRemaining(q.resetTime) : "no_reset";
+      return `[${q.modelKey}: ${q.timerType} ${q.percentRemaining}% in ${remain}]`;
+    })
+    .join(" | ");
+  account.lastQuotaPoll = Date.now();
+}
+
 export async function fetchAgyQuota(
   account: AccountRuntime,
   ctx: QuotaFetchContext,
 ): Promise<void> {
   const lsManager = getAgyLanguageServerManager();
+  const quotaOnly =
+    ctx.refreshMode === "quota-only" &&
+    account.lastQuotaPoll > 0 &&
+    agyModelCatalog.getModelIds().length > 0;
+  const forceRefresh = ctx.forceRefresh === true;
   try {
     await lsManager.withHandle(account, async (handle) => {
+      if (quotaOnly) {
+        // Mirror agy CLI active-turn refresh: poll RetrieveUserQuotaSummary only.
+        const quotaRes = await retrieveUserQuotaSummary(handle, forceRefresh);
+        applyQuotaSummaryRows(account, quotaRes);
+        return;
+      }
+
       const auth = await getAuthStatus(handle);
       const authResult = auth.authResult;
       if (authResult) {
@@ -394,8 +427,8 @@ export async function fetchAgyQuota(
 
       const [userStatusRes, modelsRes, quotaRes] = await Promise.all([
         getUserStatus(handle).catch(() => null),
-        getAvailableModels(handle, false).catch(() => null),
-        retrieveUserQuotaSummary(handle).catch(() => null),
+        getAvailableModels(handle, forceRefresh).catch(() => null),
+        retrieveUserQuotaSummary(handle, forceRefresh).catch(() => null),
       ]);
 
       const rawTier =
@@ -416,23 +449,7 @@ export async function fetchAgyQuota(
         }
       }
 
-      if (quotaRes) {
-        const rows = parseRetrieveUserQuotaSummary(quotaRes);
-        if (rows.length > 0) {
-          const other = (account.quota ?? []).filter(
-            (q) => q.providerId !== ANTIGRAVITY_AGY_PROVIDER_ID,
-          );
-          account.quota = sortQuotaPools([...other, ...rows]);
-          account.lastPollByProvider ??= {};
-          account.lastPollByProvider[ANTIGRAVITY_AGY_PROVIDER_ID] = rows
-            .map((q) => {
-              const remain = q.resetTime ? formatQuotaResetRemaining(q.resetTime) : "no_reset";
-              return `[${q.modelKey}: ${q.timerType} ${q.percentRemaining}% in ${remain}]`;
-            })
-            .join(" | ");
-          account.lastQuotaPoll = Date.now();
-        }
-      }
+      applyQuotaSummaryRows(account, quotaRes);
     });
   } catch (err) {
     if (err instanceof AgyRpcError) {

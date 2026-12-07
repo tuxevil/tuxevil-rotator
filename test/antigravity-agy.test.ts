@@ -43,6 +43,7 @@ import {
   LS_CLOUD_CODE_ENDPOINT,
   PORT_PATTERN,
   buildBaseLsArgs,
+  getAgyLanguageServerManager,
   type ManagedLsHandle,
 } from "../src/providers/antigravity-agy/ls-manager.js";
 import {
@@ -66,6 +67,7 @@ import {
   parseAntigravityValidationRequired,
 } from "../src/providers/google-antigravity/account-sanction.js";
 import {
+  fetchAgyQuota,
   parseAgyUsageCliOutput,
   parseRetrieveUserQuotaSummary,
 } from "../src/providers/antigravity-agy/quota.js";
@@ -1378,9 +1380,14 @@ describe("antigravity-agy provider", () => {
       const origFetchQuota = antigravityAgyAdapter.fetchQuota;
       const origEnsureValid = antigravityAgyAdapter.ensureValidToken;
       let pollCount = 0;
+      const observedContexts: Array<{ refreshMode?: string; forceRefresh?: boolean }> = [];
       antigravityAgyAdapter.ensureValidToken = async () => {};
-      antigravityAgyAdapter.fetchQuota = async (acc) => {
+      antigravityAgyAdapter.fetchQuota = async (acc, ctx) => {
         pollCount += 1;
+        observedContexts.push({
+          refreshMode: ctx.refreshMode,
+          forceRefresh: ctx.forceRefresh,
+        });
         acc.quota = [
           {
             modelKey: AGY_QUOTA_POOL_GEMINI,
@@ -1427,18 +1434,26 @@ describe("antigravity-agy provider", () => {
         clearTimeout(rotator.quotaPollTimer);
         rotator.quotaPollTimer = null;
 
-        // First serve triggers immediate background quota poll
+        // First serve triggers immediate background quota poll (full mode when cold)
         const selected = await rotator.getActiveAccount("gemini-4-hydrogen-low", ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(selected?.config.email, "serve-refresh@agy.test");
         await new Promise((r) => setTimeout(r, 30));
         assert.equal(pollCount, 1);
+        assert.equal(observedContexts[0]?.refreshMode, "full");
         assert.equal(rotator.accounts[0].quota[0].percentRemaining, 100);
 
-        // Next recordRequest respects debounce inside 15s, then refreshes once past debounce
+        // Next recordRequest respects the 60s agy debounce inside 60s, then refreshes in quota-only mode
         rotator.lastServeQuotaRefreshAt.set(rotator.accounts[0], Date.now() - 20_000);
         rotator.recordRequest(rotator.accounts[0], "gemini-4-hydrogen-low", ANTIGRAVITY_AGY_PROVIDER_ID);
         await new Promise((r) => setTimeout(r, 30));
+        assert.equal(pollCount, 1);
+
+        rotator.lastServeQuotaRefreshAt.set(rotator.accounts[0], Date.now() - 65_000);
+        rotator.recordRequest(rotator.accounts[0], "gemini-4-hydrogen-low", ANTIGRAVITY_AGY_PROVIDER_ID);
+        await new Promise((r) => setTimeout(r, 30));
         assert.equal(pollCount, 2);
+        assert.equal(observedContexts[1]?.refreshMode, "quota-only");
+        assert.equal(observedContexts[1]?.forceRefresh, true);
         assert.equal(rotator.accounts[0].quota[0].percentRemaining, 88);
       } finally {
         rotator?.stopQuotaPolling();
@@ -1972,6 +1987,160 @@ describe("antigravity-agy provider", () => {
         antigravityAgyAdapter.ensureValidToken = origEnsureValid;
         agyModelCatalog.clearForTest();
         await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
+
+    it("calls only RetrieveUserQuotaSummary in quota-only mode and forwards forceRefresh", async () => {
+      agyModelCatalog.clearForTest();
+      const recordedCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const method = (req.url ?? "").split("/").pop() ?? "";
+          const raw = Buffer.concat(chunks).toString("utf8");
+          const parsedBody = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+          recordedCalls.push({ method, body: parsedBody });
+          res.writeHead(200, { "content-type": "application/json" });
+          if (method === "GetAuthStatus") {
+            res.end(JSON.stringify({ authResult: { hasValidAuth: true, licenseType: "pro" } }));
+          } else if (method === "GetUserStatus") {
+            res.end(JSON.stringify({ userStatus: { planStatus: { planInfo: { planName: "pro" } } } }));
+          } else if (method === "GetAvailableModels") {
+            res.end(
+              JSON.stringify({
+                response: {
+                  models: {
+                    "gemini-4-hydrogen-low": {
+                      displayName: "Gemini 4 Hydrogen (Low)",
+                      model: "MODEL_GOOGLE_GEMINI_4_HYDROGEN_LOW",
+                      maxTokens: 1_048_576,
+                    },
+                  },
+                },
+              }),
+            );
+          } else if (method === "RetrieveUserQuotaSummary") {
+            res.end(
+              JSON.stringify({
+                response: {
+                  groups: [
+                    {
+                      displayName: "Gemini Models",
+                      buckets: [
+                        {
+                          bucketId: "gemini-5h",
+                          window: "5h",
+                          remainingFraction: 0.77,
+                          resetTime: new Date(Date.now() + 4 * 3600_000).toISOString(),
+                        },
+                      ],
+                    },
+                  ],
+                },
+              }),
+            );
+          } else {
+            res.end("{}");
+          }
+        });
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const addr = server.address() as { port: number };
+      const fakeHandle = {
+        accountId: "sub-quota-mode",
+        port: addr.port,
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        csrfToken: "csrf-test",
+        pid: 12345,
+        geminiDir: null,
+        mode: "file" as const,
+        lastUsedAt: Date.now(),
+        inFlight: 0,
+        exited: false,
+        exitPromise: new Promise<void>(() => {}),
+        async kill() {},
+      };
+
+      const lsManager = getAgyLanguageServerManager();
+      const origWithHandle = lsManager.withHandle.bind(lsManager);
+      (lsManager as unknown as { withHandle: typeof lsManager.withHandle }).withHandle = async (
+        _account,
+        fn,
+      ) => fn(fakeHandle as unknown as ManagedLsHandle, {} as never);
+
+      const account = {
+        config: {
+          email: "quota-mode@agy.test",
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          credentials: [
+            {
+              provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+              providerAccountId: "sub-quota-mode",
+              refreshToken: "rt-qm",
+            },
+          ],
+        },
+        accessToken: null,
+        tokenExpires: 0,
+        requestsSinceRotation: 0,
+        totalRequests: 0,
+        cooldownsByModel: {},
+        quotaExhaustedAt: 0,
+        quota: [],
+        lastQuotaPoll: 0,
+        lastUsed: 0,
+        lastError: null,
+        consecutiveErrors: 0,
+        disabled: false,
+        flagged: false,
+        inFlightRequests: 0,
+        inFlightByModel: {},
+        healthScore: 1,
+        tokenBucket: { tokens: 50, lastRefillAt: Date.now() },
+      } as unknown as import("../src/types.js").AccountRuntime;
+
+      const baseCtx = {
+        log: () => {},
+        markFlagged: () => {},
+        reportQuotaPollFlag: () => {},
+      };
+
+      try {
+        // 1. Full refresh with forceRefresh: true calls all 4 RPCs and passes forceRefresh
+        await fetchAgyQuota(account, {
+          ...baseCtx,
+          refreshMode: "full",
+          forceRefresh: true,
+        });
+        assert.deepEqual(
+          recordedCalls.map((c) => c.method).sort(),
+          ["GetAuthStatus", "GetAvailableModels", "GetUserStatus", "RetrieveUserQuotaSummary"],
+        );
+        const modelsCall = recordedCalls.find((c) => c.method === "GetAvailableModels");
+        const quotaCall = recordedCalls.find((c) => c.method === "RetrieveUserQuotaSummary");
+        assert.equal(modelsCall?.body.forceRefresh, true);
+        assert.equal(quotaCall?.body.forceRefresh, true);
+        assert.ok(account.lastQuotaPoll > 0);
+        assert.ok(agyModelCatalog.getModelIds().includes("gemini-4-hydrogen-low"));
+
+        // 2. Subsequent quota-only refresh calls ONLY RetrieveUserQuotaSummary with forceRefresh
+        recordedCalls.length = 0;
+        await fetchAgyQuota(account, {
+          ...baseCtx,
+          refreshMode: "quota-only",
+          forceRefresh: true,
+        });
+        assert.deepEqual(
+          recordedCalls.map((c) => c.method),
+          ["RetrieveUserQuotaSummary"],
+        );
+        assert.equal(recordedCalls[0]?.body.forceRefresh, true);
+      } finally {
+        (lsManager as unknown as { withHandle: typeof lsManager.withHandle }).withHandle = origWithHandle;
+        agyModelCatalog.clearForTest();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     });
   });
