@@ -523,6 +523,9 @@ describe("responses compat", () => {
 	});
 
 	it("scopes streaming /v1/responses conversation fingerprints by explicit session ID", async () => {
+		// This case asserts the documented opt-in strict contract.
+		const savedGuardMode = process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD;
+		process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD = "strict";
 		const upstream = await listenServer((req, res) => {
 			req.resume();
 			req.on("end", () => {
@@ -593,6 +596,8 @@ describe("responses compat", () => {
 			const thirdBody = JSON.parse(third.body) as { error?: { code?: string } };
 			assert.equal(thirdBody.error?.code, "compact_session_required");
 		} finally {
+			if (savedGuardMode === undefined) delete process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD;
+			else process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD = savedGuardMode;
 			await closeServer(upstream.server);
 		}
 	});

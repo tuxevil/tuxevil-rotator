@@ -28,7 +28,7 @@ import {
 import type { AccountRuntime } from "./types.js";
 import { getCredentialGeneration } from "./account-identity.js";
 import type { AccountRotator } from "./rotator.js";
-import { COMPACT_SESSION_REQUIRED } from "./conversation-guard.js";
+import { COMPACT_SESSION_REQUIRED, conversationGuardMode } from "./conversation-guard.js";
 import { DEFAULT_PROVIDER, getProviderAdapter, getProviderForAccount, findProviderForModel, isKnownProvider } from "./providers/registry.js";
 import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
 import {
@@ -705,6 +705,7 @@ type UpstreamActionHandlerOptions = {
   recordFailureAttempt?: (statusCode: number) => void;
   /** Conversation fingerprint; a RESOURCE_EXHAUSTED wait holds it on this account. */
   conversationFingerprint?: string | null;
+  conversationGuardStrict?: boolean;
 };
 
 function buildFailureDecision(
@@ -869,7 +870,11 @@ async function handleUpstreamAccountAction(
       `cooldownMs=${action.cooldownMs}${action.providerResourceExhausted ? " resourceExhausted=true" : ""} endpoint=${action.endpoint}`,
     );
 
-    if (action.providerResourceExhausted && options.conversationFingerprint) {
+    if (
+      action.providerResourceExhausted &&
+      options.conversationFingerprint &&
+      options.conversationGuardStrict
+    ) {
       // The client compacts the session and retries; the new history is checked
       // against the account that served the conversation before.
       rotator.linkConversation(options.conversationFingerprint, account.config.email);
@@ -1073,7 +1078,11 @@ async function handleUpstreamAccountAction(
       `${action.httpStatus}: ${action.errorText.slice(0, 200)}`,
     );
   }
-  if (modelCapacityExhausted && options.conversationFingerprint) {
+  if (
+    modelCapacityExhausted &&
+    options.conversationFingerprint &&
+    options.conversationGuardStrict
+  ) {
     // Conversation guard: never replay the same history on another account.
     rotator.linkConversation(options.conversationFingerprint, account.config.email);
     writeLog(
@@ -1743,23 +1752,35 @@ export async function withRotation<T>(
       );
     };
 
-    const fingerprint = options?.conversationFingerprint ?? null;
+    const guardMode = conversationGuardMode();
+    const fingerprint =
+      guardMode === "off" ? null : (options?.conversationFingerprint ?? null);
     const linkedEmail = fingerprint ? rotator.getConversationLink(fingerprint) : null;
     if (linkedEmail && linkedEmail !== account.config.email) {
-      // The conversation was served by another account and has not been
-      // compacted (a compacted history has a new fingerprint). Sending it here
-      // would show the same history to a second account: refuse and release.
-      releaseCurrentAccount();
+      if (guardMode === "strict") {
+        // The conversation was served by another account and has not been
+        // compacted (a compacted history has a new fingerprint). Sending it here
+        // would show the same history to a second account: refuse and release.
+        releaseCurrentAccount();
+        log(
+          `[${requestId}] conversation linked to ${linkedEmail}; refused on ${label} until the session is compacted`,
+          rotator,
+          "warn",
+        );
+        return {
+          ok: false,
+          status: 409,
+          errorText: COMPACT_SESSION_REQUIRED,
+        };
+      }
+      // Advisory: ordinary rotation must keep serving the conversation. Forget
+      // the stale pin and continue on the account the router selected.
+      if (fingerprint) rotator.clearConversationLink(fingerprint);
       log(
-        `[${requestId}] conversation linked to ${linkedEmail}; refused on ${label} until the session is compacted`,
+        `[${requestId}] conversation previously linked to ${linkedEmail}; continuing on ${label}`,
         rotator,
         "warn",
       );
-      return {
-        ok: false,
-        status: 409,
-        errorText: COMPACT_SESSION_REQUIRED,
-      };
     }
 
     log(
@@ -1911,7 +1932,8 @@ export async function withRotation<T>(
           canRetry: attempt < maxRetries,
           ranSingleAccountApiRetry: ranApiRetryThisAttempt,
           writeLog: (message, level = "info") => log(message, rotator, level),
-          conversationFingerprint: options?.conversationFingerprint ?? null,
+          conversationFingerprint: fingerprint,
+          conversationGuardStrict: guardMode === "strict",
         });
         if (decision.kind === "retry") continue;
         if (
@@ -1943,7 +1965,12 @@ export async function withRotation<T>(
       // success
       const result = await onSuccess(response, context);
       observeAccessAttempt(account.config, provider.id, model, originalHeaders, response.ok && result && typeof result === "object" && "streamError" in result && result.streamError ? 502 : response.status);
-      if (fingerprint && response.ok) rotator.linkConversation(fingerprint, account.config.email);
+      // Strict mode pins the conversation on every successful turn (the
+      // documented opt-in contract). Advisory mode never creates a link on
+      // success, so ordinary rotation keeps moving requests between accounts.
+      if (guardMode === "strict" && fingerprint && response.ok) {
+        rotator.linkConversation(fingerprint, account.config.email);
+      }
       const shouldRotate = rotator.recordRequest(account, model, providerId);
       const inTokens =
         result && typeof result === "object" && "inputTokens" in result

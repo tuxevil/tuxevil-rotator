@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [4.8.1] - 2026-12-07
+
+### Fixed
+
+- **Conversation guard no longer breaks ordinary rotation**: The guard used to pin every conversation to the account that served its latest successful turn and then answer `409 compact_session_required` when normal rotation moved the next turn elsewhere, so long conversations appeared permanently broken after `requestsPerRotation` or a quota-driven rotation. The default mode is now `advisory`: rotation serves the next turn, stale links are logged and forgotten, and the guard only tracks quota/capacity failures for diagnostics. The original `409` contract remains available as an opt-in with `TUXEVIL_ROTATOR_CONVERSATION_GUARD=strict` (use it only with clients that implement compaction), and `TUXEVIL_ROTATOR_CONVERSATION_GUARD=off` disables link tracking. Links persisted by 4.7.x/4.8.0 are discarded on load, and links whose account was removed are dropped instead of dead-ending the conversation for 24 hours. See [Conversation Guard](docs/how-it-works.md#conversation-guard).
+
 ## [4.8.0] - 2026-12-07
 
 ### Added

@@ -1,4 +1,4 @@
-import { afterEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -63,7 +63,8 @@ function makeRotator(accounts: any[]) {
 		},
 		rotateToNext: async () => {
 			calls.rotateToNext++;
-			return accounts[1] ?? null;
+			serve = Math.min(serve + 1, accounts.length - 1);
+			return accounts[serve] ?? null;
 		},
 		finishRequest: () => {
 			calls.finishRequest++;
@@ -75,6 +76,9 @@ function makeRotator(accounts: any[]) {
 		getRetryAfterMs: () => 0,
 		linkConversation: (fingerprint: string, account: string) => {
 			links[fingerprint] = account;
+		},
+		clearConversationLink: (fingerprint: string) => {
+			delete links[fingerprint];
 		},
 		getConversationLink: (fingerprint: string) => links[fingerprint] ?? null,
 		getFlagContext: () => ({
@@ -114,6 +118,15 @@ function listen(server: Server): Promise<number> {
 }
 
 describe("conversation guard in withRotation", () => {
+	const savedGuardMode = process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD;
+	beforeEach(() => {
+		// These cases assert the documented opt-in strict contract.
+		process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD = "strict";
+	});
+	afterEach(() => {
+		if (savedGuardMode === undefined) delete process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD;
+		else process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD = savedGuardMode;
+	});
 	const eps = ANTIGRAVITY_ENDPOINTS as unknown as string[];
 	const savedEndpoints = [...eps];
 	const servers: Server[] = [];
@@ -232,6 +245,91 @@ describe("conversation guard in withRotation", () => {
 	});
 });
 
+describe("conversation guard advisory and off modes", () => {
+	const savedGuardMode = process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD;
+	const eps = ANTIGRAVITY_ENDPOINTS as unknown as string[];
+	const savedEndpoints = [...eps];
+	const servers: Server[] = [];
+	beforeEach(() => {
+		delete process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD;
+	});
+	afterEach(async () => {
+		if (savedGuardMode === undefined) delete process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD;
+		else process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD = savedGuardMode;
+		eps.splice(0, eps.length, ...savedEndpoints);
+		await Promise.all(servers.splice(0).map((s) => new Promise<void>((r) => s.close(() => r()))));
+	});
+
+	const body: any = { project: "p", model: "gemini-4-neon-high", request: {} };
+	const run = (rotator: any, fingerprint: string | null, onSuccess = async () => "ok") =>
+		withRotation(rotator, "gemini-4-neon-high", {}, body, onSuccess, undefined, {
+			conversationFingerprint: fingerprint,
+		});
+
+	async function sequenceUpstream(statuses: number[], bodies: string[]): Promise<void> {
+		let hit = 0;
+		const server = createServer((req, res) => {
+			req.resume();
+			const index = Math.min(hit++, statuses.length - 1);
+			res.writeHead(statuses[index], { "Content-Type": "application/json" });
+			res.end(bodies[index]);
+		});
+		servers.push(server);
+		const port = await listen(server);
+		eps.splice(0, eps.length, `http://127.0.0.1:${port}`);
+	}
+
+	it("rotates on RESOURCE_EXHAUSTED instead of answering 409", async () => {
+		setAntigravityModelsForTest(["gemini-4-neon-high"]);
+		await sequenceUpstream([429, 200], [RESOURCE_EXHAUSTED_BODY, "{}"]);
+		const { rotator, calls, links, serveAccount } = makeRotator([
+			makeAccount("a@example.com"),
+			makeAccount("b@example.com"),
+		]);
+		serveAccount(0);
+
+		const outcome = await run(rotator, "fp-advisory-1");
+
+		assert.equal(outcome.ok, true, "advisory mode must keep serving after a quota 429");
+		assert.equal(calls.rotateToNext, 1);
+		assert.equal(links["fp-advisory-1"], undefined, "advisory mode does not pin on failure");
+	});
+
+	it("does not pin a successful turn, so ordinary rotation can move the conversation", async () => {
+		setAntigravityModelsForTest(["gemini-4-neon-high"]);
+		await sequenceUpstream([200, 200], ["{}", "{}"]);
+		const { rotator, links, serveAccount } = makeRotator([
+			makeAccount("a@example.com"),
+			makeAccount("b@example.com"),
+		]);
+
+		serveAccount(0);
+		const first = await run(rotator, "fp-advisory-2");
+		assert.equal(first.ok, true);
+		assert.equal(links["fp-advisory-2"], undefined);
+
+		serveAccount(1);
+		const second = await run(rotator, "fp-advisory-2");
+		assert.equal(second.ok, true, "the next rotation must not return 409");
+	});
+
+	it("ignores an existing link when the guard is off", async () => {
+		process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD = "off";
+		setAntigravityModelsForTest(["gemini-4-neon-high"]);
+		await sequenceUpstream([200], ["{}"]);
+		const { rotator, links, serveAccount } = makeRotator([
+			makeAccount("a@example.com"),
+			makeAccount("b@example.com"),
+		]);
+		links["fp-off"] = "a@example.com";
+		serveAccount(1);
+
+		const outcome = await run(rotator, "fp-off");
+
+		assert.equal(outcome.ok, true);
+	});
+});
+
 const OK_SSE_BODY = `data: ${JSON.stringify({
 	response: {
 		candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
@@ -252,6 +350,14 @@ const IDENTICAL_TOOLS = [
 ];
 
 describe("conversation guard across distinct sessions with identical opening turns", () => {
+	const savedGuardMode = process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD;
+	beforeEach(() => {
+		process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD = "strict";
+	});
+	afterEach(() => {
+		if (savedGuardMode === undefined) delete process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD;
+		else process.env.TUXEVIL_ROTATOR_CONVERSATION_GUARD = savedGuardMode;
+	});
 	const eps = ANTIGRAVITY_ENDPOINTS as unknown as string[];
 	const savedEndpoints = [...eps];
 	const servers: Server[] = [];

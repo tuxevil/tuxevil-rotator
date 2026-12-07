@@ -85,6 +85,19 @@ describe("conversation links on AccountRotator", () => {
     assert.equal(rotator.getConversationLink("fp-3"), "b@example.com");
   });
 
+  it("forgets a link whose account was removed", () => {
+    const rotator = newRotator();
+    rotator.linkConversation("fp-gone", "gone@example.com");
+    assert.equal(rotator.getConversationLink("fp-gone"), null);
+  });
+
+  it("clears a link explicitly", () => {
+    const rotator = newRotator();
+    rotator.linkConversation("fp-clear", "a@example.com");
+    rotator.clearConversationLink("fp-clear");
+    assert.equal(rotator.getConversationLink("fp-clear"), null);
+  });
+
   it("keeps a live link across a state save and a restart", async () => {
     const first = newRotator();
     first.linkConversation("fp-4", "b@example.com");

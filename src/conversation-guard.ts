@@ -1,6 +1,33 @@
 import { createHash } from "node:crypto";
+import { rotatorEnv } from "./env.js";
 
 export const COMPACT_SESSION_REQUIRED = "compact_session_required";
+
+/**
+ * Bumped whenever a release changes what a persisted conversation link means.
+ * Older links are discarded on load instead of blocking conversations that the
+ * previous release pinned on every successful turn.
+ */
+export const CONVERSATION_LINK_STATE_VERSION = 2;
+
+/**
+ * `advisory` (default) keeps conversations on one account when routing already
+ * does, but never fails a request: a normal rotation still serves the next
+ * turn. `strict` restores the opt-in 409 `compact_session_required` contract
+ * for clients that can compact. `off` disables link tracking entirely.
+ *
+ * Environment: `TUXEVIL_ROTATOR_CONVERSATION_GUARD=strict|off` (unset or any
+ * other value = advisory).
+ */
+export type ConversationGuardMode = "off" | "advisory" | "strict";
+
+export function conversationGuardMode(): ConversationGuardMode {
+  const raw = (rotatorEnv("CONVERSATION_GUARD") ?? "").trim().toLowerCase();
+  if (!raw) return "advisory";
+  if (["strict", "on", "true", "1", "enforce"].includes(raw)) return "strict";
+  if (["off", "0", "false", "no", "disabled"].includes(raw)) return "off";
+  return "advisory";
+}
 
 /**
  * Fingerprint of one conversation: the model, the tool set, the first
@@ -19,10 +46,10 @@ export const COMPACT_SESSION_REQUIRED = "compact_session_required";
  *
  * Tradeoff: when a client sends no explicit stable session identifier, two
  * independent sessions with identical model, tool set, and first four turns
- * intentionally fall back to the same content-based fingerprint, even if the
- * caller differs; once one session is linked to an account, the other may
- * receive `409 compact_session_required` until the link expires or the session
- * compacts.
+ * share the same content-based fingerprint, even if the caller differs. In
+ * strict mode, once one session is linked to an account, the other may
+ * receive `409 compact_session_required` until the link expires or the
+ * session compacts; advisory mode (the default) never fails the request.
  */
 export const CONVERSATION_FINGERPRINT_TURNS = 4;
 

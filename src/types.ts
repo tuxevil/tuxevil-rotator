@@ -782,6 +782,8 @@ export interface PersistedState {
   safety?: PersistedSafetyState;
   /** Conversation fingerprint -> account that served it; a different account must wait for compaction. */
   conversationLinks?: Record<string, { expiresAt: number; account: string }>;
+  /** Epoch of conversationLinks; links from older releases are discarded on load. */
+  conversationLinksVersion?: number;
   /** Models-page account switches keyed by getAccountIdentity; authoritative when present. */
   disabledProvidersByAccount?: Record<string, string[]>;
   accounts: Record<

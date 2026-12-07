@@ -1,5 +1,5 @@
 import { summarizeAutoAccess } from "./auto-access-shadow.js";
-import { pruneConversationLinks, CONVERSATION_LINK_TTL_MS, type ConversationLink } from "./conversation-guard.js";
+import { pruneConversationLinks, CONVERSATION_LINK_STATE_VERSION, CONVERSATION_LINK_TTL_MS, type ConversationLink } from "./conversation-guard.js";
 import { evaluateAutoModelAccess, requiresAntigravityAccessPolicy, type AutoAccountScope } from "./auto-model-access.js";
 import { primeOllamaContextWindows } from "./providers/ollama/context-window.js";
 import {
@@ -981,7 +981,12 @@ export class AccountRotator {
       this.projectModelBreakers = state.safety?.projectModelBreakers ?? {};
       this.modelBreakers = state.safety?.modelBreakers ?? {};
       this.provider429Events = state.safety?.provider429Events ?? [];
-      this.conversationLinks = pruneConversationLinks(state.conversationLinks ?? {}, Date.now());
+      // v4.7.x wrote a link on every successful turn, which made ordinary
+      // rotation answer 409. Link state from that epoch is discarded once.
+      this.conversationLinks =
+        (state.conversationLinksVersion ?? 1) >= CONVERSATION_LINK_STATE_VERSION
+          ? pruneConversationLinks(state.conversationLinks ?? {}, Date.now())
+          : {};
       this.rollDailySafetyIfNeeded(Date.now());
 
       const emailCounts = new Map<string, number>();
@@ -1228,6 +1233,7 @@ export class AccountRotator {
         modelBreakers: { ...this.modelBreakers },
         provider429Events: [...this.provider429Events],
       },
+      conversationLinksVersion: CONVERSATION_LINK_STATE_VERSION,
       conversationLinks: pruneConversationLinks(this.conversationLinks, Date.now()),
       disabledProvidersByAccount,
       accounts: {},
@@ -4293,11 +4299,31 @@ export class AccountRotator {
     this.scheduleStateSave();
   }
 
-  /** Returns the account email linked to a conversation, or null when unlinked or expired. */
+  /** Forgets a link that no longer matches the account serving the conversation. */
+  clearConversationLink(fingerprint: string): void {
+    if (this.conversationLinks[fingerprint]) {
+      delete this.conversationLinks[fingerprint];
+      this.scheduleStateSave();
+    }
+  }
+
+  /** Returns the account email linked to a conversation, or null when unlinked, expired, or gone. */
   getConversationLink(fingerprint: string): string | null {
     const link = this.conversationLinks[fingerprint];
     if (!link) return null;
     if (link.expiresAt <= Date.now()) {
+      delete this.conversationLinks[fingerprint];
+      return null;
+    }
+    // A removed or renamed account can never serve the conversation again;
+    // forgetting the link avoids a 24h dead end.
+    if (
+      !this.accounts.some(
+        (account) =>
+          account.config.email === link.account ||
+          getAccountIdentity(account.config) === link.account,
+      )
+    ) {
       delete this.conversationLinks[fingerprint];
       return null;
     }
