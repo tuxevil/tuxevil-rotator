@@ -34,6 +34,7 @@ import {
   resolveDisplayModelKey,
 } from "./types.js";
 import { dynamicCatalog } from "./providers/google-antigravity/dynamic-catalog.js";
+import { reconcileQuotaRowReset } from "./quota-reset.js";
 import { isDeprecatedAntigravityModel } from "./providers/google-antigravity/deprecated-models.js";
 import {
   reportFlagEvent,
@@ -45,10 +46,20 @@ import {
   applyConfigDefaults,
   saveAccountsConfig,
   removeAccountFromConfig,
+  removeProviderFromAccountConfig,
   mergeCredentials,
   normalizeAccountConfig,
 } from "./account-store.js";
+import { getQuotaItemProviderId } from "./providers/credential-helpers.js";
 import { isHostedOAuthConfigured } from "./providers/google-antigravity/oauth.js";
+import {
+  AGY_QUOTA_POOL_CLAUDE,
+  AGY_QUOTA_POOL_GEMINI,
+  agyModelCatalog,
+  resolveAgyQuotaPool,
+} from "./providers/antigravity-agy/catalog.js";
+import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
+import { getAgyAccountVault } from "./providers/antigravity-agy/vault.js";
 import { buildAccountAuthWarning } from "./providers/google-antigravity/aicode-eligibility.js";
 import {
   GOOGLE_KICKSTART_ENV,
@@ -300,7 +311,13 @@ export class AccountRotator {
   private quotaPollingStopped = false;
   private quotaPolls = new WeakMap<AccountRuntime, Promise<boolean>>();
   private quotaRepollRequested = new WeakSet<AccountRuntime>();
+  private quotaRepollIncludeAgy = new WeakSet<AccountRuntime>();
+  private quotaRepollForceCooldownSync = new WeakSet<AccountRuntime>();
+  private quotaRepollFullAgy = new WeakSet<AccountRuntime>();
+  private quotaRepollForceRefresh = new WeakSet<AccountRuntime>();
   private quotaPollCycle: Promise<void> | null = null;
+  private lastServeQuotaRefreshAt = new WeakMap<AccountRuntime, number>();
+  private static readonly SERVE_QUOTA_REFRESH_DEBOUNCE_MS = 60_000;
   private inFlightRefreshes = new WeakMap<AccountRuntime, Map<string, Promise<void>>>();
   private requestCursorIndex = -1;
   private requestWaiters: AccountRequestWaiter[] = [];
@@ -327,6 +344,7 @@ export class AccountRotator {
   private requestLog: StatusResponse["requestLog"] = [];
   private ollamaModels = new Set<string>();
   private codexModels = new Set<string>(getCodexModels().map((model) => model.id));
+  private agyModels = new Set<string>();
   private readonly usagePredictor = new UsagePredictor();
   private lastOllamaCatalogFetch = 0;
   private lastCodexCatalogFetch = 0;
@@ -457,6 +475,137 @@ export class AccountRotator {
 
   getCodexModels(): string[] {
     return [...this.codexModels];
+  }
+
+  setAgyModels(models: string[]): void {
+    this.agyModels = new Set(models.map((m) => m.trim()).filter(Boolean));
+    this.requestWaiterDrain();
+  }
+
+  getAgyModels(): string[] {
+    return [...this.agyModels];
+  }
+
+  private isAgyAccountEligible(account: AccountRuntime): boolean {
+    return (
+      !account.disabled &&
+      !account.flagged &&
+      hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID) &&
+      !account.invalidProviders?.[ANTIGRAVITY_AGY_PROVIDER_ID] &&
+      !this.isProviderOffForAccount(account, ANTIGRAVITY_AGY_PROVIDER_ID)
+    );
+  }
+
+  /**
+   * Under quota-aware policies (`sticky-quota` / `sequential-quota`), only one
+   * account per AGY pool receives traffic until exhausted. Scoping bulk AGY
+   * quota polls to those active serving accounts avoids spawning idle
+   * `language_server` workers for dormant accounts.
+   */
+  private getActiveAgyPollTargets(now = Date.now()): Set<AccountRuntime> | null {
+    if (!this.isQuotaAwarePolicy()) return null;
+
+    const targets = new Set<AccountRuntime>();
+    for (const poolKey of [AGY_QUOTA_POOL_GEMINI, AGY_QUOTA_POOL_CLAUDE]) {
+      const mState = this.modelState.get(poolKey);
+      const active =
+        mState !== undefined ? this.accounts[mState.activeAccountIndex] : undefined;
+      if (
+        active &&
+        this.isAgyAccountEligible(active) &&
+        this.getModelQuota(active, poolKey) !== 0
+      ) {
+        targets.add(active);
+        continue;
+      }
+
+      const next = this.pickBestModelAccount(poolKey, now);
+      if (next && this.isAgyAccountEligible(next)) {
+        targets.add(next);
+        continue;
+      }
+
+      // If all candidates are spent, re-poll any exhausted AGY account whose
+      // reset window has already elapsed so it can recover.
+      for (const acc of this.accounts) {
+        if (!this.isAgyAccountEligible(acc)) continue;
+        const row = this.findAccountQuotaRow(acc, poolKey);
+        if (row && row.percentRemaining === 0 && row.resetTime) {
+          const resetAt = new Date(row.resetTime).getTime();
+          if (Number.isFinite(resetAt) && resetAt <= now) {
+            targets.add(acc);
+          }
+        }
+      }
+    }
+
+    for (const acc of this.accounts) {
+      if (acc.inFlightRequests > 0 && this.isAgyAccountEligible(acc)) {
+        targets.add(acc);
+      }
+    }
+
+    if (targets.size === 0 && agyModelCatalog.getModelIds().length === 0) {
+      const first = this.accounts.find((acc) => this.isAgyAccountEligible(acc));
+      if (first) targets.add(first);
+    }
+
+    return targets;
+  }
+
+  private hasEligibleProviderOtherThan(
+    account: AccountRuntime,
+    excludedProviderId: string,
+  ): boolean {
+    const providerIds = new Set<string>(
+      (account.config.credentials ?? []).map((c) => c.provider),
+    );
+    if (providerIds.size === 0) providerIds.add(primaryProviderId(account.config));
+    for (const pid of providerIds) {
+      if (pid === excludedProviderId) continue;
+      if (account.invalidProviders?.[pid]) continue;
+      if (this.isProviderOffForAccount(account, pid)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  async primeAgyCatalog(): Promise<void> {
+    const eligible = this.accounts.filter((candidate) =>
+      this.isAgyAccountEligible(candidate),
+    );
+    if (eligible.length === 0) return;
+    const targets = this.getActiveAgyPollTargets(Date.now());
+    const ordered = [...(targets ? [...targets] : []), ...eligible].filter(
+      (account, index, arr) => arr.indexOf(account) === index,
+    );
+    const previous = JSON.stringify([...this.agyModels]);
+    for (const target of ordered.slice(0, 3)) {
+      try {
+        await getProviderAdapter("antigravity-agy").fetchQuota(target, {
+          log: (message) => this.log(message),
+          markFlagged: () => {},
+          reportQuotaPollFlag: () => {},
+          markProviderInvalid: (acc, providerId, reason) =>
+            this.markProviderInvalid(acc, providerId, reason),
+          setProviderCooldown: (acc, providerId, durationMs) =>
+            this.setProviderCooldown(acc, providerId, durationMs),
+        });
+        const ids = agyModelCatalog.getModelIds();
+        if (ids.length > 0) {
+          this.setAgyModels(ids);
+          if (JSON.stringify(ids) !== previous) {
+            this.scheduleStateSave();
+          }
+          return;
+        }
+      } catch (err) {
+        this.log(
+          `${target.config.email}: antigravity-agy catalog prime skipped: ${err instanceof Error ? err.message : String(err)}`,
+          "warn",
+        );
+      }
+    }
   }
 
   primeCodexCatalog(): Promise<void> {
@@ -781,6 +930,20 @@ export class AccountRotator {
           credentialGenerationFingerprint: getCredentialGenerationFingerprint(account, DEFAULT_PROVIDER),
         })),
       );
+      if (
+        Array.isArray(state.agyModelCatalog) &&
+        state.agyModelCatalog.length > 0 &&
+        this.accounts.some(
+          (account) =>
+            !account.disabled &&
+            !account.flagged &&
+            !account.invalidProviders?.[ANTIGRAVITY_AGY_PROVIDER_ID] &&
+            hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID),
+        )
+      ) {
+        agyModelCatalog.updateModels(state.agyModelCatalog);
+        this.setAgyModels(agyModelCatalog.getModelIds());
+      }
       // Load per-model account assignments
       if (state.modelAccounts) {
         for (const [model, idx] of Object.entries(state.modelAccounts)) {
@@ -847,9 +1010,34 @@ export class AccountRotator {
             const sanction = saved.antigravitySanction;
             account.antigravitySanction = sanction;
             account.lastError = sanction ? antigravityQuarantineReason(sanction.operation) : saved.flagReason ?? null;
+            if (typeof saved.flaggedAt === "number" && Number.isFinite(saved.flaggedAt) && saved.flaggedAt > 0) {
+              account.flaggedAt = saved.flaggedAt;
+            }
+          } else {
+            delete account.flaggedAt;
           }
           account.allowFreshWindowStartsOverride =
             saved.allowFreshWindowStartsOverride ?? false;
+          if (Array.isArray(saved.quota) && saved.quota.length > 0) {
+            account.quota = saved.quota
+              .filter(
+                (q) =>
+                  q &&
+                  typeof q.modelKey === "string" &&
+                  (!q.providerId || hasCredential(account.config, q.providerId)),
+              )
+              .map((q) => ({
+                ...q,
+                ...(q.windows ? { windows: q.windows.map((w) => ({ ...w })) } : {}),
+              }));
+          }
+          if (
+            typeof saved.lastQuotaPoll === "number" &&
+            Number.isFinite(saved.lastQuotaPoll) &&
+            saved.lastQuotaPoll > 0
+          ) {
+            account.lastQuotaPoll = saved.lastQuotaPoll;
+          }
         }
         // A legacy email switch cannot identify one of several project/workspace
         // accounts. New state is authoritative so changed identities do not
@@ -876,6 +1064,7 @@ export class AccountRotator {
             account.cooldownsByModel[model] = now + maxCooldown;
           }
         }
+        this.reconcileExpiredQuotaWindows(account, now);
       }
       this.log("Loaded persisted state");
       if (prunedDeprecatedModels) {
@@ -1008,6 +1197,22 @@ export class AccountRotator {
               getCredentialGenerationFingerprint(account, DEFAULT_PROVIDER),
           })),
       ),
+      ...(this.agyModels.size > 0
+        ? {
+            agyModelCatalog: [...this.agyModels].map((id) => {
+              const entry = agyModelCatalog.getModel(id);
+              return (
+                entry ?? {
+                  id,
+                  modelEnum: id,
+                  displayName: id,
+                  quotaPool: resolveAgyQuotaPool(id),
+                  contextWindow: null,
+                }
+              );
+            }),
+          }
+        : {}),
       modelAccounts,
       modelRequestCounts,
       modelStickyAccounts,
@@ -1037,9 +1242,19 @@ export class AccountRotator {
         quotaExhaustedAt: account.quotaExhaustedAt,
         disabled: account.disabled,
         flagged: account.flagged,
+        ...(account.flagged && account.flaggedAt ? { flaggedAt: account.flaggedAt } : {}),
         flagReason: account.flagged ? account.lastError : null,
         antigravitySanction: account.flagged ? account.antigravitySanction : undefined,
         allowFreshWindowStartsOverride: account.allowFreshWindowStartsOverride,
+        ...(account.quota.length > 0
+          ? {
+              quota: account.quota.map((q) => ({
+                ...q,
+                ...(q.windows ? { windows: q.windows.map((w) => ({ ...w })) } : {}),
+              })),
+            }
+          : {}),
+        ...(account.lastQuotaPoll > 0 ? { lastQuotaPoll: account.lastQuotaPoll } : {}),
       };
     }
     try {
@@ -1232,7 +1447,31 @@ export class AccountRotator {
     account.lastPollByProvider = {};
   }
 
-  pollAccountQuota(account: AccountRuntime): Promise<boolean> {
+  pollAccountQuota(
+    account: AccountRuntime,
+    options?: {
+      skipAgy?: boolean;
+      forceCooldownSync?: boolean;
+      agyRefreshMode?: "full" | "quota-only";
+      forceRefresh?: boolean;
+    },
+  ): Promise<boolean> {
+    const allowAgy = options?.skipAgy !== true;
+    const forceCooldownSync = options?.forceCooldownSync === true;
+    const agyRefreshMode: "full" | "quota-only" = options?.agyRefreshMode ?? "full";
+    const forceRefresh = options?.forceRefresh === true;
+    if (allowAgy) {
+      this.quotaRepollIncludeAgy.add(account);
+      if (agyRefreshMode === "full") {
+        this.quotaRepollFullAgy.add(account);
+      }
+    }
+    if (forceCooldownSync) {
+      this.quotaRepollForceCooldownSync.add(account);
+    }
+    if (forceRefresh) {
+      this.quotaRepollForceRefresh.add(account);
+    }
     const inFlight = this.quotaPolls.get(account);
     if (inFlight) {
       this.quotaRepollRequested.add(account);
@@ -1241,22 +1480,58 @@ export class AccountRotator {
 
     const run = (async (): Promise<boolean> => {
       let quotaPublished = false;
+      let nextAllowAgy = allowAgy;
+      let nextForceSync = forceCooldownSync;
+      let nextAgyMode: "full" | "quota-only" = agyRefreshMode;
+      let nextForceRefresh = forceRefresh;
       do {
         this.quotaRepollRequested.delete(account);
+        if (this.quotaRepollIncludeAgy.delete(account)) {
+          nextAllowAgy = true;
+        }
+        if (this.quotaRepollForceCooldownSync.delete(account)) {
+          nextForceSync = true;
+        }
+        if (this.quotaRepollFullAgy.delete(account)) {
+          nextAgyMode = "full";
+        }
+        if (this.quotaRepollForceRefresh.delete(account)) {
+          nextForceRefresh = true;
+        }
         quotaPublished =
-          (await this.pollAccountQuotaOnce(account)) || quotaPublished;
+          (await this.pollAccountQuotaOnce(
+            account,
+            nextAllowAgy,
+            nextForceSync,
+            nextAgyMode,
+            nextForceRefresh,
+          )) || quotaPublished;
+        nextAllowAgy = false;
+        nextForceSync = false;
+        nextAgyMode = "quota-only";
+        nextForceRefresh = false;
       } while (this.quotaRepollRequested.has(account));
       return quotaPublished;
     })();
 
     const tracked = run.finally(() => {
       this.quotaPolls.delete(account);
+      this.quotaRepollIncludeAgy.delete(account);
+      this.quotaRepollForceCooldownSync.delete(account);
+      this.quotaRepollFullAgy.delete(account);
+      this.quotaRepollForceRefresh.delete(account);
     });
     this.quotaPolls.set(account, tracked);
     return tracked;
   }
 
-  private async pollAccountQuotaOnce(account: AccountRuntime): Promise<boolean> {
+  private async pollAccountQuotaOnce(
+    account: AccountRuntime,
+    allowAgy = true,
+    forceCooldownSync = false,
+    agyRefreshMode: "full" | "quota-only" = "full",
+    forceRefresh = false,
+  ): Promise<boolean> {
     if (account.disabled || account.flagged) return false;
     let quotaPublished = false;
     const snapshotRevision = dynamicCatalog.snapshotRevision;
@@ -1282,6 +1557,7 @@ export class AccountRotator {
       );
       if (providerIds.size === 0) providerIds.add(primaryProviderId(account.config));
       for (const pid of providerIds) {
+        if (!allowAgy && pid === ANTIGRAVITY_AGY_PROVIDER_ID) continue;
         if (account.disabled || account.flagged) break;
         if (account.invalidProviders?.[pid]) continue;
         if (this.isProviderOffForAccount(account, pid)) continue;
@@ -1289,18 +1565,45 @@ export class AccountRotator {
           ...quotaCtx,
           reportQuotaPollFlag: (acc, statusCode, errorText) =>
             this.reportQuotaPollFlag(acc, statusCode, errorText, "quota-poll", pid),
+          refreshMode: pid === ANTIGRAVITY_AGY_PROVIDER_ID ? agyRefreshMode : undefined,
+          forceRefresh: pid === ANTIGRAVITY_AGY_PROVIDER_ID ? forceRefresh : undefined,
         };
         try {
           await this.ensureValidTokenForProvider(account, pid);
           if (account.disabled || account.flagged) break;
+          const prevLastQuotaPoll = account.lastQuotaPoll;
+          const prevQuotaJson = JSON.stringify(account.quota);
+          const prevTier = account.config.tier;
           await getProviderAdapter(pid).fetchQuota(account, providerQuotaCtx);
           if (account.flagged) break;
           if (pid === DEFAULT_PROVIDER) {
             this.migratePersistedQuotaStateKeys();
           }
-          quotaPublished = true;
-        } catch {
+          if (pid === ANTIGRAVITY_AGY_PROVIDER_ID) {
+            const ids = agyModelCatalog.getModelIds();
+            if (ids.length > 0) {
+              const changed =
+                ids.length !== this.agyModels.size ||
+                ids.some((id) => !this.agyModels.has(id));
+              this.setAgyModels(ids);
+              if (changed) this.scheduleStateSave();
+            }
+          }
+          const providerUpdatedQuota =
+            account.lastQuotaPoll !== prevLastQuotaPoll ||
+            JSON.stringify(account.quota) !== prevQuotaJson ||
+            account.config.tier !== prevTier;
+          if (providerUpdatedQuota) {
+            quotaPublished = true;
+          }
+        } catch (err) {
           // One invalid provider credential must not suppress sibling pools.
+          if (pid === ANTIGRAVITY_AGY_PROVIDER_ID) {
+            this.log(
+              `${account.config.email}: ${pid} quota poll failed: ${err instanceof Error ? err.message : String(err)}`,
+              "warn",
+            );
+          }
         }
       }
     } catch {
@@ -1308,12 +1611,37 @@ export class AccountRotator {
     }
 
     let cooldownChanged = false;
-    if (account.lastPollByProvider?.[DEFAULT_PROVIDER] !== undefined) {
+    if (
+      account.lastPollByProvider?.[DEFAULT_PROVIDER] !== undefined ||
+      account.lastPollByProvider?.[ANTIGRAVITY_AGY_PROVIDER_ID] !== undefined ||
+      forceCooldownSync
+    ) {
       const now = Date.now();
       for (const quota of account.quota) {
+        const supportsQuotaSync =
+          quota.providerId === DEFAULT_PROVIDER ||
+          quota.providerId === ANTIGRAVITY_AGY_PROVIDER_ID ||
+          quota.providerId === "ollama" ||
+          quota.providerId === "openai-codex" ||
+          quota.providerId === undefined;
+        if (!supportsQuotaSync) continue;
+
+        if (quota.percentRemaining > 0) {
+          const existingCooldown = account.cooldownsByModel[quota.modelKey];
+          if (
+            existingCooldown !== undefined &&
+            existingCooldown > now &&
+            (forceCooldownSync || now - account.quotaExhaustedAt >= 60_000)
+          ) {
+            delete account.cooldownsByModel[quota.modelKey];
+            cooldownChanged = true;
+          }
+          continue;
+        }
+
         if (
-          quota.providerId !== DEFAULT_PROVIDER ||
-          quota.percentRemaining !== 0 ||
+          (quota.providerId !== DEFAULT_PROVIDER &&
+            quota.providerId !== ANTIGRAVITY_AGY_PROVIDER_ID) ||
           !quota.resetTime
         ) {
           continue;
@@ -1334,7 +1662,11 @@ export class AccountRotator {
     if (!cooldownChanged && JSON.stringify(account.cooldownsByModel) !== cooldownsBefore) {
       cooldownChanged = true;
     }
-    if (cooldownChanged || snapshotRevision !== dynamicCatalog.snapshotRevision) {
+    if (
+      quotaPublished ||
+      cooldownChanged ||
+      snapshotRevision !== dynamicCatalog.snapshotRevision
+    ) {
       this.scheduleStateSave();
     }
     if (cooldownChanged) this.requestWaiterDrain();
@@ -1359,17 +1691,30 @@ export class AccountRotator {
     void this.refreshOpenCodeZenCatalogOnce().catch(() => {});
 
     const available = this.accounts.filter((a) => !a.disabled && !a.flagged);
+    const agyTargets = this.getActiveAgyPollTargets(Date.now());
     this.reconcileDynamicCatalog();
     let quotaPublished = false;
+    let polledCount = 0;
     for (let i = 0; i < available.length; i++) {
       if (scheduled && this.quotaPollingStopped) break;
-      if (scheduled && i > 0) {
+      const account = available[i];
+      const skipAgy =
+        agyTargets !== null &&
+        hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID) &&
+        !agyTargets.has(account);
+      if (
+        skipAgy &&
+        !this.hasEligibleProviderOtherThan(account, ANTIGRAVITY_AGY_PROVIDER_ID)
+      ) {
+        continue;
+      }
+      if (scheduled && polledCount > 0) {
         const spacingMs = 250 + Math.floor(Math.random() * 1000);
         await new Promise((resolve) => setTimeout(resolve, spacingMs));
         if (this.quotaPollingStopped) break;
       }
-      const account = available[i];
-      if (await this.pollAccountQuota(account)) {
+      polledCount++;
+      if (await this.pollAccountQuota(account, { skipAgy })) {
         quotaPublished = true;
       }
 
@@ -1514,6 +1859,7 @@ export class AccountRotator {
 
   // Get quota % for a specific model on an account. Returns -1 if no data.
   private getModelQuota(account: AccountRuntime, modelKey: string): number {
+    this.reconcileExpiredQuotaWindows(account, Date.now());
     const quotaKey = this.resolveQuotaLookupKey(account, modelKey);
     const q = this.findAccountQuotaRow(account, quotaKey);
     if (!q && quotaKey === "monthly") {
@@ -1728,6 +2074,17 @@ export class AccountRotator {
       ) {
         // Never spill onto a second account while the shared one only waits briefly.
         return this.isAvailableForModel(shared, modelKey, now, autoScope) ? shared : null;
+      }
+    } else if (policy === "sticky-quota") {
+      const state = this.modelState.get(modelKey);
+      const pinned =
+        state !== undefined
+          ? this.accounts[state.activeAccountIndex]
+          : undefined;
+      if (this.isShortStickyCooldownAccount(pinned, modelKey, now, autoScope)) {
+        // Keep per-provider sticky pools on their active account during brief
+        // cooldowns instead of churning conversations onto a backup account.
+        return null;
       }
     }
 
@@ -2811,6 +3168,45 @@ export class AccountRotator {
     );
   }
 
+  private isShortStickyCooldownAccount(
+    account: AccountRuntime | undefined,
+    modelKey: string,
+    now: number,
+    autoScope?: AutoAccountScope,
+  ): boolean {
+    if (!account) return false;
+    const policy = this.config.routingPolicy || "timer-first";
+    const rejection = this.getRoutingRejectionForModel(
+      account,
+      modelKey,
+      now,
+      policy,
+      false,
+      autoScope,
+    );
+    if (rejection?.reason !== "cooldown") return false;
+    // getRoutingRejectionForModel checks cooldowns before breakers/quota-zero, so
+    // still rotate when quota hit zero or a non-cooldown hard stop is active.
+    if (
+      this.isDailySafetyStopped(account, now) ||
+      this.getModelQuota(account, modelKey) === 0 ||
+      !this.isFreshWindowAllowed(account, modelKey) ||
+      this.getUnavailableReasonForModel(account, modelKey, now, true) !== null
+    ) {
+      return false;
+    }
+    const providerId = getProviderIdForPoolKey(modelKey);
+    const cooldown = Math.max(
+      account.cooldownsByModel["__default__"] ?? 0,
+      this.getAccountModelCooldown(account, modelKey),
+      account.providerCooldowns?.[providerId] ?? 0,
+    );
+    return (
+      cooldown > now &&
+      cooldown - now <= AccountRotator.SHARED_ACCOUNT_SHORT_COOLDOWN_MS
+    );
+  }
+
   /** True once the shared account cannot serve this pool until a reset. */
   private isSharedAccountSpent(account: AccountRuntime | undefined, modelKey: string, now: number): boolean {
     if (!account || account.disabled || account.flagged || account.invalidProviders?.[DEFAULT_PROVIDER]) return true;
@@ -3029,6 +3425,7 @@ export class AccountRotator {
       }
       try {
         await this.ensureValidTokenForModel(current, modelKey);
+        this.scheduleServeQuotaRefresh(current, { force: current.lastQuotaPoll === 0 });
         return current;
       } catch (err) {
         if (modelKey && state) {
@@ -3228,6 +3625,7 @@ export class AccountRotator {
     if (forRequest) {
       this.startRequest(account, modelKey, getProviderIdForPoolKey(modelKey));
     }
+    const previousActiveIndex = this.modelState.get(modelKey)?.activeAccountIndex;
     const newIdx = this.accounts.indexOf(account);
     if (forRequest && this.isSharedStickyPool(modelKey) && newIdx !== this.defaultIndex) {
       // The shared account can no longer serve: the replacement takes over all models.
@@ -3251,6 +3649,14 @@ export class AccountRotator {
     try {
       await this.saveState();
       await this.ensureValidTokenForModel(account, modelKey);
+      if (forRequest) {
+        const switchedOrCold = previousActiveIndex !== newIdx || account.lastQuotaPoll === 0;
+        this.scheduleServeQuotaRefresh(account, {
+          force: switchedOrCold,
+          mode: switchedOrCold ? "full" : "quota-only",
+          forceRefresh: true,
+        });
+      }
       return account;
     } catch (err) {
       if (forRequest) {
@@ -3292,6 +3698,9 @@ export class AccountRotator {
       try {
         await this.saveState();
         await this.ensureValidToken(best);
+        if (forRequest) {
+          this.scheduleServeQuotaRefresh(best, { force: best.lastQuotaPoll === 0 });
+        }
         return best;
       } catch (err) {
         if (forRequest) {
@@ -3385,6 +3794,7 @@ export class AccountRotator {
       state.requestsOnActiveAccount >= this.config.requestsPerRotation;
 
     this.scheduleStateSave();
+    this.scheduleServeQuotaRefresh(account);
     if (shouldRotate) {
       this.log(
         `${account.config.label || account.config.email} [${modelKey}]: hit rotation threshold (${state.requestsOnActiveAccount}/${this.config.requestsPerRotation})`,
@@ -3900,11 +4310,11 @@ export class AccountRotator {
     model: string | undefined,
     cooldownMs: number,
     errorText?: string,
-    options?: { zeroQuotaDisplay?: boolean },
+    options?: { zeroQuotaDisplay?: boolean; providerId?: string },
   ): void {
     const now = Date.now();
     const modelKey = model
-      ? this.resolveAccountPoolKey(account, model)
+      ? this.resolveAccountPoolKey(account, model, options?.providerId)
       : "__default__";
     if (model && (this.isCodexPoolKey(modelKey) || isCodexRequestModel(model))) {
       this.setProviderCooldown(account, "openai-codex", cooldownMs);
@@ -3920,23 +4330,42 @@ export class AccountRotator {
     // Keep the dashboard aligned with provider truth. The quota endpoint can
     // report an untouched 100% pool while generation has already exhausted it.
     if (modelKey !== "__default__" && cooldownMs > 0 && zeroQuotaDisplay) {
-      const quota = account.quota.find(
+      const quotaProviders = new Set<string | undefined>([
+        DEFAULT_PROVIDER,
+        ANTIGRAVITY_AGY_PROVIDER_ID,
+        "ollama",
+        "openai-codex",
+        undefined,
+      ]);
+      const resetIso = new Date(now + cooldownMs).toISOString();
+      const timerType = modelKey === "monthly"
+        ? "monthly"
+        : cooldownMs < 6 * 60 * 60 * 1000
+          ? "5h"
+          : "7d";
+      let quota = account.quota.find(
         (candidate) =>
           candidate.modelKey === modelKey &&
-          (candidate.providerId === DEFAULT_PROVIDER ||
-            candidate.providerId === "ollama" ||
-            candidate.providerId === "openai-codex" ||
-            candidate.providerId === undefined),
+          quotaProviders.has(candidate.providerId),
       );
+      if (!quota) {
+        const inferredProvider = getProviderIdForPoolKey(modelKey);
+        if (quotaProviders.has(inferredProvider)) {
+          quota = {
+            modelKey,
+            displayName: this.formatExhaustedQuotaDisplayName(modelKey),
+            providerId: inferredProvider,
+            percentRemaining: 0,
+            resetTime: resetIso,
+            timerType,
+          };
+          account.quota.push(quota);
+        }
+      }
       if (quota) {
-        const resetIso = new Date(now + cooldownMs).toISOString();
         quota.percentRemaining = 0;
         quota.resetTime = resetIso;
-        quota.timerType = quota.modelKey === "monthly"
-          ? "monthly"
-          : cooldownMs < 6 * 60 * 60 * 1000
-            ? "5h"
-            : "7d";
+        quota.timerType = timerType;
         if (quota.windows?.length) {
           const targetWin = quota.windows.find(
             (w) =>
@@ -3948,8 +4377,21 @@ export class AccountRotator {
             targetWin.resetTime = resetIso;
             targetWin.active = true;
           }
+          const earliest = quota.windows
+            .filter((w) => w.active && Boolean(w.resetTime))
+            .map((w) => w.resetTime as string)
+            .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+          if (earliest) {
+            quota.resetTime = earliest;
+          }
         }
       }
+    } else if (!zeroQuotaDisplay) {
+      this.scheduleServeQuotaRefresh(account, {
+        force: true,
+        mode: "quota-only",
+        forceRefresh: true,
+      });
     }
 
     const errorDetail = errorText ? ` | ${errorText}` : "";
@@ -3965,9 +4407,10 @@ export class AccountRotator {
     model: string | undefined,
     cooldownMs: number,
     providerResourceExhausted = false,
+    providerId?: string,
   ): void {
     const now = Date.now();
-    const poolKey = model ? this.resolveAccountPoolKey(account, model) : null;
+    const poolKey = model ? this.resolveAccountPoolKey(account, model, providerId) : null;
     if (model && (isCodexRequestModel(model) || (poolKey && this.isCodexPoolKey(poolKey)))) {
       this.setProviderCooldown(account, "openai-codex", cooldownMs);
       return;
@@ -3986,7 +4429,7 @@ export class AccountRotator {
       return;
     }
     const modelKey = model
-      ? this.resolveAccountPoolKey(account, model)
+      ? this.resolveAccountPoolKey(account, model, providerId)
       : "__default__";
     const windowMs =
       this.config.projectCircuitBreakerWindowMs ?? 10 * 60 * 1000;
@@ -4095,6 +4538,7 @@ export class AccountRotator {
     }
     account.disabled = false;
     account.flagged = false;
+    delete account.flaggedAt;
     account.consecutiveErrors = 0;
     account.lastError = null;
     account.cooldownsByModel = {};
@@ -4122,7 +4566,9 @@ export class AccountRotator {
   ): Promise<boolean> {
     const account = this.accounts.find((a) => a.config.email === email);
     if (!account) return false;
+    const wasFlagged = account.flagged;
     account.flagged = true;
+    if (!wasFlagged || !account.flaggedAt) account.flaggedAt = Date.now();
     if (!account.antigravitySanction && !account.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX)) {
       account.lastError = reason;
     }
@@ -4136,6 +4582,7 @@ export class AccountRotator {
   async quarantineAccountAfterForbidden(account: AccountRuntime, sanction: AntigravitySanction): Promise<void> {
     if (account.antigravitySanction) return;
     account.flagged = true;
+    if (!account.flaggedAt) account.flaggedAt = Date.now();
     account.antigravitySanction = sanction;
     account.lastError = antigravityQuarantineReason(sanction.operation);
     this.reconcileDynamicCatalog();
@@ -4150,6 +4597,7 @@ export class AccountRotator {
     if (!account) return false;
     account.disabled = false;
     account.flagged = false;
+    delete account.flaggedAt;
     account.consecutiveErrors = 0;
     account.lastError = null;
     delete account.antigravitySanction;
@@ -4158,6 +4606,46 @@ export class AccountRotator {
     this.log(`${email}: restored by operator`, "warn");
     this.requestWaiterDrain();
     return true;
+  }
+
+  async refreshAccountQuota(email: string): Promise<{
+    ok: boolean;
+    email: string;
+    quota?: ModelQuota[];
+    error?: string;
+  }> {
+    const account = this.accounts.find((a) => a.config.email === email);
+    if (!account) {
+      return { ok: false, email, error: "Account not found" };
+    }
+    if (account.flagged) {
+      return { ok: false, email: account.config.email, error: "Account is quarantined" };
+    }
+    if (account.disabled) {
+      return { ok: false, email: account.config.email, error: "Account is disabled" };
+    }
+    const refreshed = await this.pollAccountQuota(account, {
+      skipAgy: false,
+      forceCooldownSync: true,
+      agyRefreshMode: "full",
+      forceRefresh: true,
+    });
+    this.reconcileExpiredQuotaWindows(account, Date.now());
+    await this.saveState();
+    this.requestWaiterDrain();
+    if (!refreshed) {
+      return {
+        ok: false,
+        email: account.config.email,
+        quota: account.quota,
+        error: "Could not refresh quota from provider",
+      };
+    }
+    return {
+      ok: true,
+      email: account.config.email,
+      quota: account.quota,
+    };
   }
 
   async updateAccountMetadata(
@@ -4314,13 +4802,14 @@ export class AccountRotator {
     return plan;
   }
 
-  /** Re-read the Ollama, Codex and OpenCode Zen model lists now instead of on the next poll. */
+  /** Re-read the Ollama, Codex, OpenCode Zen and Antigravity AGY model lists now instead of on the next poll. */
   async refreshModelCatalogs(): Promise<void> {
     this.lastOllamaCatalogFetch = 0;
     await Promise.all([
       this.refreshOllamaCatalogOnce(),
       this.primeCodexCatalog(),
       this.primeOpenCodeZenCatalog(),
+      this.primeAgyCatalog(),
     ]);
   }
 
@@ -4428,6 +4917,28 @@ export class AccountRotator {
         : `Token refresh error: ${msg}`;
       this.markProviderInvalid(account, adapter.id, reason);
       throw msg === reason ? err : new Error(reason, { cause: err });
+    }
+  }
+
+  async ensureProviderSession(
+    account: AccountRuntime,
+    providerId: string,
+    signal?: AbortSignal,
+    options?: { force?: boolean },
+  ): Promise<void> {
+    if (account.disabled || account.flagged) return;
+    if (this.quotaPollingStopped && !options?.force) return;
+    const adapter = getProviderAdapter(providerId);
+    if (!adapter.prepareSession) return;
+    try {
+      await adapter.prepareSession(account, {
+        signal,
+        log: (message) => this.log(message),
+        quarantineAccountAfterForbidden: (acc, sanction) =>
+          this.quarantineAccountAfterForbidden(acc, sanction),
+      });
+    } catch {
+      // Non-fatal: generation proceeds unless the session check itself flagged the account.
     }
   }
 
@@ -4641,6 +5152,7 @@ export class AccountRotator {
     reason: string,
     options: { triggerProtectivePause?: boolean } = {},
   ): void {
+    if (!account.flagged || !account.flaggedAt) account.flaggedAt = Date.now();
     account.flagged = true;
     account.lastError = reason;
     account.inFlightRequests = 0;
@@ -4790,6 +5302,7 @@ export class AccountRotator {
     const context = {
       ollamaModels: this.ollamaModels,
       codexModels: this.codexModels,
+      agyModels: this.agyModels,
     };
     const adapter = provider
       ? getProviderAdapter(provider)
@@ -4877,37 +5390,111 @@ export class AccountRotator {
   }
 
   /** Resolve upstream models and already-published quota keys to one account pool. */
-  private resolveAccountPoolKey(account: AccountRuntime, key: string): string {
-    const kickstartPool = QUOTA_POOL_FOR_KICKSTART_MODEL[key];
-    if (kickstartPool) return this.resolvePoolKey(account, kickstartPool);
-    const accountId = getAccountIdentity(account);
-    const accountPool = dynamicCatalog.resolveQuotaPoolForAccount(accountId, key);
-    if (
-      accountPool &&
-      (account.quota.length === 0 ||
-        account.quota.some((quota) => quota.modelKey === accountPool) ||
-        getProviderIdForPoolKey(accountPool) !== DEFAULT_PROVIDER)
-    ) {
-      return this.resolvePoolKey(account, accountPool);
+  private resolveAccountPoolKey(
+    account: AccountRuntime,
+    key: string,
+    providerId?: string,
+  ): string {
+    const scopedProvider =
+      providerId && providerId !== DEFAULT_PROVIDER ? providerId : undefined;
+    if (!scopedProvider) {
+      const kickstartPool = QUOTA_POOL_FOR_KICKSTART_MODEL[key];
+      if (kickstartPool) return this.resolvePoolKey(account, kickstartPool);
+      const accountId = getAccountIdentity(account);
+      const accountPool = dynamicCatalog.resolveQuotaPoolForAccount(accountId, key);
+      if (
+        accountPool &&
+        (account.quota.length === 0 ||
+          account.quota.some((quota) => quota.modelKey === accountPool) ||
+          getProviderIdForPoolKey(accountPool) !== DEFAULT_PROVIDER)
+      ) {
+        return this.resolvePoolKey(account, accountPool);
+      }
+      const dynamicPool = dynamicCatalog.resolveQuotaPool(key);
+      if (
+        dynamicPool &&
+        (account.quota.length === 0 ||
+          account.quota.some((quota) => quota.modelKey === dynamicPool))
+      ) {
+        return this.resolvePoolKey(account, dynamicPool);
+      }
     }
-    const dynamicPool = dynamicCatalog.resolveQuotaPool(key);
     if (
-      dynamicPool &&
-      (account.quota.length === 0 ||
-        account.quota.some((quota) => quota.modelKey === dynamicPool))
-    ) {
-      return this.resolvePoolKey(account, dynamicPool);
-    }
-    if (
-      Object.values(QUOTA_POOL_FOR_KICKSTART_MODEL).includes(key) ||
+      (!scopedProvider && Object.values(QUOTA_POOL_FOR_KICKSTART_MODEL).includes(key)) ||
       account.quota.some((quota) => quota.modelKey === key) ||
       this.isKnownDynamicPoolKey(key, account) ||
       getProviderIdForPoolKey(key) !== DEFAULT_PROVIDER
     ) {
       return this.resolvePoolKey(account, key);
     }
-    const modelPool = this.resolvePoolKeyForModel(key) ?? resolveQuotaModelKey(key);
-    return this.resolvePoolKey(account, modelPool ?? dynamicPool ?? "__default__");
+    const modelPool =
+      this.resolvePoolKeyForModel(key, scopedProvider) ?? resolveQuotaModelKey(key);
+    return this.resolvePoolKey(account, modelPool ?? "__default__");
+  }
+
+  private scheduleServeQuotaRefresh(
+    account: AccountRuntime,
+    options?: {
+      force?: boolean;
+      mode?: "full" | "quota-only";
+      forceRefresh?: boolean;
+    },
+  ): void {
+    if (this.quotaPollingStopped || account.disabled || account.flagged) return;
+    const now = Date.now();
+    const lastAttempt = this.lastServeQuotaRefreshAt.get(account) ?? 0;
+    if (
+      !options?.force &&
+      account.lastQuotaPoll > 0 &&
+      now - lastAttempt < AccountRotator.SERVE_QUOTA_REFRESH_DEBOUNCE_MS
+    ) {
+      return;
+    }
+    this.lastServeQuotaRefreshAt.set(account, now);
+    const needsFull =
+      options?.mode === "full" ||
+      account.lastQuotaPoll === 0 ||
+      agyModelCatalog.getModelIds().length === 0;
+    const agyRefreshMode: "full" | "quota-only" = needsFull ? "full" : "quota-only";
+    const forceRefresh = options?.forceRefresh ?? true;
+    void this.pollAccountQuota(account, {
+      skipAgy: false,
+      agyRefreshMode,
+      forceRefresh,
+    }).catch(() => undefined);
+  }
+
+  private formatExhaustedQuotaDisplayName(modelKey: string): string {
+    if (modelKey === AGY_QUOTA_POOL_GEMINI) return "AGY Gemini";
+    if (modelKey === AGY_QUOTA_POOL_CLAUDE) return "AGY Claude / GPT";
+    if (modelKey === CODEX_QUOTA_MODEL_KEY) return "Codex";
+    return QUOTA_MODEL_KEYS[modelKey]?.display ?? modelKey;
+  }
+
+  private reconcileExpiredQuotaWindows(
+    account: AccountRuntime,
+    now = Date.now(),
+  ): boolean {
+    if (account.quota.length === 0) return false;
+    let anyChanged = false;
+    const nextQuota: ModelQuota[] = [];
+    for (const row of account.quota) {
+      const reconciled = reconcileQuotaRowReset(row, now);
+      nextQuota.push(reconciled.quota);
+      if (reconciled.changed) {
+        anyChanged = true;
+        const cooldown = account.cooldownsByModel[row.modelKey];
+        if (cooldown !== undefined && cooldown <= now) {
+          delete account.cooldownsByModel[row.modelKey];
+        }
+      }
+    }
+    if (anyChanged) {
+      account.quota = nextQuota;
+      this.scheduleStateSave();
+      this.requestWaiterDrain();
+    }
+    return anyChanged;
   }
 
   private isRoutableForModel(
@@ -4916,6 +5503,7 @@ export class AccountRotator {
     now: number,
     autoScope?: AutoAccountScope,
   ): boolean {
+    this.reconcileExpiredQuotaWindows(account, now);
     modelKey = this.resolvePoolKey(account, modelKey);
     if (!this.isProviderEligibleForKey(account, modelKey)) return false;
     if (!this.isAvailableForModel(account, modelKey, now, autoScope)) return false;
@@ -5040,6 +5628,9 @@ export class AccountRotator {
 
   getStatus(): StatusResponse {
     const now = Date.now();
+    for (const account of this.accounts) {
+      this.reconcileExpiredQuotaWindows(account, now);
+    }
     this.refreshHealthScores();
 
     // Build per-model active account map from accounts that can actually serve now.
@@ -5086,6 +5677,7 @@ export class AccountRotator {
         cooldownsByModel: a.cooldownsByModel,
         lastUsed: a.lastUsed,
         lastError: a.lastError,
+        ...(a.flagged && a.flaggedAt ? { flaggedAt: a.flaggedAt } : {}),
         antigravitySanction: a.flagged ? a.antigravitySanction : undefined,
         consecutiveErrors: a.consecutiveErrors,
         hasValidToken: !!(a.accessToken && a.tokenExpires > now),
@@ -5219,6 +5811,7 @@ export class AccountRotator {
       hostedOAuthConfigured: isHostedOAuthConfigured(),
       ollamaModels: this.getOllamaModels(),
       codexModels: this.getCodexModels(),
+      agyModels: this.getAgyModels(),
       modelCatalogRevision: getModelCatalogRevision(this),
       predictions: this.getPredictionSummary(),
     };
@@ -5433,6 +6026,7 @@ export class AccountRotator {
       existing.disabled = false;
       if (!keepQuarantine) {
         existing.flagged = false;
+        delete existing.flaggedAt;
         existing.lastError = null;
       }
       existing.consecutiveErrors = 0;
@@ -5509,7 +6103,7 @@ export class AccountRotator {
     void this.pollAllQuotas();
   }
 
-  async removeAccount(email: string): Promise<boolean> {
+  async removeAccount(email: string, providerId?: string): Promise<boolean> {
     const idx = this.accounts.findIndex((a) => a.config.email === email);
     if (idx < 0) return false;
     const account = this.accounts[idx];
@@ -5520,6 +6114,69 @@ export class AccountRotator {
       );
       return false;
     }
+
+    if (providerId) {
+      const { changed, remaining } = removeProviderFromAccountConfig(
+        account.config,
+        providerId,
+      );
+      if (!changed) return false;
+      if (remaining) {
+        account.config = remaining;
+        const configIdx = this.config.accounts.findIndex((a) => a.email === email);
+        if (configIdx >= 0) this.config.accounts[configIdx] = remaining;
+        account.quota = account.quota.filter(
+          (q) => getQuotaItemProviderId(q) !== providerId,
+        );
+        if (account.invalidProviders) {
+          delete account.invalidProviders[providerId];
+          if (Object.keys(account.invalidProviders).length === 0) {
+            delete account.invalidProviders;
+          }
+        }
+        if (account.providerCooldowns) {
+          delete account.providerCooldowns[providerId];
+          if (Object.keys(account.providerCooldowns).length === 0) {
+            delete account.providerCooldowns;
+          }
+        }
+        if (account.providerTokens) {
+          delete account.providerTokens[providerId];
+          if (Object.keys(account.providerTokens).length === 0) {
+            delete account.providerTokens;
+          }
+        }
+        if (account.disabledProviders) {
+          const nextDisabled = account.disabledProviders.filter((id) => id !== providerId);
+          account.disabledProviders = nextDisabled.length > 0 ? nextDisabled : undefined;
+        }
+        if (providerId === DEFAULT_PROVIDER) {
+          account.accessToken = null;
+          account.tokenExpires = 0;
+          delete account.tokenScopes;
+          delete account.aicodeEligibility;
+          delete account.aicodeState;
+          delete account.antigravitySanction;
+        }
+        this.reconcileDynamicCatalog();
+        await removeAccountFromConfig(email, providerId);
+        if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+          await getAgyAccountVault().removeAccount(email).catch(() => undefined);
+          if (!this.accounts.some((a) => hasCredential(a.config, ANTIGRAVITY_AGY_PROVIDER_ID))) {
+            this.setAgyModels([]);
+          }
+        }
+        await this.saveState();
+        this.log(`${email}: removed provider ${providerId}`);
+        return true;
+      }
+    }
+
+    const hadAgy =
+      !providerId || providerId === ANTIGRAVITY_AGY_PROVIDER_ID
+        ? account.config.credentials?.some((c) => c.provider === ANTIGRAVITY_AGY_PROVIDER_ID) ||
+          account.config.provider === ANTIGRAVITY_AGY_PROVIDER_ID
+        : false;
     this.accounts.splice(idx, 1);
     const configIdx = this.config.accounts.findIndex((a) => a.email === email);
     if (configIdx >= 0) this.config.accounts.splice(configIdx, 1);
@@ -5546,6 +6203,12 @@ export class AccountRotator {
     }
 
     await removeAccountFromConfig(email);
+    if (hadAgy) {
+      await getAgyAccountVault().removeAccount(email).catch(() => undefined);
+      if (!this.accounts.some((a) => hasCredential(a.config, ANTIGRAVITY_AGY_PROVIDER_ID))) {
+        this.setAgyModels([]);
+      }
+    }
     await this.saveState();
     this.log(`${email}: account removed`);
     return true;

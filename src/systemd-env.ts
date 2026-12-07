@@ -18,7 +18,7 @@ import { join } from "node:path";
 
 /** Keys that are safe/meaningful to mirror from the systemd unit. */
 const MIRROR_PREFIXES = ["TUXEVIL_ROTATOR_", "PI_ROTATOR_", "ANTIGRAVITY_", "OLLAMA_"];
-const MIRROR_EXACT = new Set(["DATABASE_URL", "ENCRYPTION_KEY"]);
+const MIRROR_EXACT = new Set(["DATABASE_URL", "ENCRYPTION_KEY", "AGY_AUTO_INSTALL"]);
 
 export interface SystemdEnvironmentSource {
   /** Systemd base directories to search (defaults to the distro standard set). */

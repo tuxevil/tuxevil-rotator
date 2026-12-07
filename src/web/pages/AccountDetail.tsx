@@ -2,8 +2,9 @@
 
 import type { JSX } from "preact";
 import type { AccountTier, ModelQuota } from "../../types.js";
+import { reconcileQuotaRowReset } from "../../quota-reset.js";
 import type { DashboardAccount, DashboardOverview } from "../../dashboard-types.js";
-import { formatCount, formatUsd } from "../lib/format.js";
+import { formatCount, formatDateTime, formatUsd } from "../lib/format.js";
 import {
   ACCOUNT_TIERS,
   accountStatus,
@@ -81,6 +82,13 @@ export function AccountDetail({ email, onClose }: { email: string; onClose: () =
         <div class="detail-status-line">
           <StatusPill status={account.status} />
           {account.activeForModels.length > 0 && <span class="muted">for {account.activeForModels.join(", ")}</span>}
+          {account.status === "flagged" && account.flaggedAt && (
+            <span class="muted" title={new Date(account.flaggedAt).toLocaleString()}>
+              Detected{" "}
+              <time dateTime={new Date(account.flaggedAt).toISOString()}>{formatDateTime(account.flaggedAt)}</time> (
+              <RelativeTime ts={account.flaggedAt} />)
+            </span>
+          )}
         </div>
         <p>{meta.description}</p>
         <div class="detail-actions">
@@ -99,14 +107,28 @@ export function AccountDetail({ email, onClose }: { email: string; onClose: () =
               Start idle windows
             </AsyncButton>
           )}
+          {!inactive && (
+            <>
+              <AsyncButton icon="refresh" onClick={() => actions.refreshQuota(account.email)}>
+                Refresh quota
+              </AsyncButton>
+              <AsyncButton icon="checkCircle" onClick={() => actions.probeAccess(account)}>
+                Check access
+              </AsyncButton>
+            </>
+          )}
           <TierSelect account={account} />
           <Menu label="More actions" text="More" icon="more" size="md" items={accountMenuItems(account)} />
         </div>
       </section>
 
-      {account.lastError && <ErrorBlock message={account.lastError} />}
+      {account.lastError && (
+        <ErrorBlock message={account.lastError} detectedAt={account.status === "flagged" ? account.flaggedAt : null} />
+      )}
 
-      {account.authWarning && <AuthWarningBlock warning={account.authWarning} />}
+      {account.authWarning && (
+        <AuthWarningBlock warning={account.authWarning} provider={account.provider ?? providerIds(account)[0]} />
+      )}
 
       <ProviderProblems account={account} />
 
@@ -133,6 +155,21 @@ export function AccountDetail({ email, onClose }: { email: string; onClose: () =
           items={[
             ["Requests", <span class="num">{formatCount(account.totalRequests)} total · {account.requestsSinceRotation} this rotation</span>],
             ["Last used", <RelativeTime ts={account.lastUsed} />],
+            ...(account.status === "flagged" && account.flaggedAt
+              ? ([
+                  [
+                    "Ban detected",
+                    <span title={new Date(account.flaggedAt).toLocaleString()}>
+                      <time dateTime={new Date(account.flaggedAt).toISOString()}>
+                        {formatDateTime(account.flaggedAt)}
+                      </time>{" "}
+                      <span class="muted">
+                        (<RelativeTime ts={account.flaggedAt} />)
+                      </span>
+                    </span>,
+                  ],
+                ] as Array<[string, JSX.Element]>)
+              : []),
             [
               "Daily account budget",
               <BudgetMeter used={account.dailyRequestCount} limit={account.dailyAccountStopRequests} label="Daily account requests" />,
@@ -200,7 +237,13 @@ function TierSelect({ account }: { account: DashboardAccount }): JSX.Element {
   );
 }
 
-function AuthWarningBlock({ warning }: { warning: NonNullable<DashboardAccount["authWarning"]> }): JSX.Element {
+function AuthWarningBlock({
+  warning,
+  provider,
+}: {
+  warning: NonNullable<DashboardAccount["authWarning"]>;
+  provider?: string;
+}): JSX.Element {
   return (
     <section class="callout tone-warn" role="status">
       <Icon name="warning" size={16} />
@@ -213,7 +256,7 @@ function AuthWarningBlock({ warning }: { warning: NonNullable<DashboardAccount["
           {warning.rules.inferenceTrafficMigration ? " · enable-inference-traffic-migration active" : ""}
           {warning.rules.missingAicodeScope ? " · missing aicode scope" : ""}.
         </p>
-        <Button size="sm" variant="primary" onClick={openAddAccount}>
+        <Button size="sm" variant="primary" onClick={() => openAddAccount(provider)}>
           Re-authenticate
         </Button>
       </div>
@@ -221,7 +264,13 @@ function AuthWarningBlock({ warning }: { warning: NonNullable<DashboardAccount["
   );
 }
 
-function ErrorBlock({ message }: { message: string }): JSX.Element {
+function ErrorBlock({
+  message,
+  detectedAt,
+}: {
+  message: string;
+  detectedAt?: number | null;
+}): JSX.Element {
   const hint = errorHint(message);
   return (
     <section class="callout tone-bad">
@@ -229,6 +278,12 @@ function ErrorBlock({ message }: { message: string }): JSX.Element {
       <div>
         <strong>Last error</strong>
         <p class="mono-text">{masker.value.text(message)}</p>
+        {detectedAt && (
+          <p class="callout-hint" title={new Date(detectedAt).toLocaleString()}>
+            Detected <time dateTime={new Date(detectedAt).toISOString()}>{formatDateTime(detectedAt)}</time> (
+            <RelativeTime ts={detectedAt} />)
+          </p>
+        )}
         {hint && <p class="callout-hint">{hint}</p>}
       </div>
     </section>
@@ -270,7 +325,8 @@ function ProviderProblems({ account }: { account: DashboardAccount }): JSX.Eleme
   );
 }
 
-function QuotaRow({ account, quota, inactive }: { account: DashboardAccount; quota: ModelQuota; inactive: boolean }): JSX.Element {
+function QuotaRow({ account, quota: rawQuota, inactive }: { account: DashboardAccount; quota: ModelQuota; inactive: boolean }): JSX.Element {
+  const quota = reconcileQuotaRowReset(rawQuota, now.value).quota;
   const inFlight = (account.inFlightByModel || {})[quota.modelKey] || 0;
   const resetAt = quota.resetTime ? Date.parse(quota.resetTime) : null;
   // Predictions are keyed by account email; show the forecast on the pool that runs out first.

@@ -52,16 +52,23 @@ If either variable is missing, the rotator falls back to the legacy client and e
 
 ## Providers
 
-The rotator routes through four provider families. Each account in `accounts.json`
+The rotator routes through five provider families. Each account in `accounts.json`
 carries credentials specifying its provider (default when absent: `google-antigravity`,
 i.e. legacy configs).
 
 | Provider | ID | Credential | Add accounts |
 |----------|-----|------------|--------------|
 | Google Antigravity | `google-antigravity` | OAuth refresh token (auto-discovered project) | `tuxevil-rotator login` |
+| Antigravity AGY | `antigravity-agy` | Native vault (`agy-accounts.json`) + `language_server` Connect-RPC | `tuxevil-rotator login --provider antigravity-agy` |
 | Ollama Cloud | `ollama` | Static API key from `ollama.com/settings/keys` (never expires) | `tuxevil-rotator login --provider ollama` |
 | OpenAI Codex | `openai-codex` | ChatGPT OAuth refresh token, stored per provider credential | `tuxevil-rotator login --provider openai-codex` |
 | OpenCode Zen | `opencode-zen` | Static API key from `opencode.ai/zen/v1` (never expires) | `tuxevil-rotator login --provider opencode-zen` |
+
+Antigravity AGY can also import an active OS keychain session (`--import-keychain`) or
+a `cc-switch` vault (`--import-cc-switch [path]`), and defaults to isolated per-account
+`HOME` directories in `file` mode. See
+[Antigravity AGY integration](integrations/antigravity-agy.md) for headless Linux
+installation and `ANTIGRAVITY_AGY_*` / `TUXEVIL_ROTATOR_AGY_*` variables.
 
 Codex can also import an existing Codex CLI or compatible export without putting
 tokens in shell history:
@@ -125,7 +132,7 @@ request never lands on an Antigravity or Ollama account and vice versa.
 
 When more than one provider lists the exact same model id, `providerOrder`
 decides which one gets the request (by default OpenCode Zen, then OpenAI Codex,
-then Ollama Cloud, then Google Antigravity). A provider none of whose accounts
+then Ollama Cloud, then Antigravity AGY, then Google Antigravity). A provider none of whose accounts
 is in service (every account disabled, quarantined or switched off for it) is
 skipped in favor of the next one that lists the id; cooldowns and rejected
 credentials do not count, so such a request waits or fails as usual. Providers
@@ -213,7 +220,7 @@ The main configuration file. Created automatically by the `login` command, and e
 | `compressionMode` | `off` | Prompt compression mode: `off`, `lite`, `rtk`, or `rtk+lite`. Can be overridden by the `X-Rotator-Compression` request header |
 | `typesafeRouting` | absent | Optional Jev semantic router. When enabled, `model: "auto"` selects among currently routable provider/model candidates |
 | `typesafeRouting.shadowMode` | `false` | Ask Jev for recommendations and log model-only decision metadata while continuing to serve the deterministic route |
-| `providerOrder` | `["opencode-zen", "openai-codex", "ollama", "google-antigravity"]` | Which provider gets a model id that more than one provider lists. Providers left out follow in the default order |
+| `providerOrder` | `["opencode-zen", "openai-codex", "ollama", "antigravity-agy", "google-antigravity"]` | Which provider gets a model id that more than one provider lists. Providers left out follow in the default order |
 | `disabledProviders` | `[]` | Providers that get no traffic, including benchmarks and warm-up requests. Their accounts stay signed in and keep reporting quota |
 | `disabledModels` | `[]` | `"<provider>/<model>"` entries that are left out of `/v1/models` and rejected with `404 model_not_found`, e.g. `"ollama/gpt-oss:20b"`. Requests that resolve to one through an alias or effort routing are rejected too |
 | `autoEnableNewModels` | `true` | When `false`, models a provider adds later stay off until turned on |
@@ -298,7 +305,7 @@ in arrival order until capacity is released or 300 seconds elapse.
 | Field | Description |
 |-------|-------------|
 | `email` | Account email (auto-filled by login) |
-| `provider` | `google-antigravity` (default/legacy), `ollama`, or `openai-codex` — selects the credential fields required and upstream routing |
+| `provider` | `google-antigravity` (default/legacy), `antigravity-agy`, `ollama`, `openai-codex`, or `opencode-zen` — selects the credential fields required and upstream routing |
 | `refreshToken` | Google OAuth refresh token (auto-filled by `login`, Google accounts only) |
 | `projectId` | Google Cloud project ID discovered during login (Google accounts only) |
 | `projectSource` | Optional metadata: `google` when discovered from Google, `manual` if edited by hand |

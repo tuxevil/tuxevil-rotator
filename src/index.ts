@@ -27,6 +27,7 @@ import { flushSpendLogs, stopRetentionCleanup, startRetentionCleanup } from "./s
 import { stopPendingSessionReaper } from "./onboarding.js";
 import { getProxyExposureWarning } from "./exposure.js";
 import { closeProxyDispatchers } from "./providers/proxy-dispatcher.js";
+import { shutdownAllAgyLanguageServers } from "./providers/antigravity-agy/index.js";
 
 function loadConfig(): Config {
   try {
@@ -218,6 +219,7 @@ export async function main(): Promise<void> {
   await rotator.primeOllamaCatalog();
   await rotator.primeCodexCatalog();
   await rotator.primeOpenCodeZenCatalog();
+  await rotator.primeAgyCatalog();
 
   // ── Telemetry (anonymous, opt-out via TUXEVIL_ROTATOR_TELEMETRY=off) ──
   const telemetry = new TelemetryReporter(() => {
@@ -288,6 +290,7 @@ export async function main(): Promise<void> {
     await telemetry.shutdown();
     rotator.stopQuotaPolling();
     stopPendingSessionReaper();
+    await shutdownAllAgyLanguageServers();
     await closeProxyDispatchers();
     const { closeDb } = await import("./db-store.js");
     const { persistAccessEvidence } = await import("./access-evidence.js");

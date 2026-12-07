@@ -16,7 +16,6 @@ import {
 import {
 	ANTIGRAVITY_ENDPOINTS,
 	ANTIGRAVITY_BUILD_CL,
-	ANTIGRAVITY_VERSION,
 	DEFAULT_ANTIGRAVITY_USER_AGENT,
 	setEffortRoutingOverride,
 	type AccountRuntime,
@@ -62,14 +61,24 @@ it("builds the modern quota User-Agent from the configured Antigravity version",
 	const expectedArch = process.arch === "x64" ? "amd64" : process.arch;
 	assert.equal(
 		DEFAULT_ANTIGRAVITY_USER_AGENT,
-		`antigravity/hub/${ANTIGRAVITY_VERSION} (os_type=${expectedOsType}; arch=${expectedArch}; aidev_client; cl=${ANTIGRAVITY_BUILD_CL})`,
+		`antigravity/cli/${process.env.TUXEVIL_ROTATOR_AGY_CLI_VERSION || "1.5.25"} (aidev_client; os_type=${expectedOsType}; arch=${expectedArch}; cl=${ANTIGRAVITY_BUILD_CL}; auth_method=consumer)`,
 	);
 });
 
 async function listenServer(
 	handler: (req: IncomingMessage, res: ServerResponse) => void,
 ): Promise<{ server: ReturnType<typeof createServer>; url: string }> {
-	const server = createServer(handler);
+	const server = createServer((req, res) => {
+		if (req.url?.includes("writeTrajectoryAcls")) {
+			req.resume();
+			req.on("end", () => {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end("{}");
+			});
+			return;
+		}
+		handler(req, res);
+	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
 	const address = server.address();
 	if (!address || typeof address === "string") {
@@ -571,6 +580,25 @@ describe("classifyUpstreamResponse", () => {
 			assert.equal(action.reason, "HTTP_499");
 		}
 	});
+
+	it("classifies request item-limit 429 RESOURCE_EXHAUSTED as bad-request without rate-limiting", async () => {
+		const body = JSON.stringify({
+			error: {
+				code: 429,
+				message: "resource_exhausted: messages exceeds maximum of 256 items (error ID: abc123)",
+				status: "RESOURCE_EXHAUSTED",
+			},
+		});
+		const action = await classifyUpstreamResponse(
+			response(429, body),
+			"https://127.0.0.1:12345",
+			fakeAccount,
+			"gemini-3-flash",
+			"agy:gemini",
+			"antigravity-agy",
+		);
+		assert.equal(action.kind, "bad-request");
+	});
 });
 
 describe("effort-based routing endpoint e2e", () => {
@@ -897,12 +925,12 @@ describe("effort-based routing endpoint e2e", () => {
 			assert.equal(upstreamCaptures.length, 1);
 			const upstreamBody = JSON.parse(upstreamCaptures[0].body);
 			assert.equal(upstreamBody.model, "gemini-3.8-flash-medium");
-			assert.match(String(upstreamBody.requestId), /^agent\/[0-9a-f-]{36}$/);
-			assert.match(String(upstreamBody.userPromptId), /^[0-9a-f-]{36}$/);
+			assert.match(String(upstreamBody.requestId), /^agent\/[0-9a-f-]{36}\/\d+\/[0-9a-f-]{36}\/\d+$/);
+			assert.equal("userPromptId" in upstreamBody, false);
 			assert.equal(upstreamBody.userAgent, "antigravity");
 			assert.equal(upstreamBody.requestType, "agent");
 			assert.match(String(upstreamBody.request?.sessionId), /^-?\d+$/);
-			assert.equal("role" in (upstreamBody.request?.systemInstruction ?? {}), false);
+			assert.equal(upstreamBody.request?.systemInstruction?.role, "user");
 			assert.equal(upstreamBody.request?.contents?.[0]?.parts?.[0]?.text, "<USER_REQUEST>\nping\n</USER_REQUEST>");
 		} finally {
 			proxy.closeAllConnections?.();
@@ -1348,12 +1376,12 @@ describe("effort-based routing endpoint e2e", () => {
 			assert.equal(upstreamCaptures.length, 1);
 			const upstreamBody = JSON.parse(upstreamCaptures[0].body);
 			assert.equal(upstreamBody.model, "gemini-3.8-flash-medium");
-			assert.match(String(upstreamBody.requestId), /^agent\/[0-9a-f-]{36}$/);
-			assert.match(String(upstreamBody.userPromptId), /^[0-9a-f-]{36}$/);
+			assert.match(String(upstreamBody.requestId), /^agent\/[0-9a-f-]{36}\/\d+\/[0-9a-f-]{36}\/\d+$/);
+			assert.equal("userPromptId" in upstreamBody, false);
 			assert.equal(upstreamBody.userAgent, "antigravity");
 			assert.equal(upstreamBody.requestType, "agent");
 			assert.match(String(upstreamBody.request?.sessionId), /^-?\d+$/);
-			assert.equal("role" in (upstreamBody.request?.systemInstruction ?? {}), false);
+			assert.equal(upstreamBody.request?.systemInstruction?.role, "user");
 			assert.equal(upstreamBody.request?.contents?.[0]?.parts?.[0]?.text, "<USER_REQUEST>\nping\n</USER_REQUEST>");
 		} finally {
 			proxy.closeAllConnections?.();

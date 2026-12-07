@@ -30,6 +30,11 @@ describe("forwardRequestOnce cascade cancels discarded response body (c254d949)"
     const nonProd = http.createServer((req, res) => {
       req.resume();
       req.on("end", () => {
+        if (req.url?.includes("writeTrajectoryAcls")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("{}");
+          return;
+        }
         nonProdHits++;
         res.writeHead(404, { "Content-Type": "text/plain" });
         res.flushHeaders();
@@ -40,6 +45,11 @@ describe("forwardRequestOnce cascade cancels discarded response body (c254d949)"
     const prod = http.createServer((req, res) => {
       req.resume();
       req.on("end", () => {
+        if (req.url?.includes("writeTrajectoryAcls")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("{}");
+          return;
+        }
         prodHits++;
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         res.end('data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}}\n\n');

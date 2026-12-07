@@ -30,7 +30,7 @@
 
 Multi-account load balancing, per-model quota routing, account health scoring, access control with Virtual Keys, and cost auditing — via a single local endpoint that any agent can use. Even with a single account.
 
-Originally built as a multi-account rotator for Google Antigravity. It now generalizes that rotation layer across free-tier LLM providers with per-account credentials: Google Antigravity, Ollama Cloud, OpenAI Codex, and OpenCode Zen, designed so new providers slot in without modifying core engine logic.
+Originally built as a multi-account rotator for Google Antigravity. It now generalizes that rotation layer across providers with per-account credentials: Google Antigravity, Antigravity AGY (`language_server`), Ollama Cloud, OpenAI Codex, and OpenCode Zen, designed so new providers slot in without modifying core engine logic.
 
 > **⚠️ WARNING:** Using this proxy may put connected accounts at risk of Terms of Service enforcement, including restriction, suspension, or permanent bans. Use at your own risk.
 
@@ -55,6 +55,7 @@ Originally built as a multi-account rotator for Google Antigravity. It now gener
 
 ## Current Model Update
 
+- **Unreleased: Antigravity AGY (`antigravity-agy`) provider & multi-pool quota bars**: Adds the `antigravity-agy` provider combining `cc-switch`-compatible vault/stash/keychain rotation (`agy-accounts.json` / `agy-login-stash.json`) with Antigravity's official `language_server` Connect-RPC runtime (including isolated per-worker `HOME` token storage, `GetAvailableModels` discovery, `GetUserStatus` tier detection, unary `GetModelResponse` tool-call routing, active-target quota polling under `sticky-quota`/`sequential-quota`, and headless Linux support), plus per-pool/per-window quota progress bars on Accounts cards and list rows without duplicate summary bars. See [`docs/integrations/antigravity-agy.md`](docs/integrations/antigravity-agy.md).
 - **v4.7.0: Antigravity 2.37.0 parity, account protection, and conversation continuity**: Aligns Google Antigravity requests and streaming with client version 2.37.0, including tool schemas/roles, thinking levels, model aliases, OAuth/onboarding, token counting, gzip, and continuation streams. Adds ToS-sanction quarantine and clearer verification/location handling, opt-in Google kickstart (`TUXEVIL_ROTATOR_GOOGLE_KICKSTART=true`), and a conversation guard that prevents uncompacted sessions from silently moving between accounts across Chat Completions and Responses (including streaming). ([Release notes](https://github.com/tuxevil/tuxevil-rotator/releases/tag/v4.7.0); [PR #56](https://github.com/tuxevil/tuxevil-rotator/pull/56) by [@javargasm](https://github.com/javargasm))
 - **v4.6.2: Dashboard attention cleanup & retired-model pruning**: Prunes retired unowned models from persisted `modelState` and `routingDiagnostics`, ignores expired cooldowns/breakers in diagnostics, suppresses `No account can serve <model>` alerts for retired models or providers intentionally turned off on the Models page, and removes the obsolete Ollama Cloud `Free-tier model access` notice. ([Release notes](https://github.com/tuxevil/tuxevil-rotator/releases/tag/v4.6.2))
 - **v4.6.1: Gemini/Antigravity reliability & agent tool-loop fixes**: Fixes infinite agent tool-calling loops by matching sanitized `tool_call_id` values in `thoughtSignatureCache` (expanded to 10,000 entries) and removing silent 500-character tool output truncation in the missing-signature fallback. Sanitizes third-party agent harness preambles (`OpenClaw`, `Claude Code`, `OpenCode`, `Hermes Agent`, `pi`) in Antigravity `systemInstruction` that triggered bare upstream `429 RESOURCE_EXHAUSTED` rejections, applies a 60s transient cooldown without zeroing quota on bare `RESOURCE_EXHAUSTED`, rotates cleanly on `MODEL_CAPACITY_EXHAUSTED`, and adds a 90s first-event timeout for stalled Antigravity streams. ([Release notes](https://github.com/tuxevil/tuxevil-rotator/releases/tag/v4.6.1))
@@ -203,10 +204,11 @@ Existing `enc:v1` records remain decryptable during migration; newly written rec
 
 ```bash
 npm install -g tuxevil-rotator
-tuxevil-rotator login                  # Google Antigravity (default)
-tuxevil-rotator login --provider ollama  # Ollama Cloud (static API key)
-tuxevil-rotator login --provider openai-codex  # ChatGPT OAuth (isolated Codex pool)
-tuxevil-rotator login --provider opencode-zen # OpenCode Zen (static API key)
+tuxevil-rotator login                                              # Google Antigravity (default)
+tuxevil-rotator login --provider antigravity-agy --import-cc-switch # Antigravity AGY (or --import-keychain)
+tuxevil-rotator login --provider ollama                             # Ollama Cloud (static API key)
+tuxevil-rotator login --provider openai-codex                       # ChatGPT OAuth (isolated Codex pool)
+tuxevil-rotator login --provider opencode-zen                      # OpenCode Zen (static API key)
 tuxevil-rotator start
 ```
 
@@ -235,8 +237,9 @@ docker compose up -d
 git clone https://github.com/tuxevil/tuxevil-rotator.git
 cd tuxevil-rotator
 npm install
-npm run login                       # Google Antigravity
-npm run login -- --provider ollama  # Ollama Cloud
+npm run login                                                      # Google Antigravity
+npm run login -- --provider antigravity-agy --import-cc-switch     # Antigravity AGY (cc-switch or --import-keychain)
+npm run login -- --provider ollama                                 # Ollama Cloud
 npm run login -- --provider openai-codex  # OpenAI Codex OAuth
 npm run login -- --provider opencode-zen # OpenCode Zen
 npm start
@@ -361,6 +364,7 @@ tuxevil-rotator keys generate --alias "cursor-agent" --models "gemini-3.6-flash-
 | Compatibility Adapters | [docs/compatibility.md](docs/compatibility.md) |
 | Deployment | [docs/deployment.md](docs/deployment.md) |
 | Adding Accounts | [docs/adding-accounts.md](docs/adding-accounts.md) |
+| Antigravity AGY (`language_server`) | [docs/integrations/antigravity-agy.md](docs/integrations/antigravity-agy.md) |
 | Migration from pi-antigravity-rotator | [docs/migrating-from-pi-antigravity-rotator.md](docs/migrating-from-pi-antigravity-rotator.md) |
 | Troubleshooting | [docs/troubleshooting.md](docs/troubleshooting.md) |
 | Telemetry | [docs/telemetry.md](docs/telemetry.md) |

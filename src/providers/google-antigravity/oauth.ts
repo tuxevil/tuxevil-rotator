@@ -3,7 +3,7 @@ import {
 	ANTIGRAVITY_CLIENT_METADATA,
 	CLIENT_ID,
 	CLIENT_SECRET,
-	GOOGLE_USERINFO_URL,
+	GOOGLE_USERINFO_ENDPOINTS,
 	OAUTH_TOKEN_USER_AGENT,
 	REQUEST_USER_AGENT,
 	TOKEN_URL,
@@ -316,7 +316,7 @@ export async function discoverProject(accessToken: string): Promise<ProjectDisco
 				method: "POST",
 				headers,
 				body: JSON.stringify({
-					metadata: ANTIGRAVITY_CLIENT_METADATA,
+					metadata: { ideType: "ANTIGRAVITY" },
 				}),
 				retryPolicy: "antigravity",
 			});
@@ -362,10 +362,11 @@ export async function discoverProject(accessToken: string): Promise<ProjectDisco
 
 export async function getUserEmail(accessToken: string): Promise<string | undefined> {
 	try {
-		const response = await fetchWithRetry(GOOGLE_USERINFO_URL, {
+		const response = await fetchWithRetry(GOOGLE_USERINFO_ENDPOINTS[0], {
 			headers: {
 				Authorization: `Bearer ${accessToken}`,
-				"User-Agent": REQUEST_USER_AGENT,
+				"User-Agent": OAUTH_TOKEN_USER_AGENT,
+				"Accept-Encoding": "gzip",
 			},
 		});
 		if (response.ok) {

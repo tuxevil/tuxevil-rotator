@@ -16,6 +16,7 @@ import {
 } from "./catalog.js";
 import { dynamicCatalog } from "./dynamic-catalog.js";
 import { fetchProviderQuota } from "./quota.js";
+import { isAgySessionFresh, runCoalescedAgyPreflight } from "./agy-session.js";
 import {
   forwardRequest,
   createGoogleStreamAccumulator,
@@ -159,7 +160,21 @@ export const googleAntigravityAdapter: ProviderAdapter = {
     account: AccountRuntime,
     ctx: QuotaFetchContext,
   ): Promise<void> {
-    await fetchProviderQuota(account, ctx);
+    await runCoalescedAgyPreflight(account, () => fetchProviderQuota(account, ctx));
+  },
+
+  async prepareSession(account, ctx): Promise<void> {
+    if (!account.accessToken || isAgySessionFresh(account)) return;
+    if (ctx?.signal?.aborted) return;
+    await runCoalescedAgyPreflight(account, () =>
+      fetchProviderQuota(account, {
+        log: ctx?.log ?? (() => {}),
+        markFlagged: () => {},
+        reportQuotaPollFlag: () => {},
+        quarantineAccountAfterForbidden: ctx?.quarantineAccountAfterForbidden,
+        markProviderInvalid: ctx?.markProviderInvalid,
+      }),
+    );
   },
 
   forwardRequest,

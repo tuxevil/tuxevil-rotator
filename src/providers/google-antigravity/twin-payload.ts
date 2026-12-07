@@ -301,9 +301,8 @@ function buildTwinSystemInstruction(
           (part) => !isRecord(part) || typeof part.text !== "string",
         )
       : [];
-  // Antigravity's Go codeassistclient builds SystemInstruction as Content{Parts}
-  // with empty Role (omitted by protojson in proto3).
   return {
+    role: "user",
     parts: [{ text: composedText }, ...extraParts],
   };
 }
@@ -486,16 +485,11 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
     skipPromptInjection?: boolean;
     /** Identity variant for the target account (`generic-system-prompt`). */
     identityPrompt?: string;
-    /** Binds the conversation sessionId to one account. */
-    sessionScope?: string;
   },
 ): T {
   const out: Record<string, unknown> = { ...payload };
   if (typeof out.requestId !== "string" || !out.requestId) {
     out.requestId = computeAntigravityRequestId("agent");
-  }
-  if (typeof out.userPromptId !== "string" || !out.userPromptId) {
-    out.userPromptId = randomUUID();
   }
   if (typeof out.userAgent !== "string" || !out.userAgent) {
     out.userAgent = "antigravity";
@@ -653,13 +647,8 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
         systemText,
         reqClone.systemInstruction,
       );
-    } else if (
-      promptMode === "passthrough" &&
-      isRecord(reqClone.systemInstruction) &&
-      "role" in reqClone.systemInstruction
-    ) {
-      const { role: _role, ...rest } = reqClone.systemInstruction;
-      reqClone.systemInstruction = rest;
+    } else if (promptMode === "passthrough" && isRecord(reqClone.systemInstruction)) {
+      reqClone.systemInstruction = { ...reqClone.systemInstruction, role: "user" };
     }
   }
 
@@ -679,9 +668,6 @@ export function applyAntigravityTwinPayload<T extends Record<string, unknown>>(
   // caller session id (e.g. a UUID) the same way.
   if (typeof reqClone.sessionId === "string" && !isAntigravitySessionHash(reqClone.sessionId)) {
     reqClone.sessionId = computeAntigravitySessionId(reqClone.sessionId);
-  }
-  if (options?.sessionScope && typeof reqClone.sessionId === "string") {
-    reqClone.sessionId = computeAntigravitySessionId(`${options.sessionScope}\n${reqClone.sessionId}`);
   }
 
   out.request = reqClone;

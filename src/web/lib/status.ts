@@ -147,6 +147,7 @@ export function routingState(state: RoutingHealthState | undefined): StatusMeta 
 
 export const PROVIDER_LABELS: Record<string, string> = {
   "google-antigravity": "Antigravity",
+  "antigravity-agy": "Antigravity AGY",
   ollama: "Ollama",
   "openai-codex": "Codex",
   "opencode-zen": "OpenCode Zen",
@@ -166,6 +167,7 @@ export function providerLabel(id: string): string {
 export function quotaProvider(quota: Pick<ModelQuota, "providerId" | "modelKey">): string {
   if (quota.providerId) return quota.providerId;
   const key = String(quota.modelKey || "");
+  if (key.startsWith("agy:") || key === "antigravity-agy") return "antigravity-agy";
   if (key === "claude" || key === "gemini") return "google-antigravity";
   if (key === "monthly" || key === "session" || key === "weekly") return "ollama";
   if (key.startsWith("opencode")) return "opencode-zen";
@@ -191,7 +193,7 @@ export function invalidProviderMessage(providerId: string, error: string): strin
   return `${label} unavailable: authentication or provider validation failed.`;
 }
 
-const PROVIDER_ORDER = ["google-antigravity", "ollama", "opencode-zen", "openai-codex"];
+const PROVIDER_ORDER = ["google-antigravity", "antigravity-agy", "ollama", "opencode-zen", "openai-codex"];
 
 export function providerRank(id: string): number {
   const index = PROVIDER_ORDER.indexOf(id);

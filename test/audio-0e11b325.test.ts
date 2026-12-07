@@ -39,6 +39,9 @@ test("0e11b325: transcription WAV sample rate matches the PCM MIME rate", async 
     if (!url.startsWith("https://daily-cloudcode-pa.googleapis.com/")) {
       throw new Error(`Unexpected network request blocked by test: ${url}`);
     }
+    if (url.includes("writeTrajectoryAcls")) {
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }
     upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, any>);
     return new Response(responseBody, {
       status: 200,

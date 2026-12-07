@@ -10,7 +10,11 @@ import {
   saveAccountsConfig,
 } from "./config-storage.js";
 import { applyConfigDefaults, getDefaultConfig } from "./config-defaults.js";
-import { hasCredential, sortAccountCredentials } from "./providers/credential-helpers.js";
+import {
+  DEFAULT_PROVIDER,
+  hasCredential,
+  sortAccountCredentials,
+} from "./providers/credential-helpers.js";
 import { normalizeAccountConfig } from "./config-normalize.js";
 import { validateAccountConfig } from "./validators.js";
 
@@ -415,11 +419,72 @@ export async function importAccountsToConfig(
   return result;
 }
 
-export async function removeAccountFromConfig(email: string): Promise<boolean> {
+/**
+ * Strip a single provider credential (and any legacy top-level fields belonging
+ * to it) from an account config. Returns `remaining: null` when no providers
+ * remain on the account so callers can delete the entire entry.
+ */
+export function removeProviderFromAccountConfig(
+  account: AccountConfig,
+  providerId: string,
+): { changed: boolean; remaining: AccountConfig | null } {
+  const normalized = normalizeAccountConfig(account);
+  const existingCreds = normalized.credentials ?? [];
+  if (existingCreds.length > 0) {
+    const nextCreds = existingCreds.filter((c) => c.provider !== providerId);
+    if (nextCreds.length === existingCreds.length) {
+      return { changed: false, remaining: normalized };
+    }
+    if (nextCreds.length === 0) {
+      return { changed: true, remaining: null };
+    }
+    const remainingProviders = new Set(nextCreds.map((c) => c.provider));
+    const next: AccountConfig = {
+      ...normalized,
+      provider: nextCreds[0].provider,
+      credentials: nextCreds,
+    };
+    if (!remainingProviders.has(DEFAULT_PROVIDER)) {
+      delete next.projectId;
+      delete next.projectSource;
+      if (!remainingProviders.has("antigravity-agy") || normalized.provider !== "antigravity-agy") {
+        delete next.refreshToken;
+      }
+    }
+    if (!remainingProviders.has("openai-codex")) {
+      delete next.codexRefreshToken;
+      delete next.codexAccountId;
+    }
+    if (!remainingProviders.has("ollama") && !remainingProviders.has("opencode-zen")) {
+      delete next.apiKey;
+    }
+    return { changed: true, remaining: next };
+  }
+
+  if ((normalized.provider ?? DEFAULT_PROVIDER) === providerId) {
+    return { changed: true, remaining: null };
+  }
+  return { changed: false, remaining: normalized };
+}
+
+export async function removeAccountFromConfig(
+  email: string,
+  providerId?: string,
+): Promise<boolean> {
   const config = loadOrCreateAccountsConfig();
   const idx = config.accounts.findIndex((a) => a.email === email);
   if (idx < 0) return false;
-  config.accounts.splice(idx, 1);
+  if (providerId) {
+    const { changed, remaining } = removeProviderFromAccountConfig(config.accounts[idx], providerId);
+    if (!changed) return false;
+    if (remaining) {
+      config.accounts[idx] = remaining;
+    } else {
+      config.accounts.splice(idx, 1);
+    }
+  } else {
+    config.accounts.splice(idx, 1);
+  }
   await saveAccountsConfig(config);
   return true;
 }

@@ -64,6 +64,11 @@ describe("Models page switches in the rotator", () => {
       let body = "";
       req.on("data", (chunk) => { body += chunk.toString(); });
       req.on("end", () => {
+        if (req.url?.includes("writeTrajectoryAcls")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("{}");
+          return;
+        }
         targets.push(JSON.parse(body).model);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: "restored" }] } }] }));
@@ -168,7 +173,7 @@ describe("Models page switches in the rotator", () => {
     assert.equal(await rotator.setProviderOrder(["google-antigravity"]), true);
     const config = rotator.getConfig();
     assert.deepEqual(config.disabledModels, ["ollama/gemma4:31b"]);
-    assert.deepEqual(config.providerOrder, ["google-antigravity", "opencode-zen", "openai-codex", "ollama"]);
+    assert.deepEqual(config.providerOrder, ["google-antigravity", "opencode-zen", "openai-codex", "ollama", "antigravity-agy"]);
     assert.equal(
       rotator.getModelCatalog().find((entry: { id: string }) => entry.id === "gemma4:31b").offReason,
       "model",

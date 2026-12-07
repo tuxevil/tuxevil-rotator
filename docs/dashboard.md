@@ -70,7 +70,8 @@ Expanding a model row shows the routing decision for that pool: the active polic
 Accounts are shown as cards or as a compact sortable list; the toggle next to the search box switches between them and the choice is remembered in the browser.
 
 - **Filters**: All, Can serve, Cooling down and Needs attention (including accounts with a rejected Codex credential), plus a provider filter, a sort order (account, status, quota, health, requests, last used) and a search box. They are kept in the URL (`?status=`, `?provider=`, `?sort=`, `?dir=`, `?q=`).
-- **Cards** show the status, providers and tier, which models the account is serving, the quota per pool with its reset countdown (or **Start** for an idle window), requests, health and last use. Erroring, disabled and quarantined accounts also show the last error, and the last two a **Re-enable** or **Restore** button.
+- **Cards** show the status, providers and tier, which models the account is serving, per-pool and per-window quota progress bars (`5h`, `7d`, `weekly`, `monthly`) with reset countdowns (omitting duplicate pool summary bars when window bars are rendered, and showing **Start** for idle windows), requests, health and last use. Erroring, disabled and quarantined accounts also show the last error, and the last two a **Re-enable** or **Restore** button.
+- Compact list rows likewise render per-pool and per-window quota progress bars cleanly across all connected provider pools.
 - **Actions**: the **⋯** menu on each card or row has Open details, Re-enable, Restore to rotation, Disable, Quarantine, Always allow fresh windows (or Follow global fresh-window policy) and Remove account.
 - **Add account** opens the provider sign-in page in a new tab: `/login` when hosted OAuth is configured, otherwise `/login-cli`, which walks through the CLI flow. See [Adding Accounts](adding-accounts.md).
 
@@ -82,7 +83,7 @@ Clicking an account opens its drawer at `/dashboard/accounts/<email>`.
 
 - **Status** with an explanation, the tier selector (used by `tier-first` and `hybrid` routing), and **More** for every action in the menu above.
 - **Last error** with a suggested fix, plus per-model and per-provider cooldowns and rejected provider credentials (for example a Codex credential that needs a new login).
-- **Quota**: each pool's remaining quota, its window (5-hour, 7-day, monthly pool, or idle) and when it resets.
+- **Quota**: each pool's remaining quota (`claude`/`gemini` for Google Antigravity, `agy:claude`/`agy:gemini` for Antigravity AGY, `openai-codex`, `monthly` for Ollama), its window (`5h`, `7d`, monthly pool, or idle) and when it resets.
 - **Routing**: the decision and score for each model, and the health-score breakdown (quota minus the error, cooldown and availability penalties; see [Health Scoring](how-it-works.md#health-scoring)).
 - **Limits and activity**: total requests and requests since the last rotation, last use, daily account and project budgets, requests in flight against the concurrency cap, the fresh-window setting and the access token state.
 

@@ -55,6 +55,10 @@ export interface QuotaFetchContext {
     providerId: string,
     durationMs: number,
   ): void;
+  /** Optional refresh granularity hint (`quota-only` skips auth/user/models checks). */
+  refreshMode?: "full" | "quota-only";
+  /** When true, ask upstream caches (like language_server's 5m cache) to bypass and revalidate. */
+  forceRefresh?: boolean;
 }
 
 export type CredentialValidationResult =
@@ -80,6 +84,7 @@ export interface ProviderModel {
 export interface ModelListContext {
   ollamaModels: readonly string[];
   codexModels: readonly string[];
+  agyModels?: readonly string[];
 }
 
 export interface ProviderFeatures {
@@ -129,6 +134,24 @@ export interface ProviderAdapter {
   /** Poll current quota/usage and write it into account.quota. */
   fetchQuota(account: AccountRuntime, ctx: QuotaFetchContext): Promise<void>;
 
+  /** Ensure provider session metadata/bootstrap is fresh before inference. */
+  prepareSession?(
+    account: AccountRuntime,
+    ctx?: {
+      signal?: AbortSignal;
+      log?: (message: string) => void;
+      quarantineAccountAfterForbidden?: (
+        account: AccountRuntime,
+        sanction: AntigravitySanction,
+      ) => Promise<void>;
+      markProviderInvalid?: (
+        account: AccountRuntime,
+        providerId: string,
+        reason: string,
+      ) => void;
+    },
+  ): Promise<void>;
+
   // --- Request forwarding ---
   /** Build + send the upstream request, swapping in provider credentials. */
   forwardRequest(
@@ -166,7 +189,7 @@ export interface ProviderAdapter {
   /** Whether a model belongs to this provider. */
   ownsModel?(
     model: string,
-    context?: { ollamaModels?: Set<string>; codexModels?: Set<string> },
+    context?: { ollamaModels?: Set<string>; codexModels?: Set<string>; agyModels?: Set<string> },
   ): boolean;
   /** Returns the pool key for a model served by this provider. */
   getPoolKey?(model: string): string;

@@ -284,6 +284,9 @@ describe("AICode Phase 2 & Phase 3 routing", () => {
     });
 
     const ccpaStub = await startStubServer((req) => {
+      if (req.url === "/v1internal:writeTrajectoryAcls") {
+        return { status: 200, body: "{}" };
+      }
       ccpaCalls.push(req);
       return {
         status: 200,
@@ -414,7 +417,10 @@ describe("AICode Phase 2 & Phase 3 routing", () => {
       };
     });
 
-    const ccpaStub = await startStubServer(() => {
+    const ccpaStub = await startStubServer((req) => {
+      if (req.url === "/v1internal:writeTrajectoryAcls") {
+        return { status: 200, body: "{}" };
+      }
       ccpaGenHits += 1;
       return {
         status: 200,
@@ -726,6 +732,9 @@ describe("AICode Phase 2 & Phase 3 routing", () => {
           }),
         };
       }
+      if (req.url === "/v1alpha:fetchConfig") {
+        return { status: 200, body: JSON.stringify({ experimentConfig: { experimentFlags: [] } }) };
+      }
       aicodeOtherCalls += 1;
       return { status: 404, body: "{}" };
     });
@@ -824,11 +833,21 @@ describe("AICode Phase 2 & Phase 3 routing", () => {
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
+      if (
+        url.includes("oauth2/v2/userinfo") ||
+        url.includes("loadCodeAssist") ||
+        url.includes("fetchAdminControls") ||
+        url.includes("fetchUserInfo") ||
+        url.includes("listExperiments")
+      ) {
+        return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+      }
       return originalFetch(input, init);
     }) as typeof fetch;
 
     try {
       const acc = makeEligibleAccount();
+      acc.aicodeEligibility!.useAicodeMendel = false;
       acc.aicodeEligibility!.darkLaunchAicodeQuotaStatus = true;
       let flagged = false;
       await fetchProviderQuota(acc, {

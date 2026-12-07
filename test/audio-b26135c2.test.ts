@@ -13,6 +13,11 @@ it("transcribes the bytes accepted before the caller reuses its PCM buffer", asy
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    if (request.url?.includes("writeTrajectoryAcls")) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end("{}");
+      return;
+    }
     capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.end('data: {"candidates":[{"content":{"parts":[{"text":"accepted speech"}]},"finishReason":"STOP"}]}\n\n');

@@ -4,7 +4,6 @@
 
 import {
   ANTIGRAVITY_ENDPOINTS,
-  REQUEST_USER_AGENT,
   antigravityWireModel,
   applyModelAlias,
 } from "../../types.js";
@@ -33,13 +32,44 @@ import {
   toAntigravityWireEnvelope,
 } from "./twin-payload.js";
 import { withAntigravityContinuation } from "./continuation.js";
+import { nextAgyConversationIds, type AgyConversationIds } from "./agy-conversation.js";
+import {
+  buildAntigravityWireHeaders,
+  ensureAgyTrajectoryAcls,
+} from "./agy-session.js";
+import {
+  emitAgyGenerationResultTelemetry,
+  emitAgyGenerationStartTelemetry,
+} from "./agy-clearcut.js";
 import { getAccountIdentity } from "../../account-identity.js";
 import {
   forwardAicodeRequestOnce,
   resolveAicodeTarget,
 } from "./aicode-forward.js";
 
+export { buildAntigravityWireHeaders };
+
 const forwardLogger = logger.child("google-forward");
+
+function applyAgyConversationIds(
+  account: AccountRuntime,
+  body: RequestBody,
+): AgyConversationIds | null {
+  if (!isRecord(body.request) || !Array.isArray(body.request.contents)) return null;
+  const seed = typeof body.request.sessionId === "string" ? body.request.sessionId : "";
+  const ids = nextAgyConversationIds(
+    getAccountIdentity(account),
+    seed,
+    body.model,
+  );
+  body.requestId = ids.requestId;
+  body.request = {
+    ...body.request,
+    labels: { ...ids.labels, ...(isRecord(body.request.labels) ? body.request.labels : {}) },
+    sessionId: ids.sessionId,
+  };
+  return ids;
+}
 
 /** Max bytes kept in the SSE event buffer. A single event is rarely >1MB;
  *  if it is, we keep the last 1MB which is still enough to find usage. */
@@ -349,43 +379,6 @@ export interface ForwardRequestOptions {
     | Partial<Omit<AntigravityApiRetryOptions<ForwardedResponse>, "fn">>;
 }
 
-/**
- * Strict Antigravity CCPA wire header allowlist (twin to `ccpahttp` +
- * `codeassistclient.setHeaders`): never leak third-party SDK or proxy headers.
- */
-export function buildAntigravityWireHeaders(
-  account: AccountRuntime,
-  originalHeaders: Record<string, string>,
-): Record<string, string> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${account.accessToken ?? ""}`,
-    "User-Agent": REQUEST_USER_AGENT,
-  };
-  let requestReason = "";
-  for (const [key, value] of Object.entries(originalHeaders)) {
-    const lower = key.toLowerCase();
-    if (lower === "x-goog-request-reason" && typeof value === "string" && value.trim()) {
-      requestReason = value.trim();
-    }
-  }
-  requestReason ||= process.env.GOOG_REQUEST_REASON?.trim() || "";
-  // Never default to the account projectId or forward caller X-Goog-User-Project:
-  // Antigravity.app only sends X-Goog-User-Project when AICODE_DEV_PROJECT is set,
-  // and Google-managed Antigravity projects answer 403 PERMISSION_DENIED.
-  const userProjectHeader =
-    process.env.AICODE_DEV_PROJECT?.trim() ||
-    process.env.GOOG_USER_PROJECT?.trim() ||
-    "";
-  if (requestReason) {
-    headers["X-Goog-Request-Reason"] = requestReason;
-  }
-  if (userProjectHeader) {
-    headers["X-Goog-User-Project"] = userProjectHeader;
-  }
-  return headers;
-}
-
 class RetryableAntigravityHttpError extends Error {
   readonly status: number;
   readonly serverRetryDelayMs?: number;
@@ -602,8 +595,20 @@ export async function forwardRequest(
   const bodyToForward = applyAntigravityTwinPayload(strippedBody, {
     skipPromptInjection: preservePrompt === true,
     identityPrompt: resolveAntigravityIdentityPrompt(account),
-    sessionScope: getAccountIdentity(account),
   });
+  const agyIds = applyAgyConversationIds(account, bodyToForward);
+  if (agyIds) {
+    await ensureAgyTrajectoryAcls(account, agyIds.trajectoryId, originalHeaders, signal);
+    emitAgyGenerationStartTelemetry(account, {
+      conversationId: agyIds.conversationId,
+      trajectoryId: agyIds.trajectoryId,
+      executionId: agyIds.executionId,
+      createdAtMs: agyIds.createdAtMs,
+      step: agyIds.step,
+      isNewTrajectory: agyIds.isNewTrajectory,
+      model: bodyToForward.model,
+    });
+  }
   const wireEnvelope = toAntigravityWireEnvelope(bodyToForward);
   const requestBody = JSON.stringify(wireEnvelope);
   const forwardHeaders = buildAntigravityWireHeaders(account, originalHeaders);
@@ -636,7 +641,17 @@ export async function forwardRequest(
 
   const retrySpec = options?.apiRetry;
   if (retrySpec === false) {
-    return executeOnce();
+    const result = await executeOnce();
+    if (agyIds) {
+      emitAgyGenerationResultTelemetry(account, {
+        conversationId: agyIds.conversationId,
+        trajectoryId: agyIds.trajectoryId,
+        executionId: agyIds.executionId,
+        step: agyIds.step,
+        httpStatus: result.response.status,
+      });
+    }
+    return result;
   }
 
   const retryOptions =
@@ -644,7 +659,7 @@ export async function forwardRequest(
   const label = account.config.label || account.config.email;
 
   try {
-    return await runWithAntigravityApiRetry({
+    const result = await runWithAntigravityApiRetry({
       ...retryOptions,
       signal: retryOptions.signal ?? signal,
       classifyError: (error) => {
@@ -712,8 +727,27 @@ export async function forwardRequest(
         return result;
       },
     });
+    if (agyIds) {
+      emitAgyGenerationResultTelemetry(account, {
+        conversationId: agyIds.conversationId,
+        trajectoryId: agyIds.trajectoryId,
+        executionId: agyIds.executionId,
+        step: agyIds.step,
+        httpStatus: result.response.status,
+      });
+    }
+    return result;
   } catch (err) {
     if (err instanceof RetryableAntigravityHttpError) {
+      if (agyIds) {
+        emitAgyGenerationResultTelemetry(account, {
+          conversationId: agyIds.conversationId,
+          trajectoryId: agyIds.trajectoryId,
+          executionId: agyIds.executionId,
+          step: agyIds.step,
+          httpStatus: err.fallbackResult.response.status,
+        });
+      }
       return err.fallbackResult;
     }
     throw err;

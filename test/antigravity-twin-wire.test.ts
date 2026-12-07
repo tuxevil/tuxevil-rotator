@@ -64,6 +64,11 @@ async function startServer(
 		const chunks: Buffer[] = [];
 		req.on("data", (chunk) => chunks.push(chunk));
 		req.on("end", () => {
+			if (req.url?.includes("writeTrajectoryAcls")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end("{}");
+				return;
+			}
 			const captured = { headers: req.headers, body: Buffer.concat(chunks) };
 			captures.push(captured);
 			const out = reply(captured, captures.length - 1);
@@ -122,7 +127,7 @@ describe("v1internal envelope parity", () => {
 		const wire = toAntigravityWireEnvelope(twin);
 		assert.deepEqual(
 			Object.keys(wire).sort(),
-			["model", "project", "request", "requestId", "requestType", "userAgent", "userPromptId"],
+			["model", "project", "request", "requestId", "requestType", "userAgent"],
 		);
 	});
 
@@ -372,5 +377,24 @@ describe("Google kickstart policy", () => {
 			if (prev === undefined) delete process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART;
 			else process.env.TUXEVIL_ROTATOR_GOOGLE_KICKSTART = prev;
 		}
+	});
+});
+
+describe("antigravity-agy 403 ToS sanction detection", () => {
+	it("recognizes wrapped Connect-RPC PermissionDenied ToS bodies for antigravity-agy", () => {
+		const wrapped = JSON.stringify({
+			error: {
+				code: 403,
+				status: "PERMISSION_DENIED",
+				message:
+					"transport error (PermissionDenied, HTTP 403): This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+			},
+		});
+		assert.deepEqual(parseAntigravityAccountSanction("antigravity-agy", "access-probe", 403, wrapped), {
+			operation: "access-probe",
+			httpStatus: 403,
+			googleStatus: "PERMISSION_DENIED",
+		});
+		assert.equal(parseAntigravityAccountSanction("ollama", "generation", 403, wrapped), null);
 	});
 });

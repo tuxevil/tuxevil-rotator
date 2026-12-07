@@ -1,6 +1,6 @@
 # Compatibility Adapters
 
-The proxy exposes three API formats on top of the native Google Antigravity endpoint. The native `/v1internal:streamGenerateContent` route used by Pi is unaffected. The same three formats also serve Ollama Cloud and the isolated OpenAI Codex pool; routing is provider-aware and a request never crosses pool boundaries.
+The proxy exposes three API formats on top of the native Google Antigravity endpoint. The native `/v1internal:streamGenerateContent` route used by Pi remains exclusive to `google-antigravity`. The same three compatibility formats (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) also serve Antigravity AGY (`antigravity-agy`), Ollama Cloud, OpenCode Zen, and the isolated OpenAI Codex pool; routing is provider-aware and follows `providerOrder` when a model ID is listed by multiple providers.
 
 ## Available Models
 
@@ -29,6 +29,7 @@ curl http://localhost:51200/v1/models
 | `gpt-6-astra` | GPT-6 | `openai-codex` | Current GPT-6 model, via Codex OAuth |
 | `gpt-6-sol` | GPT-6 | `openai-codex` | Current GPT-6 model, via Codex OAuth |
 | `gpt-6-luna` | GPT-6 | `openai-codex` | Current GPT-6 model, via Codex OAuth |
+| Discovered from `language_server` `GetAvailableModels` (e.g. `claude-opus-5-5-high`, `claude-sonnet-5-5-high`, `gemini-4-neon-high`, `gemini-4-hydrogen-high`) | Antigravity AGY | `antigravity-agy` | Routed through Antigravity's local `language_server` Connect-RPC (`StreamModelResponse` or unary `GetModelResponse` when tools are present); see [Antigravity AGY integration](integrations/antigravity-agy.md) |
 | Discovered from `https://opencode.ai/zen/v1/models` (e.g. `big-pickle`, `deepseek-v4.1-flash-free`, `gpt-5.6-sol`, `kimi-k3`) | OpenCode Zen | `opencode-zen` | Chat models exposed with `chat-completions` or `responses` are discovered at startup, on every quota poll and from the Models page refresh. Free and paid models are listed; the curated free list is only a fallback. Claude (`messages`) and Gemini (`generate-content`) wire formats are not forwarded yet. |
 | `gpt-oss:20b`, `gpt-oss:120b`, `gemma4:31b`, `kimi-k3`, `minimax-m3`, `deepseek-v4-pro`, ... | Ollama Cloud | `ollama` | Catalog fetched at startup from `https://ollama.com/api/tags` |
 

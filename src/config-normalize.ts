@@ -54,14 +54,29 @@ export function normalizeAccountConfig(account: AccountConfig): AccountConfig {
     });
   }
 
+  if (
+    !providers.has("antigravity-agy") &&
+    provider === "antigravity-agy" &&
+    (typeof account.refreshToken === "string" || typeof account.projectId === "string")
+  ) {
+    addCredential({
+      provider: "antigravity-agy",
+      refreshToken: account.refreshToken,
+      ...(account.projectId ? { providerAccountId: account.projectId } : {}),
+      proxyUrl: account.proxyUrl,
+    });
+  }
+
   // A projectId/projectSource is unambiguously an Antigravity legacy field.
-  // When the legacy provider was not Codex, refreshToken is sufficient too.
+  // When the legacy provider was not Codex or AGY, refreshToken is sufficient too.
   // Codex also used a top-level refreshToken historically, so do not reinterpret
   // that field as Google unless there is a Google-specific marker.
   const hasLegacyGoogleFields =
-    account.projectId !== undefined ||
-    account.projectSource !== undefined ||
-    (provider !== "openai-codex" && account.refreshToken !== undefined);
+    (provider !== "antigravity-agy" &&
+      (account.projectId !== undefined || account.projectSource !== undefined)) ||
+    (provider !== "openai-codex" &&
+      provider !== "antigravity-agy" &&
+      account.refreshToken !== undefined);
   if (!providers.has(DEFAULT_PROVIDER) && hasLegacyGoogleFields) {
     addCredential({
       provider: DEFAULT_PROVIDER,

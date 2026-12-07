@@ -25,6 +25,11 @@ describe("forwardRequest preserves synthetic Continue turn unwrapped (8aabfcb7)"
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
+        if (req.url?.includes("writeTrajectoryAcls")) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("{}");
+          return;
+        }
         captured.push(Buffer.concat(chunks).toString("utf8"));
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.end("data: {}\n\n");

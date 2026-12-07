@@ -10,6 +10,10 @@ import { join } from "node:path";
 import { getConfigDir } from "./paths.js";
 import { rotatorEnv } from "./env.js";
 import {
+  encryptAgyStashJson,
+  encryptAgyVaultJson,
+} from "./token-encryption.js";
+import {
   backupFile,
   readTextFile,
   writeJsonFileAtomic,
@@ -73,6 +77,18 @@ interface DiskFileSpec {
 
 const DISK_FILES: Record<string, DiskFileSpec> = {
   accounts_json: { filename: "accounts.json", backup: true, trim: false },
+  agy_accounts: {
+    filename: "agy-accounts.json",
+    backup: false,
+    trim: false,
+    mode: 0o600,
+  },
+  agy_login_stash: {
+    filename: "agy-login-stash.json",
+    backup: false,
+    trim: false,
+    mode: 0o600,
+  },
   admin_token: {
     filename: ".admin-token",
     backup: false,
@@ -105,6 +121,62 @@ const MAX_RETRIES = 3;
 interface PendingWrite {
   value: string;
   attempts: number;
+}
+
+export function accountsJsonReferencesAgy(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw) as {
+      accounts?: Array<{
+        provider?: unknown;
+        credentials?: Array<{ provider?: unknown }>;
+      }>;
+    };
+    if (!Array.isArray(parsed.accounts)) return false;
+    return parsed.accounts.some(
+      (account) =>
+        account?.provider === "antigravity-agy" ||
+        (Array.isArray(account?.credentials) &&
+          account.credentials.some((cred) => cred?.provider === "antigravity-agy")),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function migrateMissingAgyDiskEntries(params: {
+  cache: Map<string, string>;
+  configDir: string;
+  persist: (key: string, value: string) => Promise<void>;
+  readFile?: (path: string) => Promise<string | null>;
+}): Promise<string[]> {
+  const { cache, configDir, persist } = params;
+  const reader = params.readFile ?? readTextFile;
+  if (!accountsJsonReferencesAgy(cache.get("accounts_json"))) {
+    return [];
+  }
+  const migrated: string[] = [];
+  for (const key of ["agy_accounts", "agy_login_stash"] as const) {
+    if (cache.has(key)) continue;
+    const spec = DISK_FILES[key];
+    if (!spec) continue;
+    try {
+      const content = await reader(join(configDir, spec.filename));
+      const rawValue = spec.trim ? content?.trim() : content;
+      if (!rawValue) continue;
+      const value =
+        key === "agy_accounts"
+          ? encryptAgyVaultJson(rawValue)
+          : encryptAgyStashJson(rawValue);
+      cache.set(key, value);
+      await persist(key, value);
+      migrated.push(spec.filename);
+      console.log(`Migrated ${spec.filename} from disk to database`);
+    } catch (err) {
+      console.error(`Failed to migrate ${spec.filename} from disk: ${err}`);
+    }
+  }
+  return migrated;
 }
 
 export class PostgresSettingsRepository implements ISettingsRepository {
@@ -147,10 +219,17 @@ export class PostgresSettingsRepository implements ISettingsRepository {
     }
 
     // Migrate non-account settings from disk for any keys not already in DB.
-    // accounts.json is deliberately excluded: when PostgreSQL is configured,
-    // it must be the sole source of account credentials.
+    // accounts.json remains excluded so stale disk accounts never re-enter DB,
+    // while pre-DB agy-accounts.json / agy-login-stash.json are migrated once below
+    // when accounts_json already references antigravity-agy accounts.
     for (const [key, spec] of Object.entries(DISK_FILES)) {
-      if (key === "accounts_json") continue;
+      if (
+        key === "accounts_json" ||
+        key === "agy_accounts" ||
+        key === "agy_login_stash"
+      ) {
+        continue;
+      }
       if (this.cache.has(key)) continue;
       try {
         const path = join(getConfigDir(), spec.filename);
@@ -172,6 +251,20 @@ export class PostgresSettingsRepository implements ISettingsRepository {
         console.error(`Failed to migrate ${spec.filename} from disk: ${err}`);
       }
     }
+
+    const pool = this.pool;
+    await migrateMissingAgyDiskEntries({
+      cache: this.cache,
+      configDir: getConfigDir(),
+      persist: async (key, value) => {
+        await pool.query(
+          `INSERT INTO rotator_settings (key, value, updated_at)
+           VALUES ($1, $2, CURRENT_TIMESTAMP)
+           ON CONFLICT (key) DO NOTHING`,
+          [key, value],
+        );
+      },
+    });
 
     this.initialized = true;
   }

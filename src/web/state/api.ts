@@ -2,7 +2,7 @@ import type { AccessReport } from "../../model-access-api.js";
 // Typed client for the admin API. Auth rides on the HttpOnly session cookie,
 // so no token is ever handled in page JavaScript.
 
-import type { AccountTier, Config, SpendLog, VirtualKey } from "../../types.js";
+import type { AccountTier, Config, ModelQuota, SpendLog, VirtualKey } from "../../types.js";
 import type {
   ActivityResponse,
   DashboardSnapshot,
@@ -16,6 +16,17 @@ export interface EffortRouteBody {
   alias: string;
   defaultEffort: string;
   targets: Record<string, string>;
+}
+
+export interface AccessProbeResult {
+  provider?: string;
+  model?: string;
+  kind?: string;
+  status?: number | null;
+  quarantined?: boolean;
+  durationMs?: number;
+  error?: string;
+  reason?: string;
 }
 
 export class ApiError extends Error {
@@ -153,7 +164,27 @@ export const api = {
   disable: (email: string) => request("POST", `/api/disable/${enc(email)}`),
   quarantine: (email: string) => request("POST", `/api/quarantine/${enc(email)}`),
   restore: (email: string) => request("POST", `/api/restore/${enc(email)}`),
-  remove: (email: string) => request("POST", `/api/remove-account/${enc(email)}`),
+  refreshQuota: (email: string) =>
+    request<{ ok: boolean; email: string; quota?: ModelQuota[]; error?: string }>(
+      "POST",
+      `/api/refresh-quota/${enc(email)}`,
+      undefined,
+      { allowNotOk: true },
+    ),
+  probeAccess: (accountId: string, provider: string, model?: string) =>
+    request<AccessProbeResult>(
+      "POST",
+      "/api/model-access/probe",
+      {
+        accountId,
+        provider,
+        ...(model ? { model } : {}),
+        allowUnadvertised: true,
+      },
+      { allowNotOk: true },
+    ),
+  remove: (email: string, provider?: string) =>
+    request("POST", `/api/remove-account/${enc(email)}${provider ? `?provider=${enc(provider)}` : ""}`),
   setTier: (email: string, tier: AccountTier) =>
     request("POST", `/api/set-tier/${enc(email)}/${enc(tier)}`),
   setAccountFreshOverride: (email: string, on: boolean) =>
@@ -232,6 +263,34 @@ export const api = {
         endDate: q.endDate,
       })}`,
     ),
+
+  cliLogin: (payload: {
+    provider: string;
+    action?: "status" | "start" | "complete" | "cancel" | "import-json" | "import-current" | "import-cc-switch";
+    session?: string;
+    redirectUrl?: string;
+    accountsJson?: unknown;
+    email?: string;
+    apiKey?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      error?: string;
+      provider?: string;
+      session?: string;
+      authUrl?: string;
+      email?: string;
+      emails?: string[];
+      importedCount?: number;
+      skippedCount?: number;
+      projectId?: string;
+      isNew?: boolean;
+      acpAvailable?: boolean;
+      acpSupported?: boolean;
+      keychainAvailable?: boolean;
+      uncollectedLogin?: { id: string; email?: string; label: string } | null;
+      ccSwitchDetected?: { path: string; accountCount: number } | null;
+    }>("POST", "/api/cli-login", payload),
 };
 
 export type BenchmarkEvent =

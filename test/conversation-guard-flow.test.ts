@@ -264,8 +264,13 @@ describe("conversation guard across distinct sessions with identical opening tur
 	async function startMockUpstream(handler: () => { status: number; contentType: string; body: string }): Promise<{ hits: () => number }> {
 		let count = 0;
 		const server = createServer((req, res) => {
-			count++;
 			req.resume();
+			if (req.url?.includes("writeTrajectoryAcls")) {
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end("{}");
+				return;
+			}
+			count++;
 			const reply = handler();
 			res.writeHead(reply.status, { "Content-Type": reply.contentType });
 			res.end(reply.body);

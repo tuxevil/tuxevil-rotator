@@ -4,6 +4,7 @@ import { classifyAccessObservation, observeAccessAttempt, logAccessPolicyShadow 
 import { serveModelAccessApi, serveProviderPlanApi } from "./model-access-api.js";
 import { createUsageLimitsHandler, USAGE_LIMITS_PATH } from "./usage-limits.js";
 import { carriesUsageReadToken } from "./usage-limits-auth.js";
+import { serveServingCreditsApi } from "./serving-credits.js";
 // HTTP reverse proxy - forwards requests to Antigravity with credential rotation
 
 import {
@@ -29,6 +30,7 @@ import { getCredentialGeneration } from "./account-identity.js";
 import type { AccountRotator } from "./rotator.js";
 import { COMPACT_SESSION_REQUIRED } from "./conversation-guard.js";
 import { DEFAULT_PROVIDER, getProviderAdapter, getProviderForAccount, findProviderForModel, isKnownProvider } from "./providers/registry.js";
+import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
 import {
   isProviderModelOff,
   isRequestOff,
@@ -102,6 +104,7 @@ import {
   serveDisableApi,
   serveQuarantineApi,
   serveRestoreApi,
+  serveRefreshQuotaApi,
   serveRemoveAccountApi,
   serveSetTierApi,
   serveFreshWindowStartsApi,
@@ -189,6 +192,7 @@ export function providerAdapterForModel(
     const context = {
       ollamaModels: new Set(rotator?.getOllamaModels?.() ?? []),
       codexModels: new Set(rotator?.getCodexModels?.() ?? []),
+      agyModels: new Set(rotator?.getAgyModels?.() ?? []),
     };
     const effortRoutingKind = classifyEffortRoutingModel(model);
     if (effortRoutingKind && context.ollamaModels.has(model)) {
@@ -268,6 +272,7 @@ import {
   hasTransientBackendOverloadMarker,
   isAntigravityRetryableError,
   isModelCapacityExhaustedError,
+  isRequestPayloadLimitError,
   parseRetryAfterMs,
   RESOURCE_EXHAUSTED_FALLBACK_MS,
 } from "./rate-limit-parser.js";
@@ -495,6 +500,13 @@ export async function classifyUpstreamResponse(
 ): Promise<UpstreamAction> {
   if (response.status === 429 || response.status === 402) {
     const errorText = await response.text().catch(() => "");
+    if (isRequestPayloadLimitError(errorText)) {
+      return {
+        kind: "bad-request",
+        errorText,
+        endpoint,
+      };
+    }
     if (providerId === DEFAULT_PROVIDER && isModelCapacityExhaustedError(errorText)) {
       return {
         kind: "rotate-on-5xx",
@@ -514,7 +526,9 @@ export async function classifyUpstreamResponse(
     const cooldownMs = transientRateLimit
       ? BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS
       : providerResourceExhausted
-        ? providerId === DEFAULT_PROVIDER || providerId === "openai-codex"
+        ? providerId === DEFAULT_PROVIDER ||
+            providerId === ANTIGRAVITY_AGY_PROVIDER_ID ||
+            providerId === "openai-codex"
           ? parseRetryAfterMs(
               errorText,
               response.headers,
@@ -841,13 +855,14 @@ async function handleUpstreamAccountAction(
       model,
       action.cooldownMs,
       action.errorText.slice(0, 300),
-      { zeroQuotaDisplay: !action.transientRateLimit },
+      { zeroQuotaDisplay: !action.transientRateLimit, providerId: provider.id },
     );
     rotator.recordProvider429(
       account,
       model,
       action.cooldownMs,
       action.providerResourceExhausted,
+      provider.id,
     );
     logRequestEnd(
       429,
@@ -1433,6 +1448,10 @@ export async function benchmarkAccount(
 
   try {
     await rotator.ensureValidToken(account, benchmarkProvider.id);
+    await rotator.ensureProviderSession?.(account, benchmarkProvider.id, signal);
+    if (account.flagged) {
+      return benchmarkFailure(account, startedAt, account.lastError || "Account quarantined", ttfbMs);
+    }
     if (unavailable()) return unavailableResult;
     if (turnedOff()) return turnedOffResult;
     signal.throwIfAborted();
@@ -1606,6 +1625,7 @@ export async function withRotation<T>(
   const providerId = body.providerId ?? routedProviderId(rotator, model) ?? findProviderForModel(model, {
     ollamaModels: new Set(rotator.getOllamaModels?.() ?? []),
     codexModels: new Set(rotator.getCodexModels?.() ?? []),
+    agyModels: new Set(rotator.getAgyModels?.() ?? []),
   })?.id;
   const policyModel = requiresAntigravityAccessPolicy(model) || body.displayModel?.toLowerCase() === "auto"
     ? model
@@ -1781,6 +1801,7 @@ export async function withRotation<T>(
       // A parent account may carry Google + Codex credentials; refresh the
       // selected provider, never merely the account's primary provider.
       await provider.ensureValidToken(account);
+      await rotator.ensureProviderSession?.(account, provider.id, signal);
       if (requestIsOff(provider.id)) return modelOffOutcome();
       // The operator may also turn this provider off for just this account.
       if (rotator.isProviderOffForAccount?.(account, provider.id)) {
@@ -1789,10 +1810,12 @@ export async function withRotation<T>(
         return sendNoAccountsAvailable(`${provider.id} turned off for ${label}`);
       }
       if (rotator.getConfig?.().modelAccessShadow === true) logAccessPolicyShadow(account.config, provider.id, model, originalHeaders);
-      if (account.flagged) {
-        logRequestEnd("account-quarantined");
+      if (account.flagged || account.invalidProviders?.[provider.id]) {
+        logRequestEnd(account.flagged ? "account-quarantined" : "account-invalid");
         if (attempt < maxRetries) continue;
-        return sendNoAccountsAvailable(`${label} was quarantined`);
+        return sendNoAccountsAvailable(
+          account.flagged ? `${label} was quarantined` : `${label} credential invalidated`,
+        );
       }
       const credentialGeneration = getCredentialGeneration(account, provider.id);
       rotator.recordUpstreamAttempt(account);
@@ -2431,6 +2454,7 @@ async function handleProxyRequest(
         providerId,
       );
       await provider.ensureValidToken(account);
+      await rotator.ensureProviderSession?.(account, provider.id, clientController.signal);
       if (requestIsOff()) {
         sendModelOff();
         return;
@@ -2443,10 +2467,12 @@ async function handleProxyRequest(
         return;
       }
       if (rotator.getConfig?.().modelAccessShadow === true) logAccessPolicyShadow(account.config, provider.id, body.model, flattenHeaders(req.headers));
-      if (account.flagged) {
-        logRequestEnd("account-quarantined");
+      if (account.flagged || account.invalidProviders?.[provider.id]) {
+        logRequestEnd(account.flagged ? "account-quarantined" : "account-invalid");
         if (attempt < maxRetries) continue;
-        sendNoAccountsAvailable(`${label} was quarantined`);
+        sendNoAccountsAvailable(
+          account.flagged ? `${label} was quarantined` : `${label} credential invalidated`,
+        );
         return;
       }
       const credentialGeneration = getCredentialGeneration(account, provider.id);
@@ -3061,7 +3087,9 @@ export function startProxy(
     if (method === "GET" && pathname === "/login-cli") {
       if (!requireAdmin(req, res)) return;
       trackFeature("cliLogin");
-      serveCliLogin(res, rotator);
+      const initialProvider =
+        new URL(url, "http://localhost").searchParams.get("provider") || undefined;
+      serveCliLogin(res, rotator, initialProvider);
       return;
     }
 
@@ -3250,6 +3278,18 @@ export function startProxy(
       return;
     }
 
+    if (method === "POST" && pathname.startsWith("/api/refresh-quota/")) {
+      if (!requireAdmin(req, res)) return;
+      const email = decodePathSegment(pathname.slice("/api/refresh-quota/".length));
+      if (email === null) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Invalid URL encoding" }));
+        return;
+      }
+      void serveRefreshQuotaApi(res, rotator, email);
+      return;
+    }
+
     if (method === "POST" && pathname.startsWith("/api/remove-account/")) {
       if (!requireAdmin(req, res)) return;
       const email = decodePathSegment(
@@ -3260,7 +3300,9 @@ export function startProxy(
         res.end(JSON.stringify({ ok: false, error: "Invalid URL encoding" }));
         return;
       }
-      void serveRemoveAccountApi(res, rotator, email);
+      const provider =
+        new URL(url, "http://localhost").searchParams.get("provider")?.trim() || undefined;
+      void serveRemoveAccountApi(res, rotator, email, provider);
       return;
     }
 
@@ -3510,6 +3552,24 @@ export function startProxy(
     }
 
     // OpenAI-compatible adapter route (additive; does not affect native v1internal route)
+    if (method === "GET" && pathname === "/v1/credits") {
+      serveServingCreditsApi(req, res, rotator).catch((err) => {
+        log(`Serving credits error: ${err}`, rotator, "error");
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+        }
+        res.end(
+          JSON.stringify({
+            error: {
+              message: "Internal credits error",
+              type: "server_error",
+            },
+          }),
+        );
+      });
+      return;
+    }
+
     if (method === "GET" && pathname === "/v1/models") {
       serveOpenAIModels(res, rotator);
       return;

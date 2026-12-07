@@ -155,14 +155,41 @@ export async function serveRestoreApi(
   res.end(JSON.stringify({ ok, email }));
 }
 
-export async function serveRemoveAccountApi(
+export async function serveRefreshQuotaApi(
   res: ServerResponse,
   rotator: AccountRotator,
   email: string,
 ): Promise<void> {
-  const ok = await rotator.removeAccount(email);
+  try {
+    const result = await rotator.refreshAccountQuota(email);
+    const status = result.ok
+      ? 200
+      : result.error === "Account not found"
+        ? 404
+        : 409;
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(result));
+  } catch (err) {
+    res.writeHead(500, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: false,
+        email,
+        error: err instanceof Error ? err.message : "Failed to refresh quota",
+      }),
+    );
+  }
+}
+
+export async function serveRemoveAccountApi(
+  res: ServerResponse,
+  rotator: AccountRotator,
+  email: string,
+  provider?: string,
+): Promise<void> {
+  const ok = await rotator.removeAccount(email, provider);
   res.writeHead(ok ? 200 : 400, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ ok, email }));
+  res.end(JSON.stringify({ ok, email, ...(provider ? { provider } : {}) }));
 }
 
 export async function serveSetTierApi(

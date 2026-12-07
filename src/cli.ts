@@ -47,7 +47,41 @@ switch (command) {
         ? process.argv[providerFlag + 1]
         : undefined;
     const importFlag = process.argv.indexOf("--import");
-    if (providerId === "openai-codex" && importFlag >= 0) {
+    const importKeychainFlag = process.argv.indexOf("--import-keychain");
+    const importCcSwitchFlag = process.argv.indexOf("--import-cc-switch");
+    if (providerId === "antigravity-agy" && importKeychainFlag >= 0) {
+      const { addAccountToConfig } = await import("./account-store.js");
+      const { importAgyKeychainLogin } = await import("./providers/antigravity-agy/login.js");
+      try {
+        const account = await importAgyKeychainLogin();
+        const { isNew } = await addAccountToConfig(account);
+        console.log(`  ${isNew ? "Added" : "Updated"} ${account.email} in Antigravity AGY credentials`);
+      } catch (err) {
+        console.error(`Antigravity AGY keychain import failed: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+      }
+    } else if (providerId === "antigravity-agy" && importCcSwitchFlag >= 0) {
+      const { addAccountToConfig } = await import("./account-store.js");
+      const { importCcSwitchAgyAccounts } = await import("./providers/antigravity-agy/login.js");
+      const rawNext = process.argv[importCcSwitchFlag + 1];
+      const sourcePath = rawNext && !rawNext.startsWith("--") ? rawNext : undefined;
+      try {
+        const { accounts, skipped } = await importCcSwitchAgyAccounts(sourcePath);
+        for (const account of accounts) {
+          const { isNew } = await addAccountToConfig(account);
+          console.log(`  ${isNew ? "Added" : "Updated"} ${account.email} in Antigravity AGY credentials`);
+        }
+        if (accounts.length === 0) {
+          console.log("  No Antigravity AGY accounts imported.");
+        }
+        if (skipped.length > 0) {
+          console.warn(`  Skipped ${skipped.length} invalid entry(s): ${skipped.join(", ")}`);
+        }
+      } catch (err) {
+        console.error(`Antigravity AGY cc-switch import failed: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+      }
+    } else if (providerId === "openai-codex" && importFlag >= 0) {
       const importPath = process.argv[importFlag + 1];
       if (!importPath || importPath.startsWith("--")) {
         console.error("Usage: tuxevil-rotator login --provider openai-codex --import <auth.json>");
@@ -382,8 +416,9 @@ switch (command) {
     console.log();
     console.log("Usage:");
     console.log("  tuxevil-rotator start     Start the proxy (default)");
-    console.log("  tuxevil-rotator login     Add an account (use --provider openai-codex for Codex OAuth)");
+    console.log("  tuxevil-rotator login     Add an account (use --provider openai-codex or --provider antigravity-agy)");
     console.log("  tuxevil-rotator login --provider openai-codex --import <auth.json>");
+    console.log("  tuxevil-rotator login --provider antigravity-agy [--import-keychain | --import-cc-switch [path]]");
     console.log(
       "  tuxevil-rotator import    Import Google/Pi accounts from JSON (default: ~/.config/antigravity/accounts.json)",
     );

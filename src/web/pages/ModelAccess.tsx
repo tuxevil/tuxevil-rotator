@@ -13,7 +13,7 @@ import { masker } from "../state/store.js";
 import { Icon } from "../components/icons.js";
 import { EmptyState, Panel, SearchInput, Segmented, Spinner } from "../components/ui.js";
 
-const PROVIDERS = ["google-antigravity", "openai-codex", "ollama", "opencode-zen"];
+const PROVIDERS = ["google-antigravity", "antigravity-agy", "openai-codex", "ollama", "opencode-zen"];
 const PLANS = ["free", "plus", "pro-trial", "pro-paid", "ultra", "enterprise"];
 const CLIENTS = ["unknown", "opencode", "other"] as const;
 const CLIENT_LABEL: Record<(typeof CLIENTS)[number], string> = { unknown: "Unknown", opencode: "OpenCode", other: "Other" };

@@ -29,4 +29,4 @@ Se aceptan un array de cuentas, un objeto con la propiedad `accounts` o una cuen
 
 La operación es idempotente: al repetirla no crea cuentas duplicadas. Si ya existe una cuenta con el mismo email, conserva sus credenciales Ollama y agrega o actualiza la credencial Google Antigravity.
 
-> **Nota:** este importador sólo cubre credenciales Google Antigravity. Para importar credenciales OpenAI Codex desde un export del Codex CLI (`~/.codex/auth.json`), usa `tuxevil-rotator login --provider openai-codex --import <ruta>` — ver [Codex](integrations/codex.md).
+> **Nota:** este importador sólo cubre credenciales Google Antigravity. Para importar cuentas **Antigravity AGY** desde `cc-switch` (`~/.cc-switch/agy_accounts.json`) o desde el keychain del sistema, usa `tuxevil-rotator login --provider antigravity-agy --import-cc-switch [ruta]` o `--import-keychain` — ver [Antigravity AGY](integrations/antigravity-agy.md). Para importar credenciales OpenAI Codex desde un export del Codex CLI (`~/.codex/auth.json`), usa `tuxevil-rotator login --provider openai-codex --import <ruta>` — ver [Codex](integrations/codex.md).

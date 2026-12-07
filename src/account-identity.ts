@@ -34,6 +34,8 @@ export function getProviderCredentialDetails(
 
   if (provider === "google-antigravity") {
     secret ||= norm.refreshToken || norm.apiKey || "";
+  } else if (provider === "antigravity-agy") {
+    secret ||= norm.refreshToken || "";
   } else if (provider === "openai-codex") {
     providerAccountId ||= norm.codexAccountId || "";
     secret ||= norm.codexRefreshToken || "";

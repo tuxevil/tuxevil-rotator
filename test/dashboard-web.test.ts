@@ -251,7 +251,7 @@ describe("model pools", () => {
 describe("attention items", () => {
   const data = overview({
     accounts: [
-      account("flag@x.dev", { status: "flagged", lastError: "Account requires verification" }),
+      account("flag@x.dev", { status: "flagged", lastError: "Account requires verification", flaggedAt: NOW - 2 * H }),
       account("err@x.dev", { status: "error", lastError: "HTTP 429" }),
       account("off@x.dev", { status: "disabled" }),
       account("ok@x.dev", { tier: "free" }),
@@ -275,6 +275,7 @@ describe("attention items", () => {
 
     const flagged = items.find((i) => i.id === "flagged:flag@x.dev")!;
     assert.equal(flagged.title, "name(flag@x.dev) is quarantined");
+    assert.equal(flagged.detectedAt, NOW - 2 * H);
     assert.deepEqual(flagged.actions.map((a) => a.kind), ["open-account", "restore"]);
     assert.match(flagged.hint ?? "", /Antigravity IDE/);
 

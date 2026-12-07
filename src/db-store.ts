@@ -12,8 +12,12 @@ import { rotatorEnv } from "./env.js";
 import { applyConfigDefaults } from "./config-defaults.js";
 import {
   decryptAccountsInConfig,
+  decryptAgyStashJson,
+  decryptAgyVaultJson,
   decryptTypeSafeRoutingInConfig,
   encryptAccountsInConfig,
+  encryptAgyStashJson,
+  encryptAgyVaultJson,
   encryptTypeSafeRoutingInConfig,
 } from "./token-encryption.js";
 import {
@@ -244,4 +248,42 @@ export function getCachedAccessEvidence(): unknown {
 export async function setCachedAccessEvidence(value: unknown): Promise<void> {
   assertInitialized();
   await repository.set("model_access_evidence", JSON.stringify(value));
+}
+
+// --- Antigravity AGY vault & stash ---
+
+export function getCachedAgyAccountsRaw(): string | null {
+  assertInitialized();
+  const raw = repository.get("agy_accounts");
+  if (!raw) return null;
+  try {
+    return decryptAgyVaultJson(raw);
+  } catch (err) {
+    console.error(`Failed to decrypt agy_accounts from repository: ${err}`);
+    return raw;
+  }
+}
+
+export async function setCachedAgyAccountsRaw(rawJson: string): Promise<void> {
+  assertInitialized();
+  const payload = encryptAgyVaultJson(rawJson);
+  await repository.set("agy_accounts", payload);
+}
+
+export function getCachedAgyStashRaw(): string | null {
+  assertInitialized();
+  const raw = repository.get("agy_login_stash");
+  if (!raw) return null;
+  try {
+    return decryptAgyStashJson(raw);
+  } catch (err) {
+    console.error(`Failed to decrypt agy_login_stash from repository: ${err}`);
+    return raw;
+  }
+}
+
+export async function setCachedAgyStashRaw(rawJson: string): Promise<void> {
+  assertInitialized();
+  const payload = encryptAgyStashJson(rawJson);
+  await repository.set("agy_login_stash", payload);
 }

@@ -201,6 +201,11 @@ describe("effort routing virtual-key endpoint boundary", () => {
 			let body = "";
 			req.on("data", (chunk) => { body += chunk.toString(); });
 			req.on("end", () => {
+				if (req.url?.includes("writeTrajectoryAcls")) {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end("{}");
+					return;
+				}
 				upstreamModels.push(String(JSON.parse(body).model));
 				res.writeHead(200, { "Content-Type": "text/event-stream" });
 				res.end(

@@ -593,7 +593,8 @@ export interface AntigravitySanction {
     | "generation" | "kickstart" | "benchmark" | "access-probe"
     | "loadCodeAssist" | "listExperiments" | "onboardUser" | "countTokens"
     | "fetchAvailableModels" | "retrieveUserQuota" | "retrieveUserQuotaSummary"
-    | "fetchQuotaStatus";
+    | "fetchQuotaStatus" | "fetchAdminControls" | "fetchUserInfo"
+    | "writeTrajectoryAcls";
   httpStatus: 403;
   googleStatus?: "PERMISSION_DENIED";
   googleReason?: string;
@@ -615,6 +616,8 @@ export interface AccountRuntime {
   aicodeEligibility?: {
     credentialGeneration: string;
     checkedAt: number;
+    loadCheckedAt?: number;
+    experimentsCheckedAt?: number;
     personalConsumer: boolean | null;
     useAicodeMendel: boolean | null;
     /** `enable-inference-traffic-migration`: gates AICode generation in Antigravity.app. */
@@ -625,7 +628,32 @@ export interface AccountRuntime {
     genericSystemPrompt?: boolean | null;
     /** `gzip-request-min-bytes`: gzip inference bodies at/above this size; 0 = off. */
     gzipRequestMinBytes?: number | null;
+    /** `shadow-call-aicode-mendel`: triggers GET v1alpha:fetchConfig shadow eval. */
+    shadowCallAicodeMendel?: boolean | null;
+    /** `apply-trajectory-acls`: enables POST v1internal:writeTrajectoryAcls before generation. */
+    applyTrajectoryAcls?: boolean | null;
+    /** `enable-clearcut-upload-gzip`: gzip Clearcut batches when large. */
+    enableClearcutUploadGzip?: boolean | null;
+    /** `enforce-telemetry-disabled`: suppresses Clearcut uploads. */
+    enforceTelemetryDisabled?: boolean | null;
+    experimentIds?: number[];
     userTierId?: string | null;
+  };
+  /** Cached agy CLI session state (userinfo, admin controls, region/settings). */
+  agySession?: {
+    credentialGeneration: string;
+    checkedAt: number;
+    userInfoCheckedAt?: number;
+    userInfo?: { id?: string; email?: string };
+    regionCode?: string;
+    userSettings?: {
+      telemetryEnabled?: boolean;
+      userDataCollectionForceDisabled?: boolean;
+      consumerTermsAccepted?: boolean;
+      gcpTermsAccepted?: boolean;
+    };
+    disableTelemetry?: boolean;
+    startupTelemetrySent?: boolean;
   };
   /** Cached Google AICode runtime discovery (fetchConfig/fetchLicenses/cooldown). */
   aicodeState?: {
@@ -675,6 +703,7 @@ export interface AccountRuntime {
   consecutiveErrors: number;
   disabled: boolean; // permanently disabled (revoked token, etc.)
   flagged: boolean; // flagged for infringement/abuse by Google
+  flaggedAt?: number; // epoch ms when the flag/ban was first detected
   inFlightRequests: number;
   inFlightByModel: Record<string, number>;
   allowFreshWindowStartsOverride: boolean;
@@ -736,6 +765,8 @@ export interface PersistedState {
   dynamicModelQuotaPools?: Record<string, string>;
   // Exact account ownership for dynamically discovered model IDs.
   dynamicModelOwnership?: PersistedDynamicModelOwnership;
+  /** Discovered Antigravity AGY catalog entries preserved for instant warm-start listing. */
+  agyModelCatalog?: import("./providers/antigravity-agy/catalog.js").AgyModelEntry[];
   // Per-model active account index
   modelAccounts: Record<string, number>;
   // Per-model request count on the active account
@@ -764,10 +795,13 @@ export interface PersistedState {
       quotaExhaustedAt: number;
       disabled: boolean;
       flagged: boolean;
+      flaggedAt?: number | null;
       flagReason?: string | null;
       antigravitySanction?: AntigravitySanction;
       allowFreshWindowStartsOverride?: boolean;
       disabledProviders?: string[];
+      quota?: ModelQuota[];
+      lastQuotaPoll?: number;
     }
   >;
 }
@@ -823,6 +857,7 @@ export interface StatusResponse {
   routingDiagnostics: Record<string, RoutingModelDiagnostics>;
   ollamaModels: string[];
   codexModels?: string[];
+  agyModels?: string[];
   // Present only when at least one account carries an ollama credential.
   modelTierAccess?: Record<string, ModelTierAccess>;
   predictions: Record<string, ExhaustionPrediction>;
@@ -897,6 +932,7 @@ export interface AccountStatus {
   cooldownsByModel: Record<string, number>;
   lastUsed: number;
   lastError: string | null;
+  flaggedAt?: number | null;
   antigravitySanction?: AntigravitySanction;
   consecutiveErrors: number;
   hasValidToken: boolean;
@@ -1484,6 +1520,16 @@ export const LOAD_CODE_ASSIST_URL =
   "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
 export const LIST_EXPERIMENTS_URL =
   "https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments";
+export const FETCH_ADMIN_CONTROLS_URL =
+  "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAdminControls";
+export const FETCH_USER_INFO_URL =
+  "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo";
+export const WRITE_TRAJECTORY_ACLS_URL =
+  "https://daily-cloudcode-pa.googleapis.com/v1internal:writeTrajectoryAcls";
+
+export const CLEARCUT_LOG_ENDPOINTS = [
+  "https://play.googleapis.com/log",
+];
 
 // ── Ollama Cloud endpoints ──────────────────────────────────────────
 export const OLLAMA_API_BASE = "https://ollama.com/api";
@@ -1506,16 +1552,17 @@ export const TAGS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const ANTIGRAVITY_VERSION =
   rotatorEnv("ANTIGRAVITY_VERSION") ||
   process.env.PI_AI_ANTIGRAVITY_VERSION ||
-  "2.37.0";
+  "2.38.0";
 export const ANTIGRAVITY_BUILD_CL =
-  rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1033035865";
-const ANTIGRAVITY_OS_TYPE =
+  rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1036773067";
+export const AGY_CLI_VERSION = rotatorEnv("AGY_CLI_VERSION") || "1.5.25";
+export const ANTIGRAVITY_OS_TYPE =
   process.platform === "win32" ? "windows" : process.platform;
-const ANTIGRAVITY_ARCH =
+export const ANTIGRAVITY_ARCH =
   process.arch === "x64" ? "amd64" : process.arch;
 export const DEFAULT_ANTIGRAVITY_USER_AGENT =
   rotatorEnv("ANTIGRAVITY_USER_AGENT") ||
-  `antigravity/hub/${ANTIGRAVITY_VERSION} (os_type=${ANTIGRAVITY_OS_TYPE}; arch=${ANTIGRAVITY_ARCH}; aidev_client; cl=${ANTIGRAVITY_BUILD_CL})`;
+  `antigravity/cli/${AGY_CLI_VERSION} (aidev_client; os_type=${ANTIGRAVITY_OS_TYPE}; arch=${ANTIGRAVITY_ARCH}; cl=${ANTIGRAVITY_BUILD_CL}; auth_method=consumer)`;
 export const QUOTA_USER_AGENT =
   rotatorEnv("QUOTA_USER_AGENT") ||
   DEFAULT_ANTIGRAVITY_USER_AGENT;
@@ -1525,8 +1572,13 @@ export const REQUEST_USER_AGENT =
 // http.Client, which sends Go's default User-Agent to oauth2.googleapis.com.
 export const OAUTH_TOKEN_USER_AGENT =
   rotatorEnv("OAUTH_TOKEN_USER_AGENT") || "Go-http-client/1.1";
+export const CLEARCUT_USER_AGENT =
+  rotatorEnv("CLEARCUT_USER_AGENT") || "Go-http-client/2.0";
 // codeassistclient.init: USER_INFO_OVERRIDE_URL or the v2 userinfo endpoint.
-export const GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo";
+export const GOOGLE_USERINFO_ENDPOINTS = [
+  "https://www.googleapis.com/oauth2/v2/userinfo",
+];
+export const GOOGLE_USERINFO_URL = GOOGLE_USERINFO_ENDPOINTS[0];
 export function resolveAntigravityProtoPlatform(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,

@@ -27,6 +27,7 @@ import { copyText } from "./shared.js";
 const PROVIDER_GROUPS: Record<string, string> = {
   "tuxevil-rotator": "Google Antigravity",
   "google-antigravity": "Google Antigravity",
+  "antigravity-agy": "Antigravity AGY",
   "openai-codex": "OpenAI Codex",
   ollama: "Ollama Cloud",
   "opencode-zen": "OpenCode Zen",
