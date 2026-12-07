@@ -3,6 +3,7 @@
 // (`StreamModelResponse` for pure text/thinking streams, `GetModelResponse` when
 // tools or tool messages are present), returning Gemini-native SSE Responses.
 
+import { isRequestPayloadLimitError } from "../../rate-limit-parser.js";
 import type { ForwardedResponse, RequestBody } from "../../proxy.js";
 import type { AccountRuntime } from "../../types.js";
 import {
@@ -79,17 +80,24 @@ function extractRpcErrorDetails(rawBody: string): Record<string, unknown>[] {
 }
 
 export function mapRpcErrorToResponse(err: AgyRpcError): Response {
+  const payloadLimit =
+    err.connectCode === "resource_exhausted" &&
+    isRequestPayloadLimitError(err.message);
+  const httpStatus = payloadLimit ? 400 : err.httpStatus;
+  const statusLabel = payloadLimit
+    ? "INVALID_ARGUMENT"
+    : err.connectCode.toUpperCase();
   const details = extractRpcErrorDetails(err.rawBody);
   const body = JSON.stringify({
     error: {
-      code: err.httpStatus,
+      code: httpStatus,
       message: err.message,
-      status: err.connectCode.toUpperCase(),
+      status: statusLabel,
       ...(details.length > 0 ? { details } : {}),
     },
   });
   return new Response(body, {
-    status: err.httpStatus,
+    status: httpStatus,
     headers: {
       "content-type": "application/json",
     },

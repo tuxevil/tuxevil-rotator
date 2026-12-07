@@ -580,6 +580,25 @@ describe("classifyUpstreamResponse", () => {
 			assert.equal(action.reason, "HTTP_499");
 		}
 	});
+
+	it("classifies request item-limit 429 RESOURCE_EXHAUSTED as bad-request without rate-limiting", async () => {
+		const body = JSON.stringify({
+			error: {
+				code: 429,
+				message: "resource_exhausted: messages exceeds maximum of 256 items (error ID: abc123)",
+				status: "RESOURCE_EXHAUSTED",
+			},
+		});
+		const action = await classifyUpstreamResponse(
+			response(429, body),
+			"https://127.0.0.1:12345",
+			fakeAccount,
+			"gemini-3-flash",
+			"agy:gemini",
+			"antigravity-agy",
+		);
+		assert.equal(action.kind, "bad-request");
+	});
 });
 
 describe("effort-based routing endpoint e2e", () => {

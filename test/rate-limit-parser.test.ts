@@ -3,6 +3,8 @@ import { describe, it } from "node:test";
 import {
 	classifyRateLimitReason,
 	hasQuotaResetSignal,
+	isAntigravityRetryableError,
+	isRequestPayloadLimitError,
 	parseRetryAfterMs,
 } from "../src/rate-limit-parser.js";
 
@@ -105,5 +107,18 @@ describe("rate limit parser", () => {
 			new Headers(),
 		);
 		assert.ok(ms >= 119_000 && ms <= 121_000, `unexpected reset duration: ${ms}`);
+	});
+
+	it("does not treat protobuf item-limit errors as quota exhaustion or retryable", () => {
+		const msg =
+			'{"error":{"code":429,"message":"resource_exhausted: messages exceeds maximum of 256 items (error ID: deadbeef)","status":"RESOURCE_EXHAUSTED"}}';
+		assert.equal(isRequestPayloadLimitError(msg), true);
+		assert.equal(classifyRateLimitReason(msg, 429), "unknown");
+		assert.equal(hasQuotaResetSignal(msg, new Headers()), false);
+		assert.equal(isAntigravityRetryableError({ status: 429, errorText: msg }), false);
+		assert.equal(
+			isRequestPayloadLimitError("Resource has been exhausted (e.g. check quota)."),
+			false,
+		);
 	});
 });

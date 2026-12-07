@@ -272,6 +272,7 @@ import {
   hasTransientBackendOverloadMarker,
   isAntigravityRetryableError,
   isModelCapacityExhaustedError,
+  isRequestPayloadLimitError,
   parseRetryAfterMs,
   RESOURCE_EXHAUSTED_FALLBACK_MS,
 } from "./rate-limit-parser.js";
@@ -499,6 +500,13 @@ export async function classifyUpstreamResponse(
 ): Promise<UpstreamAction> {
   if (response.status === 429 || response.status === 402) {
     const errorText = await response.text().catch(() => "");
+    if (isRequestPayloadLimitError(errorText)) {
+      return {
+        kind: "bad-request",
+        errorText,
+        endpoint,
+      };
+    }
     if (providerId === DEFAULT_PROVIDER && isModelCapacityExhaustedError(errorText)) {
       return {
         kind: "rotate-on-5xx",
@@ -847,13 +855,14 @@ async function handleUpstreamAccountAction(
       model,
       action.cooldownMs,
       action.errorText.slice(0, 300),
-      { zeroQuotaDisplay: !action.transientRateLimit },
+      { zeroQuotaDisplay: !action.transientRateLimit, providerId: provider.id },
     );
     rotator.recordProvider429(
       account,
       model,
       action.cooldownMs,
       action.providerResourceExhausted,
+      provider.id,
     );
     logRequestEnd(
       429,

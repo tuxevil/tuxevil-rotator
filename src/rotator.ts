@@ -2039,6 +2039,17 @@ export class AccountRotator {
         // Never spill onto a second account while the shared one only waits briefly.
         return this.isAvailableForModel(shared, modelKey, now, autoScope) ? shared : null;
       }
+    } else if (policy === "sticky-quota") {
+      const state = this.modelState.get(modelKey);
+      const pinned =
+        state !== undefined
+          ? this.accounts[state.activeAccountIndex]
+          : undefined;
+      if (this.isShortStickyCooldownAccount(pinned, modelKey, now, autoScope)) {
+        // Keep per-provider sticky pools on their active account during brief
+        // cooldowns instead of churning conversations onto a backup account.
+        return null;
+      }
     }
 
     let sequentialFallback: AccountRuntime | null = null;
@@ -3118,6 +3129,45 @@ export class AccountRotator {
     return (
       (this.config.routingPolicy || "timer-first") === "sticky-quota" &&
       getProviderIdForPoolKey(modelKey) === DEFAULT_PROVIDER
+    );
+  }
+
+  private isShortStickyCooldownAccount(
+    account: AccountRuntime | undefined,
+    modelKey: string,
+    now: number,
+    autoScope?: AutoAccountScope,
+  ): boolean {
+    if (!account) return false;
+    const policy = this.config.routingPolicy || "timer-first";
+    const rejection = this.getRoutingRejectionForModel(
+      account,
+      modelKey,
+      now,
+      policy,
+      false,
+      autoScope,
+    );
+    if (rejection?.reason !== "cooldown") return false;
+    // getRoutingRejectionForModel checks cooldowns before breakers/quota-zero, so
+    // still rotate when quota hit zero or a non-cooldown hard stop is active.
+    if (
+      this.isDailySafetyStopped(account, now) ||
+      this.getModelQuota(account, modelKey) === 0 ||
+      !this.isFreshWindowAllowed(account, modelKey) ||
+      this.getUnavailableReasonForModel(account, modelKey, now, true) !== null
+    ) {
+      return false;
+    }
+    const providerId = getProviderIdForPoolKey(modelKey);
+    const cooldown = Math.max(
+      account.cooldownsByModel["__default__"] ?? 0,
+      this.getAccountModelCooldown(account, modelKey),
+      account.providerCooldowns?.[providerId] ?? 0,
+    );
+    return (
+      cooldown > now &&
+      cooldown - now <= AccountRotator.SHARED_ACCOUNT_SHORT_COOLDOWN_MS
     );
   }
 
@@ -4221,11 +4271,11 @@ export class AccountRotator {
     model: string | undefined,
     cooldownMs: number,
     errorText?: string,
-    options?: { zeroQuotaDisplay?: boolean },
+    options?: { zeroQuotaDisplay?: boolean; providerId?: string },
   ): void {
     const now = Date.now();
     const modelKey = model
-      ? this.resolveAccountPoolKey(account, model)
+      ? this.resolveAccountPoolKey(account, model, options?.providerId)
       : "__default__";
     if (model && (this.isCodexPoolKey(modelKey) || isCodexRequestModel(model))) {
       this.setProviderCooldown(account, "openai-codex", cooldownMs);
@@ -4314,9 +4364,10 @@ export class AccountRotator {
     model: string | undefined,
     cooldownMs: number,
     providerResourceExhausted = false,
+    providerId?: string,
   ): void {
     const now = Date.now();
-    const poolKey = model ? this.resolveAccountPoolKey(account, model) : null;
+    const poolKey = model ? this.resolveAccountPoolKey(account, model, providerId) : null;
     if (model && (isCodexRequestModel(model) || (poolKey && this.isCodexPoolKey(poolKey)))) {
       this.setProviderCooldown(account, "openai-codex", cooldownMs);
       return;
@@ -4335,7 +4386,7 @@ export class AccountRotator {
       return;
     }
     const modelKey = model
-      ? this.resolveAccountPoolKey(account, model)
+      ? this.resolveAccountPoolKey(account, model, providerId)
       : "__default__";
     const windowMs =
       this.config.projectCircuitBreakerWindowMs ?? 10 * 60 * 1000;
@@ -5294,37 +5345,46 @@ export class AccountRotator {
   }
 
   /** Resolve upstream models and already-published quota keys to one account pool. */
-  private resolveAccountPoolKey(account: AccountRuntime, key: string): string {
-    const kickstartPool = QUOTA_POOL_FOR_KICKSTART_MODEL[key];
-    if (kickstartPool) return this.resolvePoolKey(account, kickstartPool);
-    const accountId = getAccountIdentity(account);
-    const accountPool = dynamicCatalog.resolveQuotaPoolForAccount(accountId, key);
-    if (
-      accountPool &&
-      (account.quota.length === 0 ||
-        account.quota.some((quota) => quota.modelKey === accountPool) ||
-        getProviderIdForPoolKey(accountPool) !== DEFAULT_PROVIDER)
-    ) {
-      return this.resolvePoolKey(account, accountPool);
+  private resolveAccountPoolKey(
+    account: AccountRuntime,
+    key: string,
+    providerId?: string,
+  ): string {
+    const scopedProvider =
+      providerId && providerId !== DEFAULT_PROVIDER ? providerId : undefined;
+    if (!scopedProvider) {
+      const kickstartPool = QUOTA_POOL_FOR_KICKSTART_MODEL[key];
+      if (kickstartPool) return this.resolvePoolKey(account, kickstartPool);
+      const accountId = getAccountIdentity(account);
+      const accountPool = dynamicCatalog.resolveQuotaPoolForAccount(accountId, key);
+      if (
+        accountPool &&
+        (account.quota.length === 0 ||
+          account.quota.some((quota) => quota.modelKey === accountPool) ||
+          getProviderIdForPoolKey(accountPool) !== DEFAULT_PROVIDER)
+      ) {
+        return this.resolvePoolKey(account, accountPool);
+      }
+      const dynamicPool = dynamicCatalog.resolveQuotaPool(key);
+      if (
+        dynamicPool &&
+        (account.quota.length === 0 ||
+          account.quota.some((quota) => quota.modelKey === dynamicPool))
+      ) {
+        return this.resolvePoolKey(account, dynamicPool);
+      }
     }
-    const dynamicPool = dynamicCatalog.resolveQuotaPool(key);
     if (
-      dynamicPool &&
-      (account.quota.length === 0 ||
-        account.quota.some((quota) => quota.modelKey === dynamicPool))
-    ) {
-      return this.resolvePoolKey(account, dynamicPool);
-    }
-    if (
-      Object.values(QUOTA_POOL_FOR_KICKSTART_MODEL).includes(key) ||
+      (!scopedProvider && Object.values(QUOTA_POOL_FOR_KICKSTART_MODEL).includes(key)) ||
       account.quota.some((quota) => quota.modelKey === key) ||
       this.isKnownDynamicPoolKey(key, account) ||
       getProviderIdForPoolKey(key) !== DEFAULT_PROVIDER
     ) {
       return this.resolvePoolKey(account, key);
     }
-    const modelPool = this.resolvePoolKeyForModel(key) ?? resolveQuotaModelKey(key);
-    return this.resolvePoolKey(account, modelPool ?? dynamicPool ?? "__default__");
+    const modelPool =
+      this.resolvePoolKeyForModel(key, scopedProvider) ?? resolveQuotaModelKey(key);
+    return this.resolvePoolKey(account, modelPool ?? "__default__");
   }
 
   private scheduleServeQuotaRefresh(

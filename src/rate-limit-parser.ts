@@ -115,6 +115,18 @@ export function parseErrorJsonDetails(errorText: string): ParsedErrorDetails {
 	return result;
 }
 
+const REQUEST_PAYLOAD_LIMIT_PATTERN = /\b[a-z_]+\s+exceeds\s+maximum\s+of\s+\d+\s+items\b/i;
+
+/**
+ * True when an upstream gateway reports a Connect/protobuf request-shape
+ * limit (for example `messages exceeds maximum of 256 items`) via Connect
+ * `resource_exhausted`. Such failures depend on the request payload rather
+ * than account quota and must never cool down or rotate accounts.
+ */
+export function isRequestPayloadLimitError(errorText: string): boolean {
+	return REQUEST_PAYLOAD_LIMIT_PATTERN.test(errorText);
+}
+
 export function isHardQuotaExhaustedMessage(errorText: string): boolean {
 	const lower = errorText.toLowerCase();
 	return (
@@ -135,6 +147,7 @@ export function hasQuotaResetSignal(
 	errorText: string,
 	headers: Headers = new Headers(),
 ): boolean {
+	if (isRequestPayloadLimitError(errorText)) return false;
 	if (extractRetryDelayMs(errorText, headers) !== null) return true;
 	if (isHardQuotaExhaustedMessage(errorText)) return true;
 	const parsed = parseErrorJsonDetails(errorText);
@@ -174,6 +187,7 @@ export function isModelCapacityExhaustedError(errorText: string): boolean {
 }
 
 export function classifyRateLimitReason(errorText: string, status?: number): RateLimitReason {
+	if (isRequestPayloadLimitError(errorText)) return "unknown";
 	const parsed = parseErrorJsonDetails(errorText);
 	if (
 		status === 402 ||
@@ -381,7 +395,8 @@ export function isAntigravityRetryableError(
 	const parsed = parseErrorJsonDetails(errorText);
 	if (
 		parsed.reasons.some((r) => ANTIGRAVITY_NON_RETRYABLE_REASONS.has(r.toUpperCase())) ||
-		isModelCapacityExhaustedError(errorText)
+		isModelCapacityExhaustedError(errorText) ||
+		isRequestPayloadLimitError(errorText)
 	) {
 		return false;
 	}
