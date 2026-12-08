@@ -428,7 +428,7 @@ describe("antigravity-agy provider", () => {
   describe("language_server args & Connect-RPC client", () => {
     it("builds Antigravity.app-identical baseLsArgs and parses PORT_PATTERN", () => {
       const args = buildBaseLsArgs({
-        ideVersion: "2.38.0",
+        ideVersion: "2.39.0",
         httpsServerPort: 0,
         appDataDir: "antigravity",
         geminiDir: "/tmp/agy-1",
@@ -440,7 +440,7 @@ describe("antigravity-agy provider", () => {
         "--subclient_type",
         "hub",
         "--override_ide_version",
-        "2.38.0",
+        "2.39.0",
         "--override_user_agent_name",
         "antigravity",
         "--https_server_port",
