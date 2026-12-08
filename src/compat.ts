@@ -1270,12 +1270,15 @@ export async function streamCompatSse(
     reqClosed = true;
     if (!nodeStream.destroyed) nodeStream.destroy();
   };
+  const onResClose = (): void => {
+    if (!res.writableEnded) closeUpstreamForClient();
+  };
   const responseEvents = res as {
     once?: (event: "close", listener: () => void) => unknown;
     off?: (event: "close", listener: () => void) => unknown;
   };
-  req.once("close", closeUpstreamForClient);
-  responseEvents.once?.("close", closeUpstreamForClient);
+  req.once("aborted", closeUpstreamForClient);
+  responseEvents.once?.("close", onResClose);
   const idleGuard = createStreamIdleGuard((error) => {
     streamError = error.message;
     if (!nodeStream.destroyed) nodeStream.destroy(error);
@@ -1489,8 +1492,8 @@ export async function streamCompatSse(
   } finally {
     idleGuard.clear();
     stopKeepalive();
-    req.off("close", closeUpstreamForClient);
-    responseEvents.off?.("close", closeUpstreamForClient);
+    req.off("aborted", closeUpstreamForClient);
+    responseEvents.off?.("close", onResClose);
   }
 
   if (upstream === "ollama" && !reqClosed && !streamError && !text.trim() && toolCallIndex === 0 && !anthropicHasToolUse) {
@@ -1697,12 +1700,15 @@ export async function streamResponsesSse(
     reqClosed = true;
     if (!nodeStream.destroyed) nodeStream.destroy();
   };
+  const onResClose = (): void => {
+    if (!res.writableEnded) closeUpstreamForClient();
+  };
   const responseEvents = res as {
     once?: (event: "close", listener: () => void) => unknown;
     off?: (event: "close", listener: () => void) => unknown;
   };
-  req.once("close", closeUpstreamForClient);
-  responseEvents.once?.("close", closeUpstreamForClient);
+  req.once("aborted", closeUpstreamForClient);
+  responseEvents.once?.("close", onResClose);
   const idleGuard = createStreamIdleGuard((error) => {
     streamError = error.message;
     if (!nodeStream.destroyed) nodeStream.destroy(error);
@@ -2326,8 +2332,8 @@ export async function streamResponsesSse(
   } finally {
     idleGuard.clear();
     stopKeepalive();
-    req.off("close", closeUpstreamForClient);
-    responseEvents.off?.("close", closeUpstreamForClient);
+    req.off("aborted", closeUpstreamForClient);
+    responseEvents.off?.("close", onResClose);
   }
 
   const completion: CompatCompletion = {

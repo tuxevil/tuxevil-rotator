@@ -27,9 +27,9 @@ import {
 /**
  * Wait briefly before flushing HTTP 200 SSE headers for unary `GetModelResponse`
  * calls so fast validation/quota errors still return their exact pre-header status,
- * while slow thinking generations (>5s) start SSE keepalives before proxy timeouts.
+ * while slow thinking generations (>1.5s) start SSE keepalives before proxy timeouts.
  */
-export const AGY_UNARY_PREHEADER_GRACE_MS = 5_000;
+export const AGY_UNARY_PREHEADER_GRACE_MS = 1_500;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

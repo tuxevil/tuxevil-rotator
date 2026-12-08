@@ -2,6 +2,7 @@
 // envelope (`RequestBody` -> Gemini SSE) and Antigravity `language_server`'s
 // `GetModelResponse` / `StreamModelResponse` Connect-RPC payloads.
 
+import { logger } from "../../logger.js";
 import type { RequestBody } from "../../proxy.js";
 import type {
   LsGetModelResponseMedia,
@@ -15,6 +16,10 @@ import type {
   LsStreamModelResponseFrame,
   LsThinkingLevel,
 } from "./ls-client.js";
+
+export const AGY_MAX_MESSAGES = 256;
+const AGY_FOLDED_SUMMARY_MAX_CHARS = 24_000;
+const translatorLogger = logger.child("provider/antigravity-agy/translator");
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -308,7 +313,186 @@ function translateContents(rawContents: unknown): LsGetModelResponseMessage[] {
     });
   }
 
-  return messages;
+  const coalesced = coalesceAdjacentMessages(messages);
+  if (coalesced.at(-1)?.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL") {
+    coalesced.push({
+      role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER",
+      text: "Continue",
+    });
+  }
+  const { messages: fitted, foldedCount } = fitMessagesToLimit(
+    coalesced,
+    AGY_MAX_MESSAGES,
+  );
+  if (foldedCount > 0) {
+    translatorLogger.warn(
+      `Folded ${coalesced.length} -> ${fitted.length} messages (${foldedCount} older messages summarized) to fit ${AGY_MAX_MESSAGES}-item limit`,
+    );
+  }
+  return fitted;
+}
+
+function joinOptionalText(a?: string, b?: string): string | undefined {
+  if (a && b) return `${a}\n\n${b}`;
+  return a ?? b;
+}
+
+function coalesceAdjacentMessages(
+  messages: LsGetModelResponseMessage[],
+): LsGetModelResponseMessage[] {
+  const out: LsGetModelResponseMessage[] = [];
+  for (const msg of messages) {
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      prev.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER" &&
+      msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER"
+    ) {
+      const text = joinOptionalText(prev.text, msg.text);
+      const media = [...(prev.media ?? []), ...(msg.media ?? [])];
+      out[out.length - 1] = {
+        role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER",
+        ...(text !== undefined ? { text } : {}),
+        ...(media.length > 0 ? { media } : {}),
+      };
+      continue;
+    }
+    if (
+      prev &&
+      prev.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL" &&
+      msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL" &&
+      !prev.toolCalls?.length &&
+      !msg.toolCalls?.length &&
+      !prev.thinkingSignature &&
+      !msg.thinkingSignature
+    ) {
+      const text = joinOptionalText(prev.text, msg.text);
+      const thinking = joinOptionalText(prev.thinking, msg.thinking);
+      const media = [...(prev.media ?? []), ...(msg.media ?? [])];
+      out[out.length - 1] = {
+        role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL",
+        ...(text !== undefined ? { text } : {}),
+        ...(thinking !== undefined ? { thinking } : {}),
+        ...(media.length > 0 ? { media } : {}),
+      };
+      continue;
+    }
+    out.push({ ...msg });
+  }
+  return out;
+}
+
+function truncateSummaryText(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars)}...`;
+}
+
+function formatFoldedMessage(msg: LsGetModelResponseMessage): string {
+  if (msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL") {
+    const label = msg.toolCallId ? `Tool(${msg.toolCallId})` : "Tool";
+    const body = msg.text ? truncateSummaryText(msg.text, 200) : "";
+    return body ? `${label}: ${body}` : label;
+  }
+  if (msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL") {
+    const parts: string[] = [];
+    if (msg.text) parts.push(`Assistant: ${truncateSummaryText(msg.text, 400)}`);
+    if (msg.toolCalls?.length) {
+      parts.push(`Assistant tools: ${msg.toolCalls.map((t) => t.name).join(", ")}`);
+    }
+    return parts.join("\n") || "Assistant: ...";
+  }
+  return msg.text ? `User: ${truncateSummaryText(msg.text, 400)}` : "User: [media]";
+}
+
+function groupTurnUnits(
+  messages: LsGetModelResponseMessage[],
+): LsGetModelResponseMessage[][] {
+  const units: LsGetModelResponseMessage[][] = [];
+  let i = 0;
+  while (i < messages.length) {
+    const msg = messages[i];
+    if (
+      msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL" &&
+      msg.toolCalls &&
+      msg.toolCalls.length > 0
+    ) {
+      const unit: LsGetModelResponseMessage[] = [msg];
+      i++;
+      while (
+        i < messages.length &&
+        messages[i].role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL"
+      ) {
+        unit.push(messages[i]);
+        i++;
+      }
+      units.push(unit);
+      continue;
+    }
+    units.push([msg]);
+    i++;
+  }
+  return units;
+}
+
+function fitMessagesToLimit(
+  messages: LsGetModelResponseMessage[],
+  maxMessages = AGY_MAX_MESSAGES,
+): { messages: LsGetModelResponseMessage[]; foldedCount: number } {
+  if (messages.length <= maxMessages) {
+    return { messages, foldedCount: 0 };
+  }
+
+  const units = groupTurnUnits(messages);
+  let remainingCount = messages.length;
+  let startUnit = 0;
+  const extraSlotFor = (idx: number): number =>
+    units[idx]?.[0]?.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER" ? 0 : 1;
+
+  while (
+    startUnit < units.length - 1 &&
+    extraSlotFor(startUnit) + remainingCount > maxMessages
+  ) {
+    remainingCount -= units[startUnit].length;
+    startUnit++;
+  }
+
+  // If the single remaining unit itself exceeds maxMessages (e.g. >256 parallel tool items),
+  // fold everything into the summary turn so the wire count never exceeds maxMessages.
+  if (
+    startUnit < units.length &&
+    extraSlotFor(startUnit) + remainingCount > maxMessages
+  ) {
+    startUnit = units.length;
+  }
+
+  const foldedMessages = units.slice(0, startUnit).flat();
+  const tail = units.slice(startUnit).flat();
+  let summaryBody = foldedMessages.map(formatFoldedMessage).join("\n");
+  if (summaryBody.length > AGY_FOLDED_SUMMARY_MAX_CHARS) {
+    summaryBody = `... [older history truncated]\n${summaryBody.slice(-AGY_FOLDED_SUMMARY_MAX_CHARS)}`;
+  }
+  const summaryText = `[Earlier conversation history (${foldedMessages.length} messages folded to fit the ${maxMessages}-message limit):\n${summaryBody}\n]`;
+
+  if (tail[0]?.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER") {
+    const mergedText = joinOptionalText(summaryText, tail[0].text);
+    const updatedHead: LsGetModelResponseMessage = {
+      ...tail[0],
+      ...(mergedText !== undefined ? { text: mergedText } : {}),
+    };
+    return {
+      messages: [updatedHead, ...tail.slice(1)],
+      foldedCount: foldedMessages.length,
+    };
+  }
+
+  return {
+    messages: [
+      { role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER", text: summaryText },
+      ...tail,
+    ],
+    foldedCount: foldedMessages.length,
+  };
 }
 
 export function buildGetModelResponseRequest(
@@ -504,6 +688,9 @@ export function createDeferredGeminiSseResponseFromUnary(
   };
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      // Emit an immediate SSE keepalive once pre-header grace expires so
+      // downstream proxies receive HTTP 200 body bytes without waiting for RPC completion.
+      controller.enqueue(encoder.encode(": keepalive\n\n"));
       try {
         const res = await rpcPromise;
         if (cancelled) return;

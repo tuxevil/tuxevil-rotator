@@ -1751,6 +1751,31 @@ export async function withRotation<T>(
         status === 200 || status === 0 ? "info" : "warn",
       );
     };
+    const buildAbortOutcome = (): RotationOutcome<T> => {
+      logRequestEnd(499, "client-aborted");
+      return {
+        ok: false,
+        status: 499,
+        errorText: "Client closed request",
+        context: {
+          account,
+          label,
+          modelKey,
+          displayModelKey,
+          requestId,
+          requestStartMs,
+          endpoint: "aborted",
+          retries: attempt + extraSingleAccountRetries,
+          providerId: providerId ?? DEFAULT_PROVIDER,
+          requestedModel: body.displayModel || model,
+          selectedModel: model,
+          selectionMode: body.selectionMode,
+          selectionConfidence: body.selectionConfidence,
+          selectionReason: body.selectionReason,
+        },
+        totalMs: Date.now() - requestStartMs,
+      };
+    };
 
     const guardMode = conversationGuardMode();
     const fingerprint =
@@ -1994,7 +2019,7 @@ export async function withRotation<T>(
       return { ok: true, result, endpoint, context };
     } catch (err) {
       if (signal?.aborted) {
-        return { ok: false, status: 499, errorText: "Client closed request" };
+        return buildAbortOutcome();
       }
       if (accessHttpStatus === null || accessHttpStatus < 400) observeAccessAttempt(account.config, providerId ?? DEFAULT_PROVIDER, model, originalHeaders, null, "", isFetchTransportError(err));
       const formattedError = formatError(err);
@@ -2083,7 +2108,7 @@ export async function withRotation<T>(
           signal,
         );
         if (!waited) {
-          return { ok: false, status: 499, errorText: "Client closed request" };
+          return buildAbortOutcome();
         }
         continue;
       }

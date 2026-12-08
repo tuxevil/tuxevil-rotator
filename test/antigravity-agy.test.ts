@@ -53,7 +53,9 @@ import {
   encodeConnectEnvelope,
 } from "../src/providers/antigravity-agy/ls-client.js";
 import {
+  AGY_MAX_MESSAGES,
   buildGetModelResponseRequest,
+  createDeferredGeminiSseResponseFromUnary,
   createGeminiSseResponseFromStream,
   createGeminiSseResponseFromUnary,
 } from "../src/providers/antigravity-agy/translator.js";
@@ -1181,10 +1183,25 @@ describe("antigravity-agy provider", () => {
       });
       assert.equal(completedSettled, false);
 
+      const reader = deferred.result.response.body!.getReader();
+      const firstDeferredChunk = await reader.read();
+      assert.equal(firstDeferredChunk.done, false);
+      assert.equal(
+        new TextDecoder().decode(firstDeferredChunk.value),
+        ": keepalive\n\n",
+      );
+
       setTimeout(() => {
         settleSlow({ response: "Deferred tool reply", stopReason: "STOP_REASON_STOP" });
       }, 20);
-      const sseBody = await deferred.result.response.text();
+      const decoder = new TextDecoder();
+      let sseBody = "";
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        sseBody += decoder.decode(part.value, { stream: true });
+      }
+      sseBody += decoder.decode();
       await deferred.completed;
       assert.equal(completedSettled, true);
       const acc = createGoogleStreamAccumulator();
@@ -2141,6 +2158,139 @@ describe("antigravity-agy provider", () => {
         (lsManager as unknown as { withHandle: typeof lsManager.withHandle }).withHandle = origWithHandle;
         agyModelCatalog.clearForTest();
         await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it("keeps mixed uncached toolu_* and cached call_* 253+ message OpenAI histories within AGY_MAX_MESSAGES", () => {
+      const messages: Array<Record<string, unknown>> = [
+        { role: "system", content: "You are a helpful assistant." },
+        { role: "user", content: "Start investigation" },
+      ];
+
+      // 9 older uncached Claude turns with assistant prose + toolu_* calls (like mixed session histories)
+      for (let i = 0; i < 9; i++) {
+        const id = `toolu_bdrk_0${i}`;
+        messages.push({
+          role: "assistant",
+          content: `Running uncached check ${i}`,
+          tool_calls: [
+            {
+              id,
+              type: "function",
+              function: { name: "run_cmd", arguments: JSON.stringify({ step: i }) },
+            },
+          ],
+        });
+        messages.push({ role: "tool", tool_call_id: id, content: `result ${i}` });
+      }
+
+      // Follow with ~118 cached Gemini tool turns (total > 255 OpenAI messages)
+      for (let i = 0; i < 118; i++) {
+        const id = `call_cached_${i}`;
+        cacheThoughtSignature(id, `sig_${i}`);
+        messages.push({
+          role: "assistant",
+          content: i % 5 === 0 ? `Checking cached step ${i}` : null,
+          tool_calls: [
+            {
+              id,
+              type: "function",
+              function: { name: "read_file", arguments: JSON.stringify({ line: i }) },
+            },
+          ],
+        });
+        messages.push({ role: "tool", tool_call_id: id, content: `ok ${i}` });
+      }
+      messages.push({ role: "user", content: "Summarize final findings" });
+
+      assert.ok(messages.length >= 253, `expected >= 253 messages, got ${messages.length}`);
+      const agBody = openAIToAntigravityBody({
+        model: "gemini-4-hydrogen-xhigh",
+        messages: messages as never,
+      });
+      const { request } = buildGetModelResponseRequest(
+        agBody,
+        "MODEL_GOOGLE_GEMINI_4_HYDROGEN_XHIGH",
+      );
+      const wireMessages = request.messages ?? [];
+      assert.ok(
+        wireMessages.length <= AGY_MAX_MESSAGES,
+        `expected <= ${AGY_MAX_MESSAGES} wire messages, got ${wireMessages.length}`,
+      );
+      assert.equal(wireMessages.at(-1)?.role, "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER");
+      assert.match(wireMessages.at(-1)?.text ?? "", /Summarize final findings/);
+    });
+
+    it("folds 320+ message histories to <= AGY_MAX_MESSAGES without orphaning ROLE_TOOL items", () => {
+      const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
+      for (let i = 0; i < 160; i++) {
+        const id = `call_fold_${i}`;
+        contents.push({
+          role: "user",
+          parts: [{ text: `User turn ${i}` }],
+        });
+        contents.push({
+          role: "model",
+          parts: [
+            { text: `Calling tool ${i}` },
+            { functionCall: { id, name: "check_status", args: { i } } },
+          ],
+        });
+        contents.push({
+          role: "user",
+          parts: [{ functionResponse: { id, name: "check_status", response: { output: `done ${i}` } } }],
+        });
+      }
+      contents.push({ role: "user", parts: [{ text: "Latest user question" }] });
+
+      const { request } = buildGetModelResponseRequest(
+        {
+          project: "",
+          model: "gemini-4-hydrogen-xhigh",
+          request: { contents },
+        } as never,
+        "MODEL_GOOGLE_GEMINI_4_HYDROGEN_XHIGH",
+      );
+      const wireMessages = request.messages ?? [];
+      assert.ok(
+        wireMessages.length <= AGY_MAX_MESSAGES,
+        `expected <= ${AGY_MAX_MESSAGES} wire messages, got ${wireMessages.length}`,
+      );
+      assert.equal(wireMessages[0]?.role, "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER");
+      assert.match(wireMessages[0]?.text ?? "", /Earlier conversation history/);
+      assert.match(wireMessages.at(-1)?.text ?? "", /Latest user question/);
+
+      // Every ROLE_TOOL message in the kept tail must belong to an immediately preceding
+      // ROLE_MODEL with toolCalls (or another ROLE_TOOL in the same tool batch).
+      for (let idx = 0; idx < wireMessages.length; idx++) {
+        const msg = wireMessages[idx];
+        if (msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL") {
+          assert.ok(idx > 0, "ROLE_TOOL cannot appear at index 0");
+          const prev = wireMessages[idx - 1];
+          assert.ok(
+            prev.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL" ||
+              (prev.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL" &&
+                Array.isArray(prev.toolCalls) &&
+                prev.toolCalls.length > 0),
+            `orphaned ROLE_TOOL at index ${idx} preceded by ${prev.role}`,
+          );
+        }
+      }
+    });
+
+    it("createDeferredGeminiSseResponseFromUnary emits an immediate SSE keepalive frame", async () => {
+      let resolveRpc!: (res: { response: string }) => void;
+      const rpc = new Promise<{ response: string }>((resolve) => {
+        resolveRpc = resolve;
+      });
+      const res = createDeferredGeminiSseResponseFromUnary(rpc, "gemini-4-neon-high");
+      const reader = res.body!.getReader();
+      const first = await reader.read();
+      assert.equal(first.done, false);
+      assert.equal(new TextDecoder().decode(first.value), ": keepalive\n\n");
+      resolveRpc({ response: "done" });
+      while (!(await reader.read()).done) {
+        // drain
       }
     });
   });
