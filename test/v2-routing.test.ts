@@ -1918,6 +1918,54 @@ describe("v2 routing and status", () => {
     rotator.stateSaveTimer = null;
   });
 
+  it("shifts stickyAccountIndex alongside activeAccountIndex when removing an earlier account", async () => {
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.accounts.push({
+      email: "c@example.com",
+      refreshToken: "c",
+      projectId: "pc",
+      tier: "pro",
+    });
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    rotator.modelState.clear();
+    rotator.defaultIndex = 1;
+    rotator.ensureValidToken = async () => {};
+    rotator.ensureValidTokenForModel = async () => {};
+    const model = "agy:gemini";
+    for (const acc of rotator.accounts) {
+      acc.config.provider = "antigravity-agy";
+      acc.config.credentials = [{ provider: "antigravity-agy", refreshToken: acc.config.refreshToken }];
+      acc.quota = [
+        { modelKey: model, displayName: "Gemini Models", providerId: "antigravity-agy", percentRemaining: 65, resetTime: null, timerType: "7d" },
+      ];
+    }
+    rotator.modelState.set(model, {
+      activeAccountIndex: 1,
+      stickyAccountIndex: 1,
+      quotaAtRotationStart: 65,
+      requestsOnActiveAccount: 5,
+    });
+
+    // Removing index 0 (a@example.com) must shift both active and sticky indices from 1 -> 0 (b@example.com),
+    // rather than leaving stickyAccountIndex pointing at c@example.com (index 1) and forcing a premature rotation.
+    assert.equal(await rotator.removeAccount("a@example.com"), true);
+    assert.equal(rotator.modelState.get(model).activeAccountIndex, 0);
+    assert.equal(rotator.modelState.get(model).stickyAccountIndex, 0);
+
+    const next = await rotator.getActiveAccount(model, undefined, "antigravity-agy");
+    assert.equal(next?.config.email, "b@example.com");
+    rotator.finishRequest(next, model, "antigravity-agy");
+
+    // Removing the currently pinned account clears stickyAccountIndex.
+    assert.equal(await rotator.removeAccount("b@example.com"), true);
+    assert.equal(rotator.modelState.get(model).stickyAccountIndex, undefined);
+
+    clearTimeout(rotator.stateSaveTimer);
+    rotator.stateSaveTimer = null;
+  });
+
   it("adds jitter and idle backoff to quota polling schedule", () => {
     const config = makeConfig();
     config.quotaPollIntervalMs = 300_000;

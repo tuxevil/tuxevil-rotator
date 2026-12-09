@@ -753,6 +753,26 @@ describe("antigravity-agy provider", () => {
       assert.equal(cliUsage.length, 1);
       assert.equal(cliUsage[0]?.modelKey, AGY_QUOTA_POOL_GEMINI);
       assert.equal(cliUsage[0]?.percentRemaining, 50);
+
+      // Equal 100% windows: an active 7d weekly window paired with an inactive 5h window
+      // must classify as 7d (not 5h).
+      const activeWeeklyOnly = parseRetrieveUserQuotaSummary(
+        {
+          response: {
+            groups: [
+              {
+                displayName: "Gemini Models",
+                buckets: [
+                  { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 1, resetTime: "2026-12-16T11:19:18Z" },
+                  { bucketId: "gemini-5h", window: "5h", remainingFraction: 1 },
+                ],
+              },
+            ],
+          },
+        },
+        Date.parse("2026-12-09T12:00:00Z"),
+      );
+      assert.equal(activeWeeklyOnly[0]?.timerType, "7d");
     });
 
     it("registers antigravity-agy adapter, parses agy models output, validates config, and routes discovered models", () => {

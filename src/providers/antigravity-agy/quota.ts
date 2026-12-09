@@ -186,6 +186,7 @@ function buildRowsFromGroups(groups: RawGroup[], now = Date.now()): ModelQuota[]
     const dominant = windows.reduce((best, w) => {
       if (w.percentRemaining < best.percentRemaining) return w;
       if (w.percentRemaining > best.percentRemaining) return best;
+      if (w.active !== best.active) return w.active ? w : best;
       return (w.durationMs ?? Infinity) < (best.durationMs ?? Infinity) ? w : best;
     }, windows[0]);
 
