@@ -6218,6 +6218,13 @@ export class AccountRotator {
             ? Math.min(mState.activeAccountIndex, this.accounts.length - 1)
             : 0;
       }
+      if (mState.stickyAccountIndex !== undefined) {
+        if (mState.stickyAccountIndex === idx) {
+          mState.stickyAccountIndex = undefined;
+        } else if (mState.stickyAccountIndex > idx) {
+          mState.stickyAccountIndex--;
+        }
+      }
     }
     if (this.defaultIndex > idx) {
       this.defaultIndex--;

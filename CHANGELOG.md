@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Sticky `sticky-quota` pin survives account removal, and AGY timer classification prefers active windows**: `removeAccount()` shifted `activeAccountIndex` after splicing the account list but left `stickyAccountIndex` stale, so removing any account before the pinned one pointed the sticky preference at the next account and the next request rotated away from a still-healthy pinned account. The sticky index now shifts with the removal and clears when the pinned account itself is removed. AGY quota rows also classify `timerType` by preferring active windows on equal-percent ties (an active 100% weekly window now wins over an inactive 100% 5h window instead of classifying as `5h` by shortest duration), with the same tie-break applied to the quota-reset reconciliation path.
+
 ## [4.8.2] - 2026-12-09
 
 ### Fixed
