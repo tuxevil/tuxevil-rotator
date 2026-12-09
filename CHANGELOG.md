@@ -2,9 +2,16 @@
 
 ## Unreleased
 
+## [4.8.2] - 2026-12-09
+
 ### Fixed
 
 - **Antigravity AGY 256-message overflow and unary keepalive timing**: Tool-heavy histories no longer expand silently past the Language Server's 256-message cap — the OpenAI→Antigravity translator only injects its synthetic assistant turn when the next message is not already an assistant turn, and the AGY translator coalesces adjacent turns and folds older history into a leading summary (lossy: 400-char per-message truncation, tool results at 200 chars, 24k summary cap) while keeping model→tool batches atomic. Unary `GetModelResponse` calls now flush SSE headers after a 1.5s pre-header grace (was 5s) with an immediate `: keepalive` frame, so downstream clients with ~5s first-byte timeouts no longer abort into HTTP 499; compat SSE abort detection now uses `aborted`/`close` semantics that ignore normal request half-close, and aborted rotations log `END ... status=499 client-aborted` with attempt context. Also bumps the default Antigravity version and binary-installer fallback hub to 2.39.0. See [Message limit and unary keepalives](docs/integrations/antigravity-agy.md#message-limit-and-unary-keepalives).
+- **Security fixes**: AGY CLI login failures now return a generic error to the client instead of internal exception detail (the detail remains in server logs; CodeQL `js/stack-trace-exposure` #65), the `/login-cli` inline-script test extraction is case-insensitive (CodeQL `js/bad-tag-filter` #66), and `minimatch` is updated to 11.0.8 (GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4). The remaining alerts were dismissed on GitHub with rationale: loopback-only `rejectUnauthorized` for the local `language_server` self-signed certificate (CodeQL #63/#64, won't fix) and `glob` reachable only through the `c8`/`test-exclude` devDependency chain, not shipped in the runtime or Docker image (Dependabot #10/#15, tolerable risk).
+
+### Contributors
+
+- Thanks to [@javargasm](https://github.com/javargasm) for the AGY 256-message overflow folding, unary keepalive timing, compat SSE abort-detection fix, abort outcome logging, and Antigravity 2.39.0 bump in [PR #59](https://github.com/tuxevil/tuxevil-rotator/pull/59).
 
 ## [4.8.1] - 2026-12-07
 
