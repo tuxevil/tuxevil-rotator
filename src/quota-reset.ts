@@ -20,6 +20,9 @@ function selectDominantWindow(windows: QuotaWindow[]): QuotaWindow {
   return windows.reduce((best, w) => {
     if (w.percentRemaining < best.percentRemaining) return w;
     if (w.percentRemaining > best.percentRemaining) return best;
+    // Mirror the AGY quota parser: on percent ties, an active window wins
+    // over a shorter inactive one so timerType reflects the live window.
+    if (w.active !== best.active) return w.active ? w : best;
     return (w.durationMs ?? Infinity) < (best.durationMs ?? Infinity) ? w : best;
   }, windows[0]);
 }

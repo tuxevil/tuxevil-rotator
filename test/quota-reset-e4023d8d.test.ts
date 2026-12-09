@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeDb, initDb, setCachedState } from "../src/db-store.js";
 import { dynamicCatalog } from "../src/providers/google-antigravity/dynamic-catalog.js";
+import { reconcileQuotaRowReset } from "../src/quota-reset.js";
 import { fetchProviderQuota } from "../src/providers/google-antigravity/quota.js";
 
 describe("full 100% weekly quota reset clears stale cooldown (e4023d8d)", () => {
@@ -107,5 +108,33 @@ describe("full 100% weekly quota reset clears stale cooldown (e4023d8d)", () => 
 		assert.equal(account.cooldownsByModel.gemini, undefined);
 		const gemini = account.quota.find((q: any) => q.modelKey === "gemini");
 		assert.equal(gemini?.percentRemaining, 100);
+	});
+});
+
+describe("reconcileQuotaRowReset dominant window tie-break", () => {
+	it("prefers an active weekly window over a shorter inactive 5h window on percent ties", () => {
+		const H = 3_600_000;
+		const D = 24 * H;
+		const { quota, changed } = reconcileQuotaRowReset(
+			{
+				modelKey: "agy:gemini",
+				displayName: "Gemini Models",
+				providerId: "antigravity-agy",
+				percentRemaining: 100,
+				resetTime: "2026-12-20T00:00:00Z",
+				timerType: "7d",
+				windows: [
+					{ id: "gemini-5h", window: "5h", label: "5h", percentRemaining: 100, resetTime: null, durationMs: 5 * H, active: false },
+					{ id: "gemini-weekly", window: "weekly", label: "7d", percentRemaining: 100, resetTime: "2026-12-16T00:00:00Z", durationMs: 7 * D, active: true },
+					// Expired monthly window triggers the recompute (and becomes inactive 100%).
+					{ id: "gemini-monthly", window: "monthly", label: "monthly", percentRemaining: 40, resetTime: "2026-12-01T00:00:00Z", durationMs: 30 * D, active: true },
+				],
+			},
+			Date.parse("2026-12-09T12:00:00Z"),
+		);
+
+		assert.equal(changed, true);
+		assert.equal(quota.percentRemaining, 100);
+		assert.equal(quota.timerType, "7d");
 	});
 });
