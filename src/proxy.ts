@@ -1751,6 +1751,10 @@ export async function withRotation<T>(
         status === 200 || status === 0 ? "info" : "warn",
       );
     };
+    // The adapter resolved for this attempt can differ from the routed
+    // providerId; record it once known so an abort outcome matches the
+    // context a successful attempt would have returned.
+    let abortProviderId = providerId ?? DEFAULT_PROVIDER;
     const buildAbortOutcome = (): RotationOutcome<T> => {
       logRequestEnd(499, "client-aborted");
       return {
@@ -1766,7 +1770,7 @@ export async function withRotation<T>(
           requestStartMs,
           endpoint: "aborted",
           retries: attempt + extraSingleAccountRetries,
-          providerId: providerId ?? DEFAULT_PROVIDER,
+          providerId: abortProviderId,
           requestedModel: body.displayModel || model,
           selectedModel: model,
           selectionMode: body.selectionMode,
@@ -1816,6 +1820,7 @@ export async function withRotation<T>(
     let accessHttpStatus: number | null = null;
     try {
       const provider = providerAdapterForModel(account, model, rotator, providerId);
+      abortProviderId = provider.id;
       if (requestIsOff(provider.id)) return modelOffOutcome();
       const skipJitter = Boolean(
         originalHeaders &&

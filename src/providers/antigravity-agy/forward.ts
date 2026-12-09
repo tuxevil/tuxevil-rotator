@@ -28,6 +28,12 @@ import {
  * Wait briefly before flushing HTTP 200 SSE headers for unary `GetModelResponse`
  * calls so fast validation/quota errors still return their exact pre-header status,
  * while slow thinking generations (>1.5s) start SSE keepalives before proxy timeouts.
+ *
+ * Tradeoff: an RPC error that only arrives after the grace window is delivered
+ * as a stream error (HTTP 200 already flushed), not its exact Connect status.
+ * 1.5s keeps the common cases exact — the local `language_server` validates
+ * quickly and worker spawn happens before the RPC starts — while still beating
+ * the ~5s first-byte timeouts observed from downstream clients.
  */
 export const AGY_UNARY_PREHEADER_GRACE_MS = 1_500;
 

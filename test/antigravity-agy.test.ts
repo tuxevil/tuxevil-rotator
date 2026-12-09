@@ -2278,6 +2278,45 @@ describe("antigravity-agy provider", () => {
       }
     });
 
+    it("collapses a single tool batch larger than the cap into a summary within AGY_MAX_MESSAGES", () => {
+      // One assistant turn issuing more parallel calls than the cap: the batch
+      // cannot be split without orphaning ROLE_TOOL items, so it folds whole.
+      const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+        { role: "user", parts: [{ text: "Run the parallel checks" }] },
+        {
+          role: "model",
+          parts: Array.from({ length: 300 }, (_, i) => ({
+            functionCall: { id: `par_${i}`, name: "check_status", args: { i } },
+          })),
+        },
+        {
+          role: "user",
+          parts: Array.from({ length: 300 }, (_, i) => ({
+            functionResponse: { id: `par_${i}`, name: "check_status", response: { output: `done ${i}` } },
+          })),
+        },
+        { role: "user", parts: [{ text: "Summarize the parallel results" }] },
+      ];
+
+      const { request } = buildGetModelResponseRequest(
+        {
+          project: "",
+          model: "gemini-4-hydrogen-xhigh",
+          request: { contents },
+        } as never,
+        "MODEL_GOOGLE_GEMINI_4_HYDROGEN_XHIGH",
+      );
+      const wireMessages = request.messages ?? [];
+      assert.ok(
+        wireMessages.length <= AGY_MAX_MESSAGES,
+        `expected <= ${AGY_MAX_MESSAGES} wire messages, got ${wireMessages.length}`,
+      );
+      assert.equal(wireMessages[0]?.role, "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER");
+      assert.match(wireMessages[0]?.text ?? "", /Earlier conversation history/);
+      const joined = wireMessages.map((m) => m.text ?? "").join("\n");
+      assert.match(joined, /Summarize the parallel results/, "the latest user turn stays in the folded payload");
+    });
+
     it("createDeferredGeminiSseResponseFromUnary emits an immediate SSE keepalive frame", async () => {
       let resolveRpc!: (res: { response: string }) => void;
       const rpc = new Promise<{ response: string }>((resolve) => {

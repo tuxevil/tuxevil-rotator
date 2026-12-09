@@ -435,6 +435,19 @@ function groupTurnUnits(
   return units;
 }
 
+/**
+ * Folds histories longer than the Language Server's 256-message cap into a
+ * single leading summary so the wire payload is always accepted.
+ *
+ * This is intentionally lossy: folded user/model texts are truncated to 400
+ * chars (tool results to 200) and the summary is capped at
+ * `AGY_FOLDED_SUMMARY_MAX_CHARS`, keeping only its newest tail. The first user
+ * turn is folded into the summary like every other folded message; it is not
+ * preserved as its own intact message. Model→tool batches are folded as one
+ * unit so no `ROLE_TOOL` message is orphaned from its `toolCalls`. A single
+ * batch larger than the cap itself (e.g. >254 parallel tool calls in one turn)
+ * collapses entirely into the summary.
+ */
 function fitMessagesToLimit(
   messages: LsGetModelResponseMessage[],
   maxMessages = AGY_MAX_MESSAGES,

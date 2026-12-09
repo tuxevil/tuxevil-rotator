@@ -171,6 +171,11 @@ In `keychain` mode (`TUXEVIL_ROTATOR_AGY_AUTH_MODE=keychain`):
 - **Streaming vs. tool calls:** Plain text/thinking requests stream over `StreamModelResponse` (`application/connect+json`, 5-byte frame headers + gzip). Requests containing `tools` or tool message history automatically use unary `GetModelResponse` because `language_server` rejects tool payloads on `StreamModelResponse`. Both emit Gemini-native SSE frames translated by the rotator's OpenAI/Anthropic compatibility adapters.
 - **Routing precedence:** Shared model IDs listed by multiple providers follow `providerOrder`. `/v1internal:*` remains exclusive to `google-antigravity`; use `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, or `/v1beta/models/...` to reach `antigravity-agy`.
 
+## Message limit and unary keepalives
+
+- **256-message Language Server cap:** `language_server` rejects payloads with more than 256 messages (`messages exceeds maximum of 256 items`). The AGY translator keeps admitted histories within the cap by coalescing adjacent same-role messages and, when still over the limit, folding the oldest turns into a single leading `[Earlier conversation history …]` summary. Folding is lossy by design: folded user/model texts are truncated to 400 chars (tool results to 200, tool arguments omitted) and the summary keeps only its newest 24k chars. Model→tool batches fold atomically so tool results are never orphaned from their calls. Clients that need full fidelity on very long sessions should compact client-side before hitting the cap; the OpenAI→Antigravity translator also avoids injecting synthetic assistant turns when the next message is already an assistant turn, which reduces silent expansion toward the cap.
+- **Unary pre-header grace (1.5s):** Tool-bearing requests use unary `GetModelResponse`; the rotator waits up to `AGY_UNARY_PREHEADER_GRACE_MS` (1.5s) for the RPC to settle so fast validation/quota errors keep their exact HTTP status, then flushes `200` headers with an immediate SSE `: keepalive` while generation continues. An error that arrives only after the grace window is reported as a stream error instead of its exact status — the accepted tradeoff for beating downstream ~5s first-byte timeouts.
+
 ## Environment variables
 
 | Variable | Default | Description |
@@ -178,7 +183,7 @@ In `keychain` mode (`TUXEVIL_ROTATOR_AGY_AUTH_MODE=keychain`):
 | `TUXEVIL_ROTATOR_AGY_AUTH_MODE` / `ANTIGRAVITY_AGY_AUTH_MODE` | `file` | `file` for concurrent per-account isolated `HOME` workers; `keychain` for serialized OS keychain switching |
 | `TUXEVIL_ROTATOR_AGY_LS_BIN` / `ANTIGRAVITY_AGY_LS_BIN` | auto-detected | Explicit path to the `language_server` executable |
 | `TUXEVIL_ROTATOR_AGY_CLI_BIN` / `ANTIGRAVITY_AGY_CLI_BIN` | auto-detected / `PATH` | Explicit path to the `agy` CLI executable |
-| `TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION` | macOS `Info.plist` or `2.38.0` | IDE version reported to `language_server --override_ide_version` |
+| `TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION` | macOS `Info.plist` or `2.39.0` | IDE version reported to `language_server --override_ide_version` |
 | `TUXEVIL_ROTATOR_AGY_AUTO_INSTALL` / `ANTIGRAVITY_AGY_AUTO_INSTALL` / `AGY_AUTO_INSTALL` | `true` | Enabled by default; set to `false` / `0` to disable automatic on-demand installation of missing `language_server`/`agy` binaries |
 | `ANTIGRAVITY_AGY_MAX_WORKERS` | `4` | Maximum concurrent isolated `language_server` worker processes in `file` mode |
 
