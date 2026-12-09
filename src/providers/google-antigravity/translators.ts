@@ -1273,10 +1273,13 @@ export function openAIToAntigravityBody(
           role: "user",
           parts: [{ text: summaryText }, ...fallbackImages],
         });
-        contents.push({
-          role: "model",
-          parts: [{ text: "Understood, I have the tool results." }],
-        });
+        const nextRole = conversationMessages[i + 1]?.role;
+        if (nextRole !== "assistant" && nextRole !== "model") {
+          contents.push({
+            role: "model",
+            parts: [{ text: "Understood, I have the tool results." }],
+          });
+        }
         continue;
       }
 

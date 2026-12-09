@@ -1554,7 +1554,7 @@ export const TAGS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const ANTIGRAVITY_VERSION =
   rotatorEnv("ANTIGRAVITY_VERSION") ||
   process.env.PI_AI_ANTIGRAVITY_VERSION ||
-  "2.38.0";
+  "2.39.0";
 export const ANTIGRAVITY_BUILD_CL =
   rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1036773067";
 export const AGY_CLI_VERSION = rotatorEnv("AGY_CLI_VERSION") || "1.5.25";

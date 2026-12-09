@@ -129,7 +129,7 @@ afterEach(() => {
 describe("Antigravity IDE/CLI twin parity", () => {
 	it("matches User-Agent, version, and ProtoJSON platform metadata", () => {
 		if (!process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION && !process.env.ANTIGRAVITY_VERSION && !process.env.PI_AI_ANTIGRAVITY_VERSION) {
-			assert.equal(ANTIGRAVITY_VERSION, "2.38.0");
+			assert.equal(ANTIGRAVITY_VERSION, "2.39.0");
 		}
 		if (!process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_BUILD_CL && !process.env.ANTIGRAVITY_BUILD_CL) {
 			assert.equal(ANTIGRAVITY_BUILD_CL, "1036773067");

@@ -1573,6 +1573,43 @@ describe("effort-based routing endpoint e2e", () => {
 			await closeServer(upstream.server);
 		}
 	});
+
+	it("withRotation returns status 499 with context and totalMs when signal aborts mid-flight", async () => {
+		const upstream = await listenServer((_req, res) => {
+			// Hold connection open until client aborts
+			res.on("close", () => {});
+		});
+		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+
+		const tracking: Tracking = { requestLogs: [], latencies: [], tokenUsage: [] };
+		const account = createAccount();
+		const rotator = createE2eRotator(account, tracking);
+		const ac = new AbortController();
+		setTimeout(() => ac.abort(), 30);
+
+		try {
+			const outcome = await withRotation(
+				rotator,
+				"gemini-3-flash",
+				{},
+				{
+					project: "",
+					model: "gemini-3-flash",
+					request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+				},
+				async () => ({ text: "", inputTokens: 0, outputTokens: 0 }),
+				ac.signal,
+			);
+			assert.equal(outcome.ok, false);
+			assert.equal(outcome.status, 499);
+			assert.ok(outcome.context, "expected abort outcome to include RotationAttemptContext");
+			assert.equal(outcome.context?.account.config.email, account.config.email);
+			assert.equal(outcome.context?.endpoint, "aborted");
+			assert.ok(typeof outcome.totalMs === "number" && outcome.totalMs >= 0);
+		} finally {
+			await closeServer(upstream.server);
+		}
+	});
 });
 
 describe("isAntigravityAccountSanction", () => {

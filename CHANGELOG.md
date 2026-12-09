@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Antigravity AGY 256-message overflow and unary keepalive timing**: Tool-heavy histories no longer expand silently past the Language Server's 256-message cap — the OpenAI→Antigravity translator only injects its synthetic assistant turn when the next message is not already an assistant turn, and the AGY translator coalesces adjacent turns and folds older history into a leading summary (lossy: 400-char per-message truncation, tool results at 200 chars, 24k summary cap) while keeping model→tool batches atomic. Unary `GetModelResponse` calls now flush SSE headers after a 1.5s pre-header grace (was 5s) with an immediate `: keepalive` frame, so downstream clients with ~5s first-byte timeouts no longer abort into HTTP 499; compat SSE abort detection now uses `aborted`/`close` semantics that ignore normal request half-close, and aborted rotations log `END ... status=499 client-aborted` with attempt context. Also bumps the default Antigravity version and binary-installer fallback hub to 2.39.0. See [Message limit and unary keepalives](docs/integrations/antigravity-agy.md#message-limit-and-unary-keepalives).
+
 ## [4.8.1] - 2026-12-07
 
 ### Fixed

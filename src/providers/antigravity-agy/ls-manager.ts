@@ -100,7 +100,7 @@ export function detectAntigravityAppVersion(lsBinaryPath?: string): string {
       }
     }
   }
-  return rotatorEnv("ANTIGRAVITY_VERSION") || "2.38.0";
+  return rotatorEnv("ANTIGRAVITY_VERSION") || "2.39.0";
 }
 
 export function buildBaseLsArgs(opts: {

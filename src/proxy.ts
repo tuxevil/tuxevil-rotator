@@ -1751,6 +1751,35 @@ export async function withRotation<T>(
         status === 200 || status === 0 ? "info" : "warn",
       );
     };
+    // The adapter resolved for this attempt can differ from the routed
+    // providerId; record it once known so an abort outcome matches the
+    // context a successful attempt would have returned.
+    let abortProviderId = providerId ?? DEFAULT_PROVIDER;
+    const buildAbortOutcome = (): RotationOutcome<T> => {
+      logRequestEnd(499, "client-aborted");
+      return {
+        ok: false,
+        status: 499,
+        errorText: "Client closed request",
+        context: {
+          account,
+          label,
+          modelKey,
+          displayModelKey,
+          requestId,
+          requestStartMs,
+          endpoint: "aborted",
+          retries: attempt + extraSingleAccountRetries,
+          providerId: abortProviderId,
+          requestedModel: body.displayModel || model,
+          selectedModel: model,
+          selectionMode: body.selectionMode,
+          selectionConfidence: body.selectionConfidence,
+          selectionReason: body.selectionReason,
+        },
+        totalMs: Date.now() - requestStartMs,
+      };
+    };
 
     const guardMode = conversationGuardMode();
     const fingerprint =
@@ -1791,6 +1820,7 @@ export async function withRotation<T>(
     let accessHttpStatus: number | null = null;
     try {
       const provider = providerAdapterForModel(account, model, rotator, providerId);
+      abortProviderId = provider.id;
       if (requestIsOff(provider.id)) return modelOffOutcome();
       const skipJitter = Boolean(
         originalHeaders &&
@@ -1994,7 +2024,7 @@ export async function withRotation<T>(
       return { ok: true, result, endpoint, context };
     } catch (err) {
       if (signal?.aborted) {
-        return { ok: false, status: 499, errorText: "Client closed request" };
+        return buildAbortOutcome();
       }
       if (accessHttpStatus === null || accessHttpStatus < 400) observeAccessAttempt(account.config, providerId ?? DEFAULT_PROVIDER, model, originalHeaders, null, "", isFetchTransportError(err));
       const formattedError = formatError(err);
@@ -2083,7 +2113,7 @@ export async function withRotation<T>(
           signal,
         );
         if (!waited) {
-          return { ok: false, status: 499, errorText: "Client closed request" };
+          return buildAbortOutcome();
         }
         continue;
       }
