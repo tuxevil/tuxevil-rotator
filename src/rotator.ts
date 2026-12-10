@@ -318,6 +318,8 @@ export class AccountRotator {
   private quotaPollCycle: Promise<void> | null = null;
   private lastServeQuotaRefreshAt = new WeakMap<AccountRuntime, number>();
   private static readonly SERVE_QUOTA_REFRESH_DEBOUNCE_MS = 60_000;
+  private lastProviderActivity = new Map<string, { accountId: string; email: string; at: number }>();
+  private providerSwitchCooldownUntil = new Map<string, number>();
   private inFlightRefreshes = new WeakMap<AccountRuntime, Map<string, Promise<void>>>();
   private requestCursorIndex = -1;
   private requestWaiters: AccountRequestWaiter[] = [];
@@ -1594,6 +1596,14 @@ export class AccountRotator {
               this.setAgyModels(ids);
               if (changed) this.scheduleStateSave();
             }
+          }
+          if (account.config.tier !== prevTier) {
+            const cfgAcc = this.config.accounts.find((a) => a.email === account.config.email);
+            if (cfgAcc) {
+              cfgAcc.tier = account.config.tier;
+              cfgAcc.type = account.config.type;
+            }
+            void saveAccountsConfig(this.config).catch(() => undefined);
           }
           const providerUpdatedQuota =
             account.lastQuotaPoll !== prevLastQuotaPoll ||
@@ -2929,6 +2939,7 @@ export class AccountRotator {
   }
 
   private scheduleRequestWaiterWake(wakeAt: number): void {
+    if (this.requestWaiters.length === 0) return;
     if (
       this.requestWaiterWakeTimer &&
       this.requestWaiterWakeAt > 0 &&
@@ -3449,6 +3460,16 @@ export class AccountRotator {
           }
         }
       }
+      const resolvedProviderId =
+        providerId ?? (modelKey ? getProviderIdForPoolKey(modelKey) : primaryProviderId(current.config));
+      const switchWaitMs = this.getAccountSwitchCooldownRemainingMs(resolvedProviderId, current, now);
+      if (switchWaitMs > 0) {
+        const until = now + switchWaitMs;
+        this.providerSwitchCooldownUntil.set(resolvedProviderId, until);
+        if (this.requestWaiters.length > 0) this.scheduleRequestWaiterWake(until);
+        return null;
+      }
+      this.providerSwitchCooldownUntil.delete(resolvedProviderId);
       this.startRequest(current, modelKey ?? undefined, providerId);
       if (modelKey && state) {
         state.requestsOnActiveAccount++;
@@ -3514,6 +3535,9 @@ export class AccountRotator {
       return null;
     }
     if (!this.isRoutableForModel(preferred, modelKey, now, autoScope)) return null;
+    if (this.getAccountSwitchCooldownRemainingMs(providerId, preferred, now) > 0) {
+      return null;
+    }
 
     this.log(
       `[${modelKey}] Restoring preferred account ${preferred.config.label || preferred.config.email} after temporary fallback`,
@@ -3543,6 +3567,25 @@ export class AccountRotator {
         : this.pickBestModelAccount(modelKey, now, excludeIdx, autoScope);
 
     if (best) {
+      const targetProviderId = getProviderIdForPoolKey(modelKey);
+      const switchWaitMs = this.getAccountSwitchCooldownRemainingMs(targetProviderId, best, now);
+      if (switchWaitMs > 0) {
+        const until = now + switchWaitMs;
+        this.providerSwitchCooldownUntil.set(targetProviderId, until);
+        if (this.requestWaiters.length > 0) this.scheduleRequestWaiterWake(until);
+        const warningKey = `${modelKey}:switch-cooldown`;
+        const lastLoggedAt = this.routingWarningLastLoggedAt.get(warningKey);
+        if (lastLoggedAt === undefined || now - lastLoggedAt >= 15_000) {
+          this.routingWarningLastLoggedAt.set(warningKey, now);
+          const prev = this.lastProviderActivity.get(targetProviderId)?.email ?? "previous account";
+          this.log(
+            `[${modelKey}] Account switch cooldown active (${Math.ceil(switchWaitMs / 1000)}s remaining before switching from ${prev} to ${best.config.label || best.config.email})`,
+            "warn",
+          );
+        }
+        return null;
+      }
+      this.providerSwitchCooldownUntil.delete(targetProviderId);
       const previous = this.modelState.get(modelKey);
       let stickyAccountIndex: number | undefined;
       if (this.isQuotaAwarePolicy() && previous) {
@@ -4372,6 +4415,8 @@ export class AccountRotator {
     }
     account.cooldownsByModel[modelKey] = now + cooldownMs;
     account.quotaExhaustedAt = now;
+    const exhaustedProviderId = options?.providerId ?? getProviderIdForPoolKey(modelKey);
+    this.recordProviderAccountActivity(account, exhaustedProviderId, now);
 
     // A transient rate limit still cools the account down, but it must not
     // overwrite the real quota reading: the pool is not exhausted, the request
@@ -4562,6 +4607,47 @@ export class AccountRotator {
     return this.config.globalRequestDelayMs ?? 0;
   }
 
+  getAccountSwitchCooldownMs(): number {
+    if (this.config.accountSwitchCooldownMs !== undefined) {
+      return Math.max(0, Math.floor(this.config.accountSwitchCooldownMs));
+    }
+    const envRaw =
+      process.env.TUXEVIL_ROTATOR_ACCOUNT_SWITCH_COOLDOWN_MS ??
+      process.env.ACCOUNT_SWITCH_COOLDOWN_MS;
+    if (envRaw !== undefined && envRaw.trim() !== "") {
+      const parsed = Number(envRaw);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return Math.floor(parsed);
+      }
+    }
+    return 0;
+  }
+
+  private recordProviderAccountActivity(
+    account: AccountRuntime,
+    providerId: string,
+    now = Date.now(),
+  ): void {
+    if (!providerId) return;
+    this.lastProviderActivity.set(providerId, {
+      accountId: getAccountIdentity(account),
+      email: account.config.email,
+      at: now,
+    });
+  }
+
+  private getAccountSwitchCooldownRemainingMs(
+    providerId: string,
+    candidate: AccountRuntime,
+    now = Date.now(),
+  ): number {
+    const cooldownMs = this.getAccountSwitchCooldownMs();
+    if (cooldownMs <= 0) return 0;
+    const last = this.lastProviderActivity.get(providerId);
+    if (!last || last.accountId === getAccountIdentity(candidate)) return 0;
+    return Math.max(0, last.at + cooldownMs - now);
+  }
+
   markError(account: AccountRuntime, error: string): void {
     if (account.flagged) return;
     account.lastError = error;
@@ -4636,6 +4722,7 @@ export class AccountRotator {
     if (!account.flaggedAt) account.flaggedAt = Date.now();
     account.antigravitySanction = sanction;
     account.lastError = antigravityQuarantineReason(sanction.operation);
+    this.recordProviderAccountActivity(account, primaryProviderId(account.config));
     this.reconcileDynamicCatalog();
     this.requestWaiterDrain();
     const { httpStatus, operation, googleStatus, googleReason } = sanction;
@@ -5227,6 +5314,7 @@ export class AccountRotator {
   startRequest(account: AccountRuntime, modelKey?: string, providerId?: string): void {
     const key = modelKey ?? "__default__";
     const requestProviderId = providerId ?? getProviderIdForPoolKey(key);
+    this.recordProviderAccountActivity(account, requestProviderId);
     // Ollama Cloud imposes no per-account concurrency limit, so its
     // requests must not activate in-flight tracking at all (the monthly
     // pool and raw ollama model names from benchmark probes).
@@ -5243,6 +5331,7 @@ export class AccountRotator {
   finishRequest(account: AccountRuntime, modelKey?: string, providerId?: string): void {
     const key = modelKey ?? "__default__";
     const requestProviderId = providerId ?? getProviderIdForPoolKey(key);
+    this.recordProviderAccountActivity(account, requestProviderId);
     if (isOllamaQuotaPoolKey(key) || requestProviderId === "ollama") return;
     account.inFlightByModel[key] = Math.max(
       0,
@@ -5583,6 +5672,9 @@ export class AccountRotator {
     const dailyResetAt = nextUtcDayStartMs(now);
     const modelBreaker = this.modelBreakers[quotaStateKey] ?? 0;
     if (modelBreaker > now) retryTimes.push(modelBreaker);
+    const targetProviderId = providerId ?? getProviderIdForPoolKey(modelKey);
+    const switchCooldownUntil = this.providerSwitchCooldownUntil.get(targetProviderId) ?? 0;
+    if (switchCooldownUntil > now) retryTimes.push(switchCooldownUntil);
     for (const account of this.accounts) {
       if (account.disabled || account.flagged) continue;
       const candidateProviderId = providerId ?? getProviderIdForPoolKey(modelKey);

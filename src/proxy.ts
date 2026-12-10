@@ -917,8 +917,11 @@ async function handleUpstreamAccountAction(
       );
     }
 
+    const poolRetryAfterMs = rotator.getRetryAfterMs?.(model, provider.id) ?? 0;
+    const effectiveRetryAfterMs =
+      poolRetryAfterMs > 0 ? Math.min(action.cooldownMs, poolRetryAfterMs) : action.cooldownMs;
     return buildFailureDecision(options, 429, action.errorText, {
-      retryAfterMs: action.cooldownMs,
+      retryAfterMs: effectiveRetryAfterMs,
       providerResourceExhausted: action.providerResourceExhausted,
     });
   }

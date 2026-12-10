@@ -118,6 +118,7 @@ const POLICY_FIELDS = [
   { key: "rotateOnQuotaDrop", label: "Rotate on quota drop", hint: "Rotate after a model's quota falls by this many points (0 uses the request count).", min: 0, unit: "%" },
   { key: "maxConcurrentRequestsPerAccount", label: "Concurrent requests per account", hint: "Hard cap on parallel requests to one account.", min: 1, unit: "" },
   { key: "quotaPollMinutes", label: "Quota poll interval", hint: "How often quota is refreshed from each provider.", min: 1, unit: "min" },
+  { key: "accountSwitchCooldownSec", label: "Account switch cooldown", hint: "Minimum wait before switching to another account on the same provider. 0 disables.", min: 0, unit: "s" },
 ] as const;
 
 type PolicyForm = {
@@ -126,6 +127,7 @@ type PolicyForm = {
   rotateOnQuotaDrop: string;
   maxConcurrentRequestsPerAccount: string;
   quotaPollMinutes: string;
+  accountSwitchCooldownSec: string;
 };
 
 function toForm(config: Config): PolicyForm {
@@ -135,6 +137,7 @@ function toForm(config: Config): PolicyForm {
     rotateOnQuotaDrop: String(config.rotateOnQuotaDrop ?? 0),
     maxConcurrentRequestsPerAccount: String(config.maxConcurrentRequestsPerAccount ?? 5),
     quotaPollMinutes: String(Math.round((config.quotaPollIntervalMs ?? 300_000) / 60_000)),
+    accountSwitchCooldownSec: String(Math.round((config.accountSwitchCooldownMs ?? 0) / 1000)),
   };
 }
 
@@ -173,6 +176,7 @@ function PolicyPanel(): JSX.Element {
         rotateOnQuotaDrop: Number(form.rotateOnQuotaDrop),
         maxConcurrentRequestsPerAccount: Number(form.maxConcurrentRequestsPerAccount),
         quotaPollIntervalMs: Number(form.quotaPollMinutes) * 60_000,
+        accountSwitchCooldownMs: Math.max(0, Math.round(Number(form.accountSwitchCooldownSec) * 1000)),
       };
       await api.saveConfig(next);
       toast("Routing policy saved", "success");

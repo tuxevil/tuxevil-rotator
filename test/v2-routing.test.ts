@@ -2011,6 +2011,57 @@ describe("v2 routing and status", () => {
     rotator.stateSaveTimer = null;
   });
 
+  it("enforces accountSwitchCooldownMs before switching to a different account on the same provider", async () => {
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.accountSwitchCooldownMs = 60_000;
+    config.accounts = [
+      { email: "first@agy.test", refreshToken: "r0", projectId: "p0", tier: "pro", provider: "antigravity-agy", credentials: [{ provider: "antigravity-agy", refreshToken: "r0" }] },
+      { email: "second@agy.test", refreshToken: "r1", projectId: "p1", tier: "pro", provider: "antigravity-agy", credentials: [{ provider: "antigravity-agy", refreshToken: "r1" }] },
+    ];
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    rotator.ensureValidToken = async () => {};
+    rotator.ensureValidTokenForModel = async () => {};
+    const model = "agy:gemini";
+    for (const acc of rotator.accounts) {
+      acc.quota = [
+        { modelKey: model, displayName: "Gemini Models", providerId: "antigravity-agy", percentRemaining: 50, resetTime: null, timerType: "7d" },
+      ];
+    }
+
+    // Account 0 starts serving and finishes normally; same account can serve again immediately.
+    const first = await rotator.getActiveAccount(model, undefined, "antigravity-agy");
+    assert.equal(first?.config.email, "first@agy.test");
+    rotator.finishRequest(first, model, "antigravity-agy");
+    const sameAgain = await rotator.getActiveAccount(model, undefined, "antigravity-agy");
+    assert.equal(sameAgain?.config.email, "first@agy.test");
+    rotator.finishRequest(sameAgain, model, "antigravity-agy");
+
+    // Account 0 hits 429 exhaustion: switching to Account 1 within 60s must be blocked.
+    rotator.markExhausted(rotator.accounts[0], model, 3 * 3600_000, "Individual quota reached", {
+      providerId: "antigravity-agy",
+      zeroQuotaDisplay: true,
+    });
+    const blocked = await rotator.rotateToNext(model, rotator.accounts[0], "antigravity-agy");
+    assert.equal(blocked, null, "must not switch immediately to another account within 60s");
+    const retryAfter = rotator.getRetryAfterMs(model, "antigravity-agy");
+    assert.ok(retryAfter > 50_000 && retryAfter <= 60_000, `expected ~60s retryAfter, got ${retryAfter}`);
+
+    // Once 61 seconds have elapsed since account 0's last activity, switching to account 1 succeeds.
+    rotator.lastProviderActivity.set("antigravity-agy", {
+      accountId: rotator.lastProviderActivity.get("antigravity-agy").accountId,
+      email: "first@agy.test",
+      at: Date.now() - 61_000,
+    });
+    const switched = await rotator.getActiveAccount(model, undefined, "antigravity-agy");
+    assert.equal(switched?.config.email, "second@agy.test");
+    rotator.finishRequest(switched, model, "antigravity-agy");
+
+    clearTimeout(rotator.stateSaveTimer);
+    rotator.stateSaveTimer = null;
+  });
+
   it("adds jitter and idle backoff to quota polling schedule", () => {
     const config = makeConfig();
     config.quotaPollIntervalMs = 300_000;

@@ -62,6 +62,9 @@ export function applyConfigDefaults(config: Config): Config {
 		idempotencyWindowMs: config.idempotencyWindowMs ?? 2000,
 		streamRecoveryMaxRetries: safeStreamRecoveryMaxRetries(config.streamRecoveryMaxRetries),
 		sseKeepaliveIntervalMs: safeSseKeepaliveIntervalMs(config.sseKeepaliveIntervalMs),
+		...(config.accountSwitchCooldownMs !== undefined
+			? { accountSwitchCooldownMs: Math.max(0, Math.floor(config.accountSwitchCooldownMs)) }
+			: {}),
 		compressionMode: config.compressionMode ?? "off",
 		modelSpecs: config.modelSpecs,
 		modelAliases: config.modelAliases,
