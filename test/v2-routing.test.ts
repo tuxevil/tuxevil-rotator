@@ -1966,6 +1966,51 @@ describe("v2 routing and status", () => {
     rotator.stateSaveTimer = null;
   });
 
+  it("prefers partially-drained accounts (lowest quota < 100%) before fresh 100% accounts under sticky-quota", () => {
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.accounts = [
+      { email: "spent@example.com", refreshToken: "r0", projectId: "p0", tier: "pro" },
+      { email: "fresh100@example.com", refreshToken: "r1", projectId: "p1", tier: "pro" },
+      { email: "partial76@example.com", refreshToken: "r2", projectId: "p2", tier: "pro" },
+      { email: "partial36@example.com", refreshToken: "r3", projectId: "p3", tier: "pro" },
+      { email: "partial48@example.com", refreshToken: "r4", projectId: "p4", tier: "pro" },
+    ];
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    const model = "agy:gemini";
+    const quotas = [0, 100, 76, 36, 48];
+    rotator.accounts.forEach((acc: any, idx: number) => {
+      acc.config.provider = "antigravity-agy";
+      acc.config.credentials = [{ provider: "antigravity-agy", refreshToken: acc.config.refreshToken }];
+      acc.quota = [
+        {
+          modelKey: model,
+          displayName: "Gemini Models",
+          providerId: "antigravity-agy",
+          percentRemaining: quotas[idx],
+          resetTime: null,
+          timerType: "7d",
+        },
+      ];
+    });
+
+    // When index 0 is exhausted, pick the lowest partially-drained Pro account (36%),
+    // not fresh100@example.com (index 1) or partial76@example.com (index 2).
+    const picked = rotator.pickBestModelAccount(model, Date.now(), 0);
+    assert.equal(picked?.config.email, "partial36@example.com");
+
+    // Once all partially-drained accounts are at 0%, fall back to the first 100% account in circular order.
+    rotator.accounts[2].quota[0].percentRemaining = 0;
+    rotator.accounts[3].quota[0].percentRemaining = 0;
+    rotator.accounts[4].quota[0].percentRemaining = 0;
+    const fallback = rotator.pickBestModelAccount(model, Date.now(), 0);
+    assert.equal(fallback?.config.email, "fresh100@example.com");
+
+    clearTimeout(rotator.stateSaveTimer);
+    rotator.stateSaveTimer = null;
+  });
+
   it("adds jitter and idle backoff to quota polling schedule", () => {
     const config = makeConfig();
     config.quotaPollIntervalMs = 300_000;

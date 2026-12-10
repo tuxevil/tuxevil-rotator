@@ -2094,7 +2094,20 @@ export class AccountRotator {
       }
     }
 
-    let sequentialFallback: AccountRuntime | null = null;
+    let sequentialFreeBest: { account: AccountRuntime; quota: number } | null = null;
+    let sequentialFallback: { account: AccountRuntime; quota: number } | null = null;
+    const isBetterStickyCandidate = (
+      quota: number,
+      current: { account: AccountRuntime; quota: number } | null,
+    ): boolean => {
+      if (!current) return true;
+      if (policy !== "sticky-quota") return false;
+      const partialNew = quota > 0 && quota < 100;
+      const partialCur = current.quota > 0 && current.quota < 100;
+      if (partialNew !== partialCur) return partialNew;
+      if (partialNew && partialCur) return quota < current.quota;
+      return false;
+    };
     const candidateIndices = sequentialOrder
       ? Array.from({ length: this.accounts.length }, (_, offset) =>
           excludeIdx >= 0
@@ -2132,10 +2145,20 @@ export class AccountRotator {
       )
         continue;
       if (sequentialOrder) {
-        // Free accounts first: the first available Free account wins; Pro/Plus
-        // are used only when no Free account can serve the pool.
-        if (this.getTierRank(account) === FREE_TIER_RANK) return account;
-        if (!sequentialFallback) sequentialFallback = account;
+        // Free accounts first; within each tier under sticky-quota, prefer
+        // already-started accounts (0 < quota < 100, lowest remaining first)
+        // so partially-drained weekly windows finish to 0% before opening fresh
+        // 100% accounts. Ties and untouched 100% accounts keep circular order.
+        if (this.getTierRank(account) === FREE_TIER_RANK) {
+          if (isBetterStickyCandidate(quota, sequentialFreeBest)) {
+            sequentialFreeBest = { account, quota };
+          }
+          if (policy !== "sticky-quota") return account;
+          continue;
+        }
+        if (isBetterStickyCandidate(quota, sequentialFallback)) {
+          sequentialFallback = { account, quota };
+        }
         continue;
       }
       const metrics = {
@@ -2163,7 +2186,9 @@ export class AccountRotator {
       }
     }
 
-    if (sequentialOrder) return sequentialFallback;
+    if (sequentialOrder) {
+      return sequentialFreeBest?.account ?? sequentialFallback?.account ?? null;
+    }
     return best;
   }
 

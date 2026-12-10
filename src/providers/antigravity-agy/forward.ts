@@ -146,8 +146,15 @@ export async function forwardUnaryWithPreheaderGrace(params: {
     | { kind: "err"; err: unknown }
     | { kind: "pending" };
 
-  // Prevent unhandled rejections if the RPC settles after the grace timer wins.
-  void rpcPromise.catch(() => undefined);
+  // Prevent unhandled rejections if the RPC settles after the grace timer wins,
+  // and capture mapped HTTP errors so proxy.ts can still markExhausted / quarantine
+  // accounts when a 429 or 403 arrives after the 1.5s pre-header grace window.
+  let deferredErrorResponse: Response | null = null;
+  void rpcPromise.catch((err) => {
+    if (err instanceof AgyRpcError) {
+      deferredErrorResponse = mapRpcErrorToResponse(err);
+    }
+  });
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   const outcome = await Promise.race<RaceOutcome>([
@@ -201,6 +208,7 @@ export async function forwardUnaryWithPreheaderGrace(params: {
         },
         onCancel,
       ),
+      getDeferredErrorResponse: () => deferredErrorResponse,
     },
     completed,
   };
@@ -240,6 +248,7 @@ export async function forwardAgyRequest(
         iter = frames[Symbol.asyncIterator]();
         const first = await iter.next();
         const activeIter = iter;
+        let deferredStreamError: Response | null = null;
         const replay = async function* () {
           try {
             if (!first.done) yield first.value;
@@ -248,6 +257,11 @@ export async function forwardAgyRequest(
               if (next.done) break;
               yield next.value;
             }
+          } catch (err) {
+            if (err instanceof AgyRpcError) {
+              deferredStreamError = mapRpcErrorToResponse(err);
+            }
+            throw err;
           } finally {
             await activeIter.return?.().catch?.(() => undefined);
           }
@@ -270,6 +284,7 @@ export async function forwardAgyRequest(
                 streamAbort.abort();
               },
             ),
+            getDeferredErrorResponse: () => deferredStreamError,
           },
           completed,
         };

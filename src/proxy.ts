@@ -389,6 +389,11 @@ export interface RequestBody {
 export interface ForwardedResponse {
   response: Response;
   endpoint: string;
+  /**
+   * Optional error Response captured after HTTP 200 SSE headers were already
+   * flushed (e.g. an AGY unary 429/403 arriving after the pre-header grace window).
+   */
+  getDeferredErrorResponse?: () => Response | null;
 }
 
 export type BenchmarkResultStatus = "success" | "failed" | "skipped";
@@ -1994,6 +1999,46 @@ export async function withRotation<T>(
 
       // success
       const result = await onSuccess(response, context);
+      const deferredErrorResponse = forwarded.getDeferredErrorResponse?.() ?? null;
+      if (deferredErrorResponse) {
+        const deferredAction = await classifyUpstreamResponse(
+          deferredErrorResponse,
+          endpoint,
+          account,
+          model,
+          modelKey,
+          provider.id,
+        );
+        if (deferredAction.kind !== "success") {
+          observeAccessAttempt(
+            account.config,
+            provider.id,
+            model,
+            originalHeaders,
+            deferredErrorResponse.status,
+            deferredAction.errorText,
+          );
+          await handleUpstreamAccountAction({
+            action: deferredAction,
+            provider,
+            rotator,
+            account,
+            credentialGeneration,
+            model,
+            modelKey,
+            label,
+            context,
+            logRequestEnd,
+            rotateAndRelease,
+            canRetry: false,
+            ranSingleAccountApiRetry: ranApiRetryThisAttempt,
+            writeLog: (message, level = "info") => log(message, rotator, level),
+            conversationFingerprint: fingerprint,
+            conversationGuardStrict: guardMode === "strict",
+          });
+          return { ok: true, result, endpoint, context };
+        }
+      }
       observeAccessAttempt(account.config, provider.id, model, originalHeaders, response.ok && result && typeof result === "object" && "streamError" in result && result.streamError ? 502 : response.status);
       // Strict mode pins the conversation on every successful turn (the
       // documented opt-in contract). Advisory mode never creates a link on

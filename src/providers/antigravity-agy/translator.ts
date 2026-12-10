@@ -18,8 +18,21 @@ import type {
 } from "./ls-client.js";
 
 export const AGY_MAX_MESSAGES = 256;
+export const AGY_MAX_THINKING_SIGNATURE_BYTES = 65_536;
 const AGY_FOLDED_SUMMARY_MAX_CHARS = 24_000;
 const translatorLogger = logger.child("provider/antigravity-agy/translator");
+
+function sanitizeThinkingSignature(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  const bytes = Buffer.byteLength(value, "utf8");
+  if (bytes > AGY_MAX_THINKING_SIGNATURE_BYTES) {
+    translatorLogger.warn(
+      `Stripped oversized thinking_signature (${bytes} bytes > ${AGY_MAX_THINKING_SIGNATURE_BYTES}) to avoid language_server INVALID_ARGUMENT`,
+    );
+    return undefined;
+  }
+  return value;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -213,8 +226,9 @@ function translateContents(rawContents: unknown): LsGetModelResponseMessage[] {
           toolMessages.push(toolMsg);
           continue;
         }
-        if (typeof part.thoughtSignature === "string" && part.thoughtSignature) {
-          thinkingSignature = part.thoughtSignature;
+        const partSig = sanitizeThinkingSignature(part.thoughtSignature);
+        if (partSig) {
+          thinkingSignature = partSig;
         }
         if (part.thought === true && typeof part.text === "string") {
           thinkingChunks.push(part.text);
@@ -238,9 +252,7 @@ function translateContents(rawContents: unknown): LsGetModelResponseMessage[] {
             id: callId,
             name: fc.name,
             argumentsJson: JSON.stringify(isRecord(fc.args) ? fc.args : {}),
-            ...(typeof part.thoughtSignature === "string" && part.thoughtSignature
-              ? { thinkingSignature: part.thoughtSignature }
-              : {}),
+            ...(partSig ? { thinkingSignature: partSig } : {}),
           });
           continue;
         }

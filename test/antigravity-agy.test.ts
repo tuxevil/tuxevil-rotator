@@ -54,11 +54,13 @@ import {
 } from "../src/providers/antigravity-agy/ls-client.js";
 import {
   AGY_MAX_MESSAGES,
+  AGY_MAX_THINKING_SIGNATURE_BYTES,
   buildGetModelResponseRequest,
   createDeferredGeminiSseResponseFromUnary,
   createGeminiSseResponseFromStream,
   createGeminiSseResponseFromUnary,
 } from "../src/providers/antigravity-agy/translator.js";
+import { withRotation } from "../src/proxy.js";
 import {
   forwardUnaryWithPreheaderGrace,
   mapRpcErrorToResponse,
@@ -91,6 +93,7 @@ import { createGoogleStreamAccumulator } from "../src/providers/google-antigravi
 import { openAIToAntigravityBody } from "../src/providers/google-antigravity/translators.js";
 import { cacheThoughtSignature } from "../src/compat/cache.js";
 import { getProviderAdapter, isKnownProvider } from "../src/providers/registry.js";
+import type { AccountRuntime } from "../src/types.js";
 import { validateAccountConfig } from "../src/validators.js";
 import { normalizeAccountConfig } from "../src/config-normalize.js";
 import { resolveModelRoute, type ModelCatalogSource } from "../src/model-catalog.js";
@@ -2350,6 +2353,177 @@ describe("antigravity-agy provider", () => {
       resolveRpc({ response: "done" });
       while (!(await reader.read()).done) {
         // drain
+      }
+    });
+
+    it("strips oversized thinking_signature (> 65536 bytes) while keeping valid signatures", () => {
+      const oversized = "A".repeat(AGY_MAX_THINKING_SIGNATURE_BYTES + 128);
+      const valid = "B".repeat(512);
+      const { request } = buildGetModelResponseRequest(
+        {
+          project: "",
+          model: "gemini-4-hydrogen-xhigh",
+          request: {
+            contents: [
+              { role: "user", parts: [{ text: "Step 1" }] },
+              {
+                role: "model",
+                parts: [
+                  { thought: true, text: "long thought", thoughtSignature: oversized },
+                  { functionCall: { id: "c1", name: "read_file", args: { path: "a.ts" } }, thoughtSignature: oversized },
+                ],
+              },
+              {
+                role: "user",
+                parts: [{ functionResponse: { id: "c1", name: "read_file", response: { ok: true } } }],
+              },
+              {
+                role: "model",
+                parts: [
+                  { thought: true, text: "short thought", thoughtSignature: valid },
+                  { functionCall: { id: "c2", name: "read_file", args: { path: "b.ts" } }, thoughtSignature: valid },
+                ],
+              },
+              {
+                role: "user",
+                parts: [{ functionResponse: { id: "c2", name: "read_file", response: { ok: true } } }],
+              },
+              { role: "user", parts: [{ text: "Final" }] },
+            ],
+          },
+        } as never,
+        "MODEL_GOOGLE_GEMINI_4_HYDROGEN_XHIGH",
+      );
+      const modelMsgs = (request.messages ?? []).filter(
+        (m) => m.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL",
+      );
+      assert.equal(modelMsgs.length, 2);
+      assert.equal(modelMsgs[0]?.thinkingSignature, undefined);
+      assert.equal(modelMsgs[0]?.toolCalls?.[0]?.thinkingSignature, undefined);
+      assert.equal(modelMsgs[1]?.thinkingSignature, valid);
+      assert.equal(modelMsgs[1]?.toolCalls?.[0]?.thinkingSignature, valid);
+    });
+
+    it("surfaces deferred post-header AGY 429 errors so withRotation marks the account exhausted and rotates", async () => {
+      let rejectRpc!: (err: unknown) => void;
+      const rpcPromise = new Promise<{ response: string }>((_resolve, reject) => {
+        rejectRpc = reject;
+      });
+      const { result: forwarded, completed } = await forwardUnaryWithPreheaderGrace({
+        rpcPromise,
+        endpoint: "https://127.0.0.1:43210",
+        model: "gemini-4-hydrogen-xhigh",
+        graceMs: 10,
+      });
+      assert.equal(forwarded.response.status, 200);
+      assert.equal(forwarded.getDeferredErrorResponse?.(), null);
+
+      const originalForward = antigravityAgyAdapter.forwardRequest;
+      const originalEnsureToken = antigravityAgyAdapter.ensureValidToken;
+      antigravityAgyAdapter.forwardRequest = async () => forwarded;
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+      const exhaustedCalls: Array<{ model: string; cooldownMs: number; reason: string; zeroQuotaDisplay?: boolean }> = [];
+      const account = {
+        config: {
+          email: "deferred-429@agy.test",
+          label: "deferred-429",
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, refreshToken: "rt" }],
+        },
+        quota: [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "Gemini Models",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 12,
+            resetTime: null,
+            timerType: "5h",
+          },
+        ],
+        cooldownsByModel: {},
+        inFlightRequests: 0,
+        inFlightByModel: {},
+        disabled: false,
+        flagged: false,
+      } as unknown as AccountRuntime;
+      const fakeRotator = {
+        getConfig: () => ({
+          routingPolicy: "sticky-quota",
+          maxRetries: 1,
+          accounts: [account.config],
+        }),
+        getAccountCount: () => 1,
+        getOllamaModels: () => [],
+        getCodexModels: () => [],
+        getAgyModels: () => ["gemini-4-hydrogen-xhigh"],
+        resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+        getActiveAccount: async () => account,
+        finishRequest: () => {},
+        recordRequest: () => {
+          throw new Error("recordRequest should not be called on deferred 429 error");
+        },
+        markExhausted: (
+          _acc: AccountRuntime,
+          model: string,
+          cooldownMs: number,
+          reason: string,
+          opts?: { zeroQuotaDisplay?: boolean },
+        ) => {
+          exhaustedCalls.push({ model, cooldownMs, reason, zeroQuotaDisplay: opts?.zeroQuotaDisplay });
+        },
+        recordProvider429: () => {},
+        rotateToNext: async () => null,
+        getConversationLink: () => null,
+        linkConversation: () => {},
+        recordProxyEvent: () => {},
+        getSafetyJitterMs: () => 0,
+        getGlobalDelayMs: () => 0,
+        recordUpstreamAttempt: () => {},
+        markError: () => {},
+      } as unknown as AccountRotator;
+
+      try {
+        const outcome = await withRotation(
+          fakeRotator,
+          "gemini-4-hydrogen-xhigh",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-xhigh",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => {
+            const reader = res.body!.getReader();
+            const first = await reader.read();
+            assert.equal(new TextDecoder().decode(first.value), ": keepalive\n\n");
+            rejectRpc(
+              new AgyRpcError(
+                "resource_exhausted",
+                "transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 3h19m15s.",
+              ),
+            );
+            try {
+              while (!(await reader.read()).done) {
+                // drain until error
+              }
+            } catch {
+              // expected stream error after deferred RPC rejection
+            }
+            return { streamError: "deferred 429" };
+          },
+        );
+        assert.equal(outcome.ok, true);
+        await completed;
+        assert.equal(exhaustedCalls.length, 1);
+        assert.equal(exhaustedCalls[0]?.zeroQuotaDisplay, true);
+        assert.ok(
+          exhaustedCalls[0]!.cooldownMs >= (3 * 3600 + 19 * 60) * 1000,
+          `expected parsed ~3h19m cooldown, got ${exhaustedCalls[0]!.cooldownMs}`,
+        );
+      } finally {
+        antigravityAgyAdapter.forwardRequest = originalForward;
+        antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
       }
     });
   });
