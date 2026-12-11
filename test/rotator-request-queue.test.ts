@@ -756,16 +756,23 @@ describe("Antigravity request queue", () => {
       return originalSetTimeout(handler, timeout, ...args);
     }) as typeof setTimeout;
 
-    // Replace only for this synchronous private-scheduler check. The timer is
-    // cleared below, so the test does not leave a 24-day handle behind.
+    // Replace only for this synchronous private-scheduler check. Register a
+    // waiter placeholder because scheduleRequestWaiterWake is a no-op when no
+    // waiters are queued, and clear the timer below so no 24-day handle leaks.
+    const internal = rotator as unknown as {
+      requestWaiters: unknown[];
+      scheduleRequestWaiterWake(wakeAt: number): void;
+      clearRequestWaiterWake(): void;
+    };
+    internal.requestWaiters.push({});
     globalThis.setTimeout = mockedSetTimeout;
     try {
-      (rotator as unknown as { scheduleRequestWaiterWake(wakeAt: number): void })
-        .scheduleRequestWaiterWake(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      internal.scheduleRequestWaiterWake(Date.now() + 30 * 24 * 60 * 60 * 1000);
       assert.equal(delays.length, 1);
       assert.ok(delays[0] <= 2_147_483_647);
     } finally {
-      (rotator as unknown as { clearRequestWaiterWake(): void }).clearRequestWaiterWake();
+      internal.clearRequestWaiterWake();
+      internal.requestWaiters.pop();
       globalThis.setTimeout = originalSetTimeout;
     }
   });
