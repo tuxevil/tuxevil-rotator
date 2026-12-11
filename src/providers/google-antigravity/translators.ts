@@ -206,6 +206,7 @@ export interface CompatCompletion {
   rawResponse?: unknown;
   streamError?: string;
   finishReason?: string;
+  aborted?: boolean;
 }
 
 export type AntigravityPart =

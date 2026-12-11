@@ -137,8 +137,9 @@ export async function forwardUnaryWithPreheaderGrace(params: {
   graceMs?: number;
   onCancel?: () => void;
   onSettled?: () => void;
+  onRpcError?: (err: unknown) => void;
 }): Promise<{ result: ForwardedResponse; completed: Promise<void> }> {
-  const { rpcPromise, endpoint, model, onCancel, onSettled } = params;
+  const { rpcPromise, endpoint, model, onCancel, onSettled, onRpcError } = params;
   const graceMs = Math.max(0, params.graceMs ?? AGY_UNARY_PREHEADER_GRACE_MS);
 
   type RaceOutcome =
@@ -151,6 +152,7 @@ export async function forwardUnaryWithPreheaderGrace(params: {
   // accounts when a 429 or 403 arrives after the 1.5s pre-header grace window.
   let deferredErrorResponse: Response | null = null;
   void rpcPromise.catch((err) => {
+    onRpcError?.(err);
     if (err instanceof AgyRpcError) {
       deferredErrorResponse = mapRpcErrorToResponse(err);
     }
@@ -259,6 +261,9 @@ export async function forwardAgyRequest(
             }
           } catch (err) {
             if (err instanceof AgyRpcError) {
+              if (err.connectCode === "deadline_exceeded") {
+                lsManager.recycleWorkerHandle(handle.accountId, handle, err.message);
+              }
               deferredStreamError = mapRpcErrorToResponse(err);
             }
             throw err;
@@ -293,6 +298,9 @@ export async function forwardAgyRequest(
         await iter?.return?.().catch?.(() => undefined);
         cleanupSignalLink();
         if (err instanceof AgyRpcError) {
+          if (err.connectCode === "deadline_exceeded") {
+            lsManager.recycleWorkerHandle(handle.accountId, handle, err.message);
+          }
           return {
             result: {
               endpoint: handle.baseUrl,
@@ -314,6 +322,11 @@ export async function forwardAgyRequest(
       model: body.model,
       onCancel: () => unaryAbort.abort(),
       onSettled: cleanupUnarySignal,
+      onRpcError: (err) => {
+        if (err instanceof AgyRpcError && err.connectCode === "deadline_exceeded") {
+          lsManager.recycleWorkerHandle(handle.accountId, handle, err.message);
+        }
+      },
     });
   });
 }

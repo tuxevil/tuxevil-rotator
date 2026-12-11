@@ -227,7 +227,7 @@ export function encodeConnectEnvelope(payload: unknown): Buffer {
   return frame;
 }
 
-const DEFAULT_AGY_INFERENCE_TIMEOUT_MS = 600_000;
+const DEFAULT_AGY_INFERENCE_TIMEOUT_MS = 240_000;
 
 export function getAgyInferenceTimeoutMs(): number {
   const raw = process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;

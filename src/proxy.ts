@@ -2110,6 +2110,16 @@ export async function withRotation<T>(
           return { ok: true, result, endpoint, context };
         }
       }
+      const clientAborted =
+        Boolean(signal?.aborted) ||
+        (result !== null &&
+          typeof result === "object" &&
+          "aborted" in result &&
+          Boolean((result as { aborted?: unknown }).aborted));
+      if (clientAborted) {
+        logRequestEnd(499, `endpoint=${endpoint} client-aborted`);
+        return { ok: true, result, endpoint, context };
+      }
       observeAccessAttempt(account.config, provider.id, model, originalHeaders, response.ok && result && typeof result === "object" && "streamError" in result && result.streamError ? 502 : response.status);
       // Strict mode pins the conversation on every successful turn (the
       // documented opt-in contract). Advisory mode never creates a link on
@@ -2844,12 +2854,17 @@ async function handleProxyRequest(
           rotator.getConfig?.()?.sseKeepaliveIntervalMs,
           provider.id === DEFAULT_PROVIDER ? FIRST_EVENT_TIMEOUT_MS : undefined,
         );
-        shouldRotate = rotator.recordRequest(account, body.model, providerId);
         const totalMs = Date.now() - requestStartMs;
         const ttfbMs = usage?.firstByteMs ?? totalMs;
-        const outcomeStatus = usage?.streamError ? 502 : response.status;
-        observeAccessAttempt(account.config, provider.id, body.model, flattenHeaders(req.headers), response.ok ? outcomeStatus : response.status);
-        rotator.recordLatency(body.displayModel || body.model, ttfbMs, totalMs);
+        const clientAborted = clientController.signal.aborted || res.destroyed;
+        if (!clientAborted) {
+          shouldRotate = rotator.recordRequest(account, body.model, providerId);
+        }
+        const outcomeStatus = clientAborted ? 499 : usage?.streamError ? 502 : response.status;
+        if (!clientAborted) {
+          observeAccessAttempt(account.config, provider.id, body.model, flattenHeaders(req.headers), response.ok ? outcomeStatus : response.status);
+          rotator.recordLatency(body.displayModel || body.model, ttfbMs, totalMs);
+        }
         logRequestEnd(outcomeStatus, `ttfbMs=${ttfbMs} inTokens=${usage?.inputTokens ?? 0} outTokens=${usage?.outputTokens ?? 0} endpoint=${endpoint}`);
         rotator.recordRequestLog({
           model: displayModelKey,

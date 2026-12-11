@@ -2634,18 +2634,195 @@ describe("antigravity-agy provider", () => {
       }
     });
 
-    it("defaults getAgyInferenceTimeoutMs to 600000ms and honors TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS", () => {
+    it("defaults getAgyInferenceTimeoutMs to 240000ms and honors TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS", () => {
       const prev = process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
       try {
         delete process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
-        assert.equal(getAgyInferenceTimeoutMs(), 600_000);
+        assert.equal(getAgyInferenceTimeoutMs(), 240_000);
         process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS = "300000";
         assert.equal(getAgyInferenceTimeoutMs(), 300_000);
         process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS = "invalid";
-        assert.equal(getAgyInferenceTimeoutMs(), 600_000);
+        assert.equal(getAgyInferenceTimeoutMs(), 240_000);
       } finally {
         if (prev === undefined) delete process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
         else process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS = prev;
+      }
+    });
+
+    it("recycleWorkerHandle evicts wedged handles and kills retired workers immediately on <=1 inFlight or repeated timeouts", async () => {
+      const vault = new AgyAccountVault();
+      const manager = new AgyLanguageServerManager(vault);
+      let killCount1 = 0;
+      const busyHandle: ManagedLsHandle = {
+        accountId: "acc-wedged",
+        port: 41001,
+        pid: 99001,
+        geminiDir: null,
+        mode: "file",
+        baseUrl: "https://127.0.0.1:41001",
+        csrfToken: "csrf-1",
+        lastUsedAt: Date.now(),
+        inFlight: 2,
+        consecutiveTimeouts: 0,
+        retired: false,
+        exited: false,
+        exitPromise: Promise.resolve(),
+        kill: async () => {
+          killCount1 += 1;
+          busyHandle.exited = true;
+        },
+      };
+      (manager as unknown as { workers: Map<string, ManagedLsHandle> }).workers.set("acc-wedged", busyHandle);
+
+      manager.recycleWorkerHandle("acc-wedged", busyHandle, "timeout 1");
+      assert.equal(
+        (manager as unknown as { workers: Map<string, ManagedLsHandle> }).workers.has("acc-wedged"),
+        false,
+      );
+      assert.equal(busyHandle.retired, true);
+      assert.equal(busyHandle.consecutiveTimeouts, 1);
+      assert.equal(killCount1, 0);
+
+      manager.recycleWorkerHandle("acc-wedged", busyHandle, "timeout 2");
+      assert.equal(busyHandle.consecutiveTimeouts, 2);
+      assert.equal(killCount1, 1);
+
+      let killCount2 = 0;
+      const singleHandle: ManagedLsHandle = {
+        ...busyHandle,
+        accountId: "acc-single",
+        pid: 99002,
+        inFlight: 1,
+        consecutiveTimeouts: 0,
+        retired: false,
+        exited: false,
+        kill: async () => {
+          killCount2 += 1;
+          singleHandle.exited = true;
+        },
+      };
+      (manager as unknown as { workers: Map<string, ManagedLsHandle> }).workers.set("acc-single", singleHandle);
+      manager.recycleWorkerHandle("acc-single", singleHandle, "timeout single");
+      assert.equal(
+        (manager as unknown as { workers: Map<string, ManagedLsHandle> }).workers.has("acc-single"),
+        false,
+      );
+      assert.equal(singleHandle.retired, true);
+      assert.equal(killCount2, 1);
+    });
+
+    it("forwardUnaryWithPreheaderGrace notifies onRpcError when deadline_exceeded settles after grace", async () => {
+      let rejectRpc!: (err: unknown) => void;
+      const rpcPromise = new Promise<never>((_resolve, reject) => {
+        rejectRpc = reject;
+      });
+      const seenErrors: unknown[] = [];
+      const { result, completed } = await forwardUnaryWithPreheaderGrace({
+        rpcPromise,
+        endpoint: "https://127.0.0.1:41002",
+        model: "gemini-4-hydrogen-medium",
+        graceMs: 5,
+        onRpcError: (err) => {
+          seenErrors.push(err);
+        },
+      });
+      assert.equal(result.response.status, 200);
+      rejectRpc(new AgyRpcError("deadline_exceeded", "timed out after 240000ms"));
+      await result.response.text().catch(() => "");
+      await completed;
+      assert.equal(seenErrors.length, 1);
+      assert.ok(seenErrors[0] instanceof AgyRpcError);
+      assert.equal((seenErrors[0] as AgyRpcError).connectCode, "deadline_exceeded");
+    });
+
+    it("withRotation does not count post-keepalive aborted streams as successful recordRequest", async () => {
+      const account = {
+        config: {
+          email: "aborted@example.com",
+          enabled: true,
+          type: "pro",
+          tier: "pro",
+          providers: { [ANTIGRAVITY_AGY_PROVIDER_ID]: {} },
+        },
+        accessToken: "test-token",
+        tokenExpires: Date.now() + 60_000,
+        quota: [],
+        cooldownsByModel: {},
+        lastQuotaPoll: 0,
+        lastUsed: 0,
+        lastError: null,
+        consecutiveErrors: 0,
+        disabled: false,
+        flagged: false,
+        inFlightRequests: 0,
+        inFlightByModel: {},
+        healthScore: 1,
+        tokenBucket: { tokens: 50, lastRefillAt: Date.now() },
+      } as unknown as AccountRuntime;
+      let recordRequestCalls = 0;
+      const logMessages: string[] = [];
+      const originalForward = antigravityAgyAdapter.forwardRequest;
+      const originalEnsureToken = antigravityAgyAdapter.ensureValidToken;
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+      antigravityAgyAdapter.forwardRequest = async () => ({
+        endpoint: "https://127.0.0.1:41999",
+        response: new Response(": keepalive\n\n", {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+      });
+      const fakeRotator = {
+        getConfig: () => ({
+          routingPolicy: "sticky-quota",
+          maxRetries: 1,
+          accounts: [account.config],
+        }),
+        getAccountCount: () => 1,
+        getOllamaModels: () => [],
+        getCodexModels: () => [],
+        getAgyModels: () => ["gemini-4-hydrogen-medium"],
+        resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+        getActiveAccount: async () => account,
+        finishRequest: () => {},
+        recordUpstreamAttempt: () => {},
+        getGlobalDelayMs: () => 0,
+        getSafetyJitterMs: () => 0,
+        getRetryAfterMs: () => 0,
+        recordProxyEvent: (msg: string) => {
+          logMessages.push(msg);
+        },
+        recordLatency: () => {},
+        markExhausted: () => {},
+        markError: () => {},
+        recordRequest: () => {
+          recordRequestCalls += 1;
+          return false;
+        },
+        rotateToNext: async () => {},
+      } as unknown as AccountRotator;
+
+      try {
+        const outcome = await withRotation(
+          fakeRotator,
+          "gemini-4-hydrogen-medium",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-medium",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => {
+            await res.text();
+            return { text: "", inputTokens: 0, outputTokens: 0, aborted: true };
+          },
+        );
+        assert.equal(outcome.ok, true, JSON.stringify(outcome));
+        assert.equal(recordRequestCalls, 0);
+        assert.ok(logMessages.some((m) => m.includes("status=499") && m.includes("client-aborted")));
+      } finally {
+        antigravityAgyAdapter.forwardRequest = originalForward;
+        antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
       }
     });
   });
