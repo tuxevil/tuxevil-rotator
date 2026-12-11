@@ -51,6 +51,7 @@ import {
   callServerStreamRpc,
   callUnaryRpc,
   encodeConnectEnvelope,
+  getAgyInferenceTimeoutMs,
 } from "../src/providers/antigravity-agy/ls-client.js";
 import {
   AGY_MAX_MESSAGES,
@@ -2524,6 +2525,127 @@ describe("antigravity-agy provider", () => {
       } finally {
         antigravityAgyAdapter.forwardRequest = originalForward;
         antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
+      }
+    });
+
+    it("handles thrown deferred AgyRpcError 429 from non-streaming onSuccess as 429 exhaustion instead of markError/502", async () => {
+      const originalForward = antigravityAgyAdapter.forwardRequest;
+      const originalEnsureToken = antigravityAgyAdapter.ensureValidToken;
+      let rejectRpc!: (err: unknown) => void;
+      const rpcPromise = new Promise<never>((_resolve, reject) => {
+        rejectRpc = reject;
+      });
+      const deferred = forwardUnaryWithPreheaderGrace({
+        rpcPromise,
+        endpoint: "https://127.0.0.1:46001",
+        model: "gemini-4-hydrogen-medium",
+        graceMs: 5,
+      });
+
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+      antigravityAgyAdapter.forwardRequest = async () => {
+        const { result } = await deferred;
+        return result;
+      };
+
+      const exhaustedCalls: Array<{ model: string; cooldownMs: number; reason: string }> = [];
+      let markErrorCalls = 0;
+      const account = {
+        config: { email: "unary-429@example.com", type: "pro", tier: "pro" },
+        accessToken: "test-token",
+        tokenExpires: Date.now() + 60_000,
+        quota: [],
+        cooldownsByModel: {},
+        lastQuotaPoll: 0,
+        lastUsed: 0,
+        lastError: null,
+        consecutiveErrors: 0,
+        disabled: false,
+        flagged: false,
+        inFlightRequests: 0,
+        inFlightByModel: {},
+        healthScore: 1,
+        tokenBucket: { tokens: 50, lastRefillAt: Date.now() },
+      } as unknown as AccountRuntime;
+
+      const fakeRotator = {
+        getConfig: () => ({
+          routingPolicy: "sticky-quota",
+          maxRetries: 1,
+          accounts: [account.config],
+        }),
+        getAccountCount: () => 1,
+        getOllamaModels: () => [],
+        getCodexModels: () => [],
+        getAgyModels: () => ["gemini-4-hydrogen-medium"],
+        resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+        getActiveAccount: async () => account,
+        finishRequest: () => {},
+        recordRequest: () => false,
+        markExhausted: (_acc: AccountRuntime, model: string, cooldownMs: number, reason: string) => {
+          exhaustedCalls.push({ model, cooldownMs, reason });
+        },
+        recordProvider429: () => {},
+        rotateToNext: async () => null,
+        getRetryAfterMs: () => 60_000,
+        getConversationLink: () => null,
+        linkConversation: () => {},
+        recordProxyEvent: () => {},
+        getSafetyJitterMs: () => 0,
+        getGlobalDelayMs: () => 0,
+        recordUpstreamAttempt: () => {},
+        markError: () => {
+          markErrorCalls += 1;
+        },
+      } as unknown as AccountRotator;
+
+      try {
+        const outcome = await withRotation(
+          fakeRotator,
+          "gemini-4-hydrogen-medium",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-medium",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => {
+            setTimeout(() => {
+              rejectRpc(
+                new AgyRpcError(
+                  "resource_exhausted",
+                  "transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 3h25m57s.",
+                ),
+              );
+            }, 15);
+            return await res.text();
+          },
+        );
+        assert.equal(outcome.ok, false);
+        assert.equal(outcome.status, 429);
+        assert.equal(outcome.retryAfterMs, 60_000);
+        assert.equal(markErrorCalls, 0);
+        assert.equal(exhaustedCalls.length, 1);
+        assert.ok(exhaustedCalls[0]!.cooldownMs >= (3 * 3600 + 25 * 60) * 1000);
+      } finally {
+        antigravityAgyAdapter.forwardRequest = originalForward;
+        antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
+      }
+    });
+
+    it("defaults getAgyInferenceTimeoutMs to 600000ms and honors TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS", () => {
+      const prev = process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
+      try {
+        delete process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
+        assert.equal(getAgyInferenceTimeoutMs(), 600_000);
+        process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS = "300000";
+        assert.equal(getAgyInferenceTimeoutMs(), 300_000);
+        process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS = "invalid";
+        assert.equal(getAgyInferenceTimeoutMs(), 600_000);
+      } finally {
+        if (prev === undefined) delete process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
+        else process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS = prev;
       }
     });
   });

@@ -2888,4 +2888,26 @@ describe("v2 routing and status", () => {
       rotator.stopQuotaPolling();
     }
   });
+
+  it("resets consecutiveErrors and lastError when markExhausted records quota cooldown", () => {
+    const config = makeConfig();
+    config.accounts = [
+      { email: "exhaust@example.com", refreshToken: "rt1", projectId: "p1", tier: "pro" },
+    ];
+    const rotator = new AccountRotator(config);
+    try {
+      const runtime = (rotator as unknown as { accounts: Parameters<typeof rotator.markError>[0][] }).accounts[0]!;
+      rotator.markError(runtime, "transient 500");
+      rotator.markError(runtime, "transient 500");
+      assert.equal(runtime.consecutiveErrors, 2);
+      assert.equal(rotator.getStatus().accounts[0]?.status, "error");
+
+      rotator.markExhausted(runtime, "claude", 60_000, "RESOURCE_EXHAUSTED");
+      assert.equal(runtime.consecutiveErrors, 0);
+      assert.equal(runtime.lastError, null);
+      assert.notEqual(rotator.getStatus().accounts[0]?.status, "error");
+    } finally {
+      rotator.stopQuotaPolling();
+    }
+  });
 });

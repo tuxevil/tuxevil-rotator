@@ -4415,6 +4415,8 @@ export class AccountRotator {
     }
     account.cooldownsByModel[modelKey] = now + cooldownMs;
     account.quotaExhaustedAt = now;
+    account.consecutiveErrors = 0;
+    if (!account.flagged) account.lastError = null;
     const exhaustedProviderId = options?.providerId ?? getProviderIdForPoolKey(modelKey);
     this.recordProviderAccountActivity(account, exhaustedProviderId, now);
 

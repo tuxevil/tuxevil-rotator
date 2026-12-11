@@ -227,6 +227,19 @@ export function encodeConnectEnvelope(payload: unknown): Buffer {
   return frame;
 }
 
+const DEFAULT_AGY_INFERENCE_TIMEOUT_MS = 600_000;
+
+export function getAgyInferenceTimeoutMs(): number {
+  const raw = process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 1_000) {
+      return Math.floor(parsed);
+    }
+  }
+  return DEFAULT_AGY_INFERENCE_TIMEOUT_MS;
+}
+
 export async function* callServerStreamRpc<TReq, TFrame>(
   handle: LsConnectionHandle,
   method: string,
@@ -238,7 +251,7 @@ export async function* callServerStreamRpc<TReq, TFrame>(
 ): AsyncGenerator<TFrame, void, void> {
   const { url, isHttps } = validateRpcUrl(handle.baseUrl, method);
   const envelope = encodeConnectEnvelope(body);
-  const timeoutMs = options?.timeoutMs ?? 180_000;
+  const timeoutMs = options?.timeoutMs ?? getAgyInferenceTimeoutMs();
 
   const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
     if (options?.signal?.aborted) {
@@ -611,7 +624,7 @@ export function getModelResponse(
 ): Promise<LsGetModelResponseResponse> {
   return callUnaryRpc(handle, "GetModelResponse", request, {
     signal,
-    timeoutMs: 180_000,
+    timeoutMs: getAgyInferenceTimeoutMs(),
   });
 }
 
@@ -622,6 +635,6 @@ export function streamModelResponse(
 ): AsyncGenerator<LsStreamModelResponseFrame, void, void> {
   return callServerStreamRpc(handle, "StreamModelResponse", request, {
     signal,
-    timeoutMs: 180_000,
+    timeoutMs: getAgyInferenceTimeoutMs(),
   });
 }
