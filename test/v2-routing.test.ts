@@ -2048,9 +2048,9 @@ describe("v2 routing and status", () => {
     const retryAfter = rotator.getRetryAfterMs(model, "antigravity-agy");
     assert.ok(retryAfter > 50_000 && retryAfter <= 60_000, `expected ~60s retryAfter, got ${retryAfter}`);
 
-    // Once 61 seconds have elapsed since account 0's last activity, switching to account 1 succeeds.
-    rotator.lastProviderActivity.set("antigravity-agy", {
-      accountId: rotator.lastProviderActivity.get("antigravity-agy").accountId,
+    // Once 61 seconds have elapsed since account 0's last activity on agy:gemini, switching to account 1 succeeds.
+    rotator.lastProviderActivity.set(model, {
+      accountId: rotator.lastProviderActivity.get(model).accountId,
       email: "first@agy.test",
       at: Date.now() - 61_000,
     });
@@ -2060,6 +2060,60 @@ describe("v2 routing and status", () => {
 
     clearTimeout(rotator.stateSaveTimer);
     rotator.stateSaveTimer = null;
+  });
+
+  it("scopes accountSwitchCooldownMs independently between agy:gemini and agy:claude pools", async () => {
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.accountSwitchCooldownMs = 60_000;
+    config.accounts = [
+      { email: "gem-only@agy.test", refreshToken: "r0", projectId: "p0", tier: "pro", provider: "antigravity-agy", credentials: [{ provider: "antigravity-agy", refreshToken: "r0" }] },
+      { email: "claude-only@agy.test", refreshToken: "r1", projectId: "p1", tier: "pro", provider: "antigravity-agy", credentials: [{ provider: "antigravity-agy", refreshToken: "r1" }] },
+      { email: "backup@agy.test", refreshToken: "r2", projectId: "p2", tier: "pro", provider: "antigravity-agy", credentials: [{ provider: "antigravity-agy", refreshToken: "r2" }] },
+    ];
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    rotator.ensureValidToken = async () => {};
+    rotator.ensureValidTokenForModel = async () => {};
+    const now = Date.now();
+    const isoInHours = (h: number) => new Date(now + h * 3600_000).toISOString();
+    rotator.accounts[0].quota = [
+      { modelKey: "agy:gemini", displayName: "AGY Gemini", providerId: "antigravity-agy", percentRemaining: 70, resetTime: isoInHours(6), timerType: "7d", windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 70, resetTime: isoInHours(6), durationMs: 7 * 24 * 3600_000, active: true }] },
+      { modelKey: "agy:claude", displayName: "AGY Claude", providerId: "antigravity-agy", percentRemaining: 0, resetTime: isoInHours(24), timerType: "7d" },
+    ];
+    rotator.accounts[1].quota = [
+      { modelKey: "agy:gemini", displayName: "AGY Gemini", providerId: "antigravity-agy", percentRemaining: 0, resetTime: isoInHours(24), timerType: "7d" },
+      { modelKey: "agy:claude", displayName: "AGY Claude", providerId: "antigravity-agy", percentRemaining: 40, resetTime: isoInHours(2), timerType: "7d", windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 40, resetTime: isoInHours(2), durationMs: 7 * 24 * 3600_000, active: true }] },
+    ];
+    rotator.accounts[2].quota = [
+      { modelKey: "agy:gemini", displayName: "AGY Gemini", providerId: "antigravity-agy", percentRemaining: 90, resetTime: isoInHours(48), timerType: "7d", windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 90, resetTime: isoInHours(48), durationMs: 7 * 24 * 3600_000, active: true }] },
+      { modelKey: "agy:claude", displayName: "AGY Claude", providerId: "antigravity-agy", percentRemaining: 90, resetTime: isoInHours(48), timerType: "7d", windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 90, resetTime: isoInHours(48), durationMs: 7 * 24 * 3600_000, active: true }] },
+    ];
+
+    try {
+      // Serving agy:gemini on gem-only@agy.test must NOT block agy:claude on claude-only@agy.test.
+      const gem = await rotator.getActiveAccount("agy:gemini", undefined, "antigravity-agy");
+      assert.equal(gem?.config.email, "gem-only@agy.test");
+      rotator.finishRequest(gem, "agy:gemini", "antigravity-agy");
+
+      const cla = await rotator.getActiveAccount("agy:claude", undefined, "antigravity-agy");
+      assert.equal(cla?.config.email, "claude-only@agy.test");
+      rotator.finishRequest(cla, "agy:claude", "antigravity-agy");
+
+      // Switching within agy:gemini still enforces the 60s switch cooldown.
+      rotator.markExhausted(rotator.accounts[0], "agy:gemini", 3 * 3600_000, "Quota reached", {
+        providerId: "antigravity-agy",
+        zeroQuotaDisplay: true,
+      });
+      const blockedGemSwitch = await rotator.rotateToNext("agy:gemini", rotator.accounts[0], "antigravity-agy");
+      assert.equal(blockedGemSwitch, null);
+      assert.equal(rotator.hasPendingSwitchCooldown("agy:gemini", "antigravity-agy"), true);
+      assert.equal(rotator.hasPendingSwitchCooldown("agy:claude", "antigravity-agy"), false);
+    } finally {
+      clearTimeout(rotator.stateSaveTimer);
+      rotator.stateSaveTimer = null;
+      rotator.clearRequestWaiterWake?.();
+    }
   });
 
   it("adds jitter and idle backoff to quota polling schedule", () => {

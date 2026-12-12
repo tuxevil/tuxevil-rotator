@@ -21,9 +21,10 @@ delete process.env.PI_ROTATOR_DATABASE_URL;
 
 const { AccountRotator } = await import("../src/rotator.js");
 const { initDb, closeDb } = await import("../src/db-store.js");
-const { AGY_QUOTA_POOL_CLAUDE, AGY_QUOTA_POOL_GEMINI } = await import(
+const { AGY_QUOTA_POOL_CLAUDE, AGY_QUOTA_POOL_GEMINI, agyModelCatalog } = await import(
 	"../src/providers/antigravity-agy/catalog.js"
 );
+const { getAccountIdentity } = await import("../src/account-identity.js");
 const { ANTIGRAVITY_AGY_PROVIDER_ID } = await import(
 	"../src/providers/antigravity-agy/identity.js"
 );
@@ -134,6 +135,7 @@ describe("sticky-quota prefers Free accounts when the pin moves", () => {
 
 		const rotator = new AccountRotator(config) as any;
 		rotator.stopQuotaPolling();
+		rotator.modelState.clear();
 		rotator.ensureValidToken = async () => {};
 		rotator.ensureValidTokenForModel = async () => {};
 		try {
@@ -267,6 +269,300 @@ describe("sticky-quota prefers Free accounts when the pin moves", () => {
 		} finally {
 			clearTimeout(rotator.stateSaveTimer);
 			rotator.stateSaveTimer = null;
+		}
+	});
+
+	it("probes unverified AGY candidates with sooner weekly resets before falling back to confirmed slower accounts", async () => {
+		agyModelCatalog.clearForTest();
+		const config = {
+			proxyPort: 51200,
+			bindHost: "127.0.0.1",
+			routingPolicy: "sticky-quota",
+			requestsPerRotation: 0,
+			rotateOnQuotaDrop: 0,
+			quotaPollIntervalMs: 900000,
+			accounts: [
+				"david@example.com",
+				"damier@example.com",
+				"tome@example.com",
+				"jeisson@example.com",
+			].map((email, i) => ({
+				email,
+				refreshToken: `rt${i}`,
+				projectId: `p${i}`,
+				tier: "pro",
+				provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+				credentials: [
+					{
+						provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+						providerAccountId: `sub-${i}`,
+						refreshToken: `rt${i}`,
+					},
+				],
+			})),
+		} as unknown as Config;
+
+		const rotator = new AccountRotator(config) as any;
+		rotator.stopQuotaPolling();
+		rotator.modelState.clear();
+		rotator.ensureValidToken = async () => {};
+		rotator.ensureValidTokenForModel = async () => {};
+		rotator.scheduleServeQuotaRefresh = () => {};
+		const now = Date.now();
+		const isoInHours = (h: number) => new Date(now + h * 3600_000).toISOString();
+		const makeGeminiQuota = (pct: number, hours: number) => [
+			{
+				modelKey: AGY_QUOTA_POOL_GEMINI,
+				displayName: "AGY Gemini",
+				providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+				percentRemaining: pct,
+				resetTime: isoInHours(hours),
+				timerType: "7d",
+				windows: [
+					{
+						id: "gemini-weekly",
+						window: "weekly",
+						label: "Weekly",
+						percentRemaining: pct,
+						resetTime: isoInHours(hours),
+						durationMs: 7 * 24 * 3600_000,
+						active: true,
+					},
+				],
+			},
+		];
+
+		const makeModelEntry = (id: string) => ({
+			id,
+			modelEnum: id,
+			displayName: id,
+			contextWindow: 1_000_000,
+			quotaPool: AGY_QUOTA_POOL_GEMINI,
+		});
+
+		try {
+			// Register global model so resolveRequestPoolKey routes gemini-4-neon-xhigh to agy:gemini.
+			agyModelCatalog.updateModels([makeModelEntry("gemini-4-neon-xhigh")]);
+			rotator.setAgyModels(["gemini-4-neon-xhigh"]);
+
+			// jeisson (12h): confirmed FALSE (excluded).
+			// david (34h): unprobed (null).
+			// damier (35h): unprobed (null).
+			// tome (96h): confirmed TRUE.
+			rotator.accounts[0].quota = makeGeminiQuota(99, 34);
+			rotator.accounts[1].quota = makeGeminiQuota(100, 35);
+			rotator.accounts[2].quota = makeGeminiQuota(69, 96);
+			rotator.accounts[3].quota = makeGeminiQuota(27, 12);
+
+			agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[2]), [
+				makeModelEntry("gemini-4-neon-xhigh"),
+			]);
+			agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[3]), [
+				makeModelEntry("gemini-4-hydrogen-high"),
+			]);
+
+			const probedEmails: string[] = [];
+			rotator.quotaPollingStopped = false;
+			rotator.pollAccountQuota = async (acc: any) => {
+				probedEmails.push(acc.config.email);
+				if (acc.config.email === "david@example.com") {
+					// Suppose david lacks neon-xhigh -> must NOT be activated; rotator should probe damier next.
+					agyModelCatalog.setAccountModels(getAccountIdentity(acc), [
+						makeModelEntry("gemini-4-hydrogen-high"),
+					]);
+				} else if (acc.config.email === "damier@example.com") {
+					agyModelCatalog.setAccountModels(getAccountIdentity(acc), [
+						makeModelEntry("gemini-4-neon-xhigh"),
+					]);
+				}
+				return true;
+			};
+
+			const picked = await rotator.getActiveAccount(
+				"gemini-4-neon-xhigh",
+				undefined,
+				ANTIGRAVITY_AGY_PROVIDER_ID,
+			);
+			assert.equal(picked?.config.email, "damier@example.com");
+			assert.deepEqual(probedEmails, ["david@example.com", "damier@example.com"]);
+			rotator.finishRequest(picked, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+			// Now verify early-stop: when earliest unprobed confirms TRUE, later unprobed candidates are NOT probed.
+			agyModelCatalog.clearForTest();
+			agyModelCatalog.updateModels([makeModelEntry("gemini-4-neon-xhigh")]);
+			agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[2]), [
+				makeModelEntry("gemini-4-neon-xhigh"),
+			]);
+			agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[3]), [
+				makeModelEntry("gemini-4-hydrogen-high"),
+			]);
+			rotator.modelState.clear();
+			rotator.agyOwnershipProbeAttemptedAt = new WeakMap();
+			probedEmails.splice(0);
+			rotator.pollAccountQuota = async (acc: any) => {
+				probedEmails.push(acc.config.email);
+				agyModelCatalog.setAccountModels(getAccountIdentity(acc), [
+					makeModelEntry("gemini-4-neon-xhigh"),
+				]);
+				return true;
+			};
+
+			const pickedEarly = await rotator.getActiveAccount(
+				"gemini-4-neon-xhigh",
+				undefined,
+				ANTIGRAVITY_AGY_PROVIDER_ID,
+			);
+			assert.equal(pickedEarly?.config.email, "david@example.com");
+			assert.deepEqual(probedEmails, ["david@example.com"]);
+			rotator.finishRequest(pickedEarly, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+			// Zero probes when the already-confirmed account already has the soonest weekly reset.
+			probedEmails.splice(0);
+			rotator.modelState.clear();
+			const pickedNoProbe = await rotator.getActiveAccount(
+				"gemini-4-neon-xhigh",
+				undefined,
+				ANTIGRAVITY_AGY_PROVIDER_ID,
+			);
+			assert.equal(pickedNoProbe?.config.email, "david@example.com");
+			assert.equal(probedEmails.length, 0);
+			rotator.finishRequest(pickedNoProbe, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+			// Transient probe failure falls back to confirmed account without hammering unprobed accounts.
+			agyModelCatalog.clearForTest();
+			agyModelCatalog.updateModels([makeModelEntry("gemini-4-neon-xhigh")]);
+			agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[2]), [
+				makeModelEntry("gemini-4-neon-xhigh"),
+			]);
+			agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[3]), [
+				makeModelEntry("gemini-4-hydrogen-high"),
+			]);
+			rotator.modelState.clear();
+			rotator.agyOwnershipProbeAttemptedAt = new WeakMap();
+			probedEmails.splice(0);
+			rotator.pollAccountQuota = async (acc: any) => {
+				probedEmails.push(acc.config.email);
+				throw new Error("transient ls error");
+			};
+			const pickedFallback = await rotator.getActiveAccount(
+				"gemini-4-neon-xhigh",
+				undefined,
+				ANTIGRAVITY_AGY_PROVIDER_ID,
+			);
+			assert.equal(pickedFallback?.config.email, "tome@example.com");
+			assert.deepEqual(probedEmails, ["david@example.com", "damier@example.com"]);
+			rotator.finishRequest(pickedFallback, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+		} finally {
+			rotator.quotaPollingStopped = true;
+			agyModelCatalog.clearForTest();
+			clearTimeout(rotator.stateSaveTimer);
+			rotator.stateSaveTimer = null;
+			rotator.clearRequestWaiterWake?.();
+		}
+	});
+
+	it("yields a pinned untouched fresh AGY pool account to a running weekly-reset account while keeping timed accounts sticky", async () => {
+		agyModelCatalog.clearForTest();
+		const config = {
+			proxyPort: 51200,
+			bindHost: "127.0.0.1",
+			routingPolicy: "sticky-quota",
+			requestsPerRotation: 0,
+			rotateOnQuotaDrop: 0,
+			quotaPollIntervalMs: 900000,
+			accounts: ["laura@example.com", "sophia@example.com"].map((email, i) => ({
+				email,
+				refreshToken: `rt${i}`,
+				projectId: `p${i}`,
+				tier: "pro",
+				provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+				credentials: [
+					{
+						provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+						providerAccountId: `sub-${i}`,
+						refreshToken: `rt${i}`,
+					},
+				],
+			})),
+		} as unknown as Config;
+
+		const rotator = new AccountRotator(config) as any;
+		rotator.stopQuotaPolling();
+		rotator.modelState.clear();
+		rotator.ensureValidToken = async () => {};
+		rotator.ensureValidTokenForModel = async () => {};
+		const now = Date.now();
+		const isoInHours = (h: number) => new Date(now + h * 3600_000).toISOString();
+
+		try {
+			// laura is pinned on agy:claude with an untouched fresh 100% bucket; sophia has 38% resetting in 2h.
+			rotator.accounts[0].quota = [
+				{
+					modelKey: AGY_QUOTA_POOL_CLAUDE,
+					displayName: "AGY Claude",
+					providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+					percentRemaining: 100,
+					resetTime: null,
+					timerType: "fresh",
+					windows: [
+						{ id: "3p-weekly", window: "weekly", label: "Weekly", percentRemaining: 100, resetTime: null, durationMs: 7 * 24 * 3600_000, active: false },
+					],
+				},
+			];
+			rotator.accounts[1].quota = [
+				{
+					modelKey: AGY_QUOTA_POOL_CLAUDE,
+					displayName: "AGY Claude",
+					providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+					percentRemaining: 38,
+					resetTime: isoInHours(2),
+					timerType: "7d",
+					windows: [
+						{ id: "3p-weekly", window: "weekly", label: "Weekly", percentRemaining: 38, resetTime: isoInHours(2), durationMs: 7 * 24 * 3600_000, active: true },
+					],
+				},
+			];
+			rotator.modelState.set(AGY_QUOTA_POOL_CLAUDE, {
+				activeAccountIndex: 0,
+				stickyAccountIndex: 0,
+				quotaAtRotationStart: 100,
+				requestsOnActiveAccount: 0,
+			});
+
+			const first = await rotator.getActiveAccount(
+				AGY_QUOTA_POOL_CLAUDE,
+				undefined,
+				ANTIGRAVITY_AGY_PROVIDER_ID,
+			);
+			assert.equal(first?.config.email, "sophia@example.com");
+			rotator.finishRequest(first, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+			// Once an account has a running weekly timer, sticky-quota stays on it even if another account has a sooner reset.
+			rotator.accounts[0].quota = [
+				{
+					modelKey: AGY_QUOTA_POOL_CLAUDE,
+					displayName: "AGY Claude",
+					providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+					percentRemaining: 80,
+					resetTime: isoInHours(1),
+					timerType: "7d",
+					windows: [
+						{ id: "3p-weekly", window: "weekly", label: "Weekly", percentRemaining: 80, resetTime: isoInHours(1), durationMs: 7 * 24 * 3600_000, active: true },
+					],
+				},
+			];
+			const stayed = await rotator.getActiveAccount(
+				AGY_QUOTA_POOL_CLAUDE,
+				undefined,
+				ANTIGRAVITY_AGY_PROVIDER_ID,
+			);
+			assert.equal(stayed?.config.email, "sophia@example.com");
+			rotator.finishRequest(stayed, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+		} finally {
+			agyModelCatalog.clearForTest();
+			clearTimeout(rotator.stateSaveTimer);
+			rotator.stateSaveTimer = null;
+			rotator.clearRequestWaiterWake?.();
 		}
 	});
 });
