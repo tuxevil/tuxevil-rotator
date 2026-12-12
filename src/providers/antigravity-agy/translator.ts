@@ -4,6 +4,7 @@
 
 import { logger } from "../../logger.js";
 import type { RequestBody } from "../../proxy.js";
+import { toWellFormedString } from "./ls-client.js";
 import type {
   LsGetModelResponseMedia,
   LsGetModelResponseMessage,
@@ -397,7 +398,9 @@ function coalesceAdjacentMessages(
 function truncateSummaryText(text: string, maxChars: number): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return trimmed;
-  return `${trimmed.slice(0, maxChars)}...`;
+  // Avoid splitting a surrogate pair: a lone surrogate serializes as \udXXX and
+  // the language_server proto JSON parser rejects it with HTTP 400.
+  return `${toWellFormedString(trimmed.slice(0, maxChars))}...`;
 }
 
 function formatFoldedMessage(msg: LsGetModelResponseMessage): string {

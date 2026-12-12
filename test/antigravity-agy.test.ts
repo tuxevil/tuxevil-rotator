@@ -433,6 +433,13 @@ describe("antigravity-agy provider", () => {
   });
 
   describe("language_server args & Connect-RPC client", () => {
+    it("replaces lone surrogates so the LS proto JSON parser never sees \\udXXX escapes", () => {
+      const frame = encodeConnectEnvelope({ text: `abc\ud83d...` });
+      const json = frame.subarray(5).toString("utf8");
+      assert.ok(!/\\ud[89a-f]/i.test(json), json);
+      assert.equal(JSON.parse(json).text, "abc\ufffd...");
+    });
+
     it("builds Antigravity.app-identical baseLsArgs and parses PORT_PATTERN", () => {
       const args = buildBaseLsArgs({
         ideVersion: "2.39.0",

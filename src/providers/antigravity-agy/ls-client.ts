@@ -153,7 +153,7 @@ export async function callUnaryRpc<TReq, TRes>(
   },
 ): Promise<TRes> {
   const { url, isHttps } = validateRpcUrl(handle.baseUrl, method);
-  const payload = JSON.stringify(body ?? {});
+  const payload = stringifyWellFormed(body ?? {});
   const timeoutMs = options?.timeoutMs ?? 60_000;
 
   return new Promise<TRes>((resolve, reject) => {
@@ -236,8 +236,19 @@ export async function callUnaryRpc<TReq, TRes>(
   });
 }
 
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+export function toWellFormedString(value: string): string {
+  return value.replace(LONE_SURROGATE, "\ufffd");
+}
+
+/** JSON.stringify that replaces lone surrogates (which the LS proto parser rejects) with U+FFFD. */
+export function stringifyWellFormed(value: unknown): string {
+  return JSON.stringify(value, (_key, v) => (typeof v === "string" ? toWellFormedString(v) : v));
+}
+
 export function encodeConnectEnvelope(payload: unknown): Buffer {
-  const bodyBytes = Buffer.from(JSON.stringify(payload ?? {}), "utf8");
+  const bodyBytes = Buffer.from(stringifyWellFormed(payload ?? {}), "utf8");
   const frame = Buffer.allocUnsafe(5 + bodyBytes.length);
   frame.writeUInt8(0x00, 0);
   frame.writeUInt32BE(bodyBytes.length, 1);
