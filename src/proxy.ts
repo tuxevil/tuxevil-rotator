@@ -818,6 +818,13 @@ async function invalidateProviderAfterForbidden(
   return { kind: "retry" };
 }
 
+function isAgyModelNotFoundError(providerId: string, errorText: string): boolean {
+  return (
+    providerId === ANTIGRAVITY_AGY_PROVIDER_ID &&
+    /(?:unknown model key\b.*model not found|\bmodel not found\b)/i.test(errorText)
+  );
+}
+
 async function handleUpstreamAccountAction(
   options: UpstreamActionHandlerOptions,
 ): Promise<UpstreamActionDecision> {
@@ -1079,6 +1086,24 @@ async function handleUpstreamAccountAction(
   );
   recordFailureAttempt?.(action.httpStatus);
   logRequestEnd(action.httpStatus, `endpoint=${action.endpoint}`);
+  const agyModelNotFound = isAgyModelNotFoundError(provider.id, action.errorText);
+  if (agyModelNotFound) {
+    rotator.markAccountModelUnavailable?.(account, provider.id, model);
+    if (!options.canRetry) {
+      return buildFailureDecision(options, action.httpStatus, action.errorText);
+    }
+    const nextAccount = await rotateAndRelease();
+    if (nextAccount) {
+      return { kind: "retry" };
+    }
+    if (rotator.hasPendingSwitchCooldown?.(model, provider.id)) {
+      return { kind: "retry" };
+    }
+    return buildNoReplacementDecision(
+      options,
+      `no account with model '${model}' remained after ${label} returned model not found`,
+    );
+  }
   // MODEL_CAPACITY_EXHAUSTED is model-wide, not an account fault: marking the
   // error would disable healthy accounts after 5 consecutive capacity spikes.
   const modelCapacityExhausted = isModelCapacityExhaustedError(action.errorText);
@@ -1722,6 +1747,7 @@ export async function withRotation<T>(
     ? model
     : body.catalogModel ?? model;
   const autoScope = providerId && (body.displayModel?.toLowerCase() === "auto" ||
+    (providerId === ANTIGRAVITY_AGY_PROVIDER_ID && !policyModel.trim().toLowerCase().startsWith("agy:")) ||
     (providerId === DEFAULT_PROVIDER && requiresAntigravityAccessPolicy(policyModel)))
     ? { providerId, modelId: policyModel }
     : undefined;

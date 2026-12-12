@@ -3,6 +3,7 @@
 // `GetAvailableModels`, `RetrieveUserQuotaSummary`), with an optional fallback
 // parser for `agy usage --json` (exact port of cc-switch's subscription_agy.rs).
 
+import { getAccountIdentity } from "../../account-identity.js";
 import { observeQuota } from "../../quota-observation.js";
 import type { AccountRuntime, AntigravitySanction, ModelQuota, QuotaWindow } from "../../types.js";
 import type { QuotaFetchContext } from "../adapter.js";
@@ -352,10 +353,12 @@ export async function fetchAgyQuota(
   ctx: QuotaFetchContext,
 ): Promise<void> {
   const lsManager = getAgyLanguageServerManager();
+  const accountId = getAccountIdentity(account);
   const quotaOnly =
     ctx.refreshMode === "quota-only" &&
     account.lastQuotaPoll > 0 &&
-    agyModelCatalog.getModelIds().length > 0;
+    agyModelCatalog.getModelIds().length > 0 &&
+    agyModelCatalog.hasAccountOwnership(accountId);
   const forceRefresh = ctx.forceRefresh === true;
   try {
     await lsManager.withHandle(account, async (handle) => {
@@ -447,6 +450,7 @@ export async function fetchAgyQuota(
         const entries = extractModelsFromGetAvailableModelsResponse(modelsRes);
         if (entries.length > 0) {
           agyModelCatalog.updateModels(entries);
+          agyModelCatalog.setAccountModels(accountId, entries);
         }
       }
 

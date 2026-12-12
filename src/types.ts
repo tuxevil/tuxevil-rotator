@@ -769,6 +769,8 @@ export interface PersistedState {
   dynamicModelOwnership?: PersistedDynamicModelOwnership;
   /** Discovered Antigravity AGY catalog entries preserved for instant warm-start listing. */
   agyModelCatalog?: import("./providers/antigravity-agy/catalog.js").AgyModelEntry[];
+  /** Per-account normalized AGY model ownership preserved for instant warm-start routing. */
+  agyModelOwnership?: Record<string, string[]>;
   // Per-model active account index
   modelAccounts: Record<string, number>;
   // Per-model request count on the active account

@@ -934,19 +934,25 @@ export class AccountRotator {
           credentialGenerationFingerprint: getCredentialGenerationFingerprint(account, DEFAULT_PROVIDER),
         })),
       );
-      if (
-        Array.isArray(state.agyModelCatalog) &&
-        state.agyModelCatalog.length > 0 &&
-        this.accounts.some(
+      const agyAccountIds = this.accounts
+        .filter(
           (account) =>
             !account.disabled &&
             !account.flagged &&
             !account.invalidProviders?.[ANTIGRAVITY_AGY_PROVIDER_ID] &&
             hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID),
         )
+        .map((account) => getAccountIdentity(account));
+      if (
+        Array.isArray(state.agyModelCatalog) &&
+        state.agyModelCatalog.length > 0 &&
+        agyAccountIds.length > 0
       ) {
         agyModelCatalog.updateModels(state.agyModelCatalog);
+        agyModelCatalog.restorePersistedAccountOwnership(state.agyModelOwnership, agyAccountIds);
         this.setAgyModels(agyModelCatalog.getModelIds());
+      } else if (state.agyModelOwnership && agyAccountIds.length > 0) {
+        agyModelCatalog.restorePersistedAccountOwnership(state.agyModelOwnership, agyAccountIds);
       }
       // Load per-model account assignments
       if (state.modelAccounts) {
@@ -1232,6 +1238,20 @@ export class AccountRotator {
             }),
           }
         : {}),
+      ...(() => {
+        const agyOwnership = agyModelCatalog.getPersistedAccountOwnership(
+          this.accounts
+            .filter(
+              (account) =>
+                !account.disabled &&
+                !account.flagged &&
+                !account.invalidProviders?.[ANTIGRAVITY_AGY_PROVIDER_ID] &&
+                hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID),
+            )
+            .map((account) => getAccountIdentity(account)),
+        );
+        return Object.keys(agyOwnership).length > 0 ? { agyModelOwnership: agyOwnership } : {};
+      })(),
       modelAccounts,
       modelRequestCounts,
       modelStickyAccounts,
@@ -1898,7 +1918,16 @@ export class AccountRotator {
       const windows = account.quota.filter((quota) => quota.modelKey === "session" || quota.modelKey === "weekly");
       if (windows.length > 0) return Math.min(...windows.map((quota) => quota.percentRemaining));
     }
-    if (!q) return -1;
+    if (!q) {
+      if (
+        getProviderIdForPoolKey(quotaKey) === ANTIGRAVITY_AGY_PROVIDER_ID &&
+        account.lastQuotaPoll > 0 &&
+        account.quota.some((row) => row.providerId === ANTIGRAVITY_AGY_PROVIDER_ID)
+      ) {
+        return 0;
+      }
+      return -1;
+    }
     // Legacy Ollama state used a session pool gated by a weekly pool. Keep
     // that compatibility rule only for old in-memory state; current Ollama
     // accounts expose one monthly pool and need no secondary gate.
@@ -2096,15 +2125,23 @@ export class AccountRotator {
 
     if (this.isSharedStickyPool(modelKey)) {
       const providerId = getProviderIdForPoolKey(modelKey);
-      const shared = this.accounts[this.getSharedStickyIndex(providerId)];
+      const sharedIdx = this.getSharedStickyIndex(providerId);
+      const shared = this.accounts[sharedIdx];
       if (
         shared &&
         !this.isSharedAccountSpent(shared, modelKey, now) &&
         this.isProviderEligibleForKey(shared, modelKey) &&
         (!autoScope || this.evaluateModelAccess(shared.config, autoScope.providerId, autoScope.modelId).eligible)
       ) {
-        // Never spill onto a second account while the shared one only waits briefly.
-        return this.isAvailableForModel(shared, modelKey, now, autoScope) ? shared : null;
+        if (!this.isAvailableForModel(shared, modelKey, now, autoScope)) {
+          // Never spill onto a second account while the shared one only waits briefly.
+          return null;
+        }
+        if (sharedIdx !== excludeIdx) {
+          return shared;
+        }
+        // Caller explicitly excluded this available shared account (e.g. upstream 500):
+        // fall through so we rotate to a different account instead of self-rotating.
       }
     } else if (policy === "sticky-quota") {
       const state = this.modelState.get(modelKey);
@@ -4009,12 +4046,29 @@ export class AccountRotator {
   }
 
   private evaluateModelAccess(account: AccountConfig, providerId: string, model: string) {
+    if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      const accountId = getAccountIdentity(account);
+      if (agyModelCatalog.accountHasModel(accountId, model) === false) {
+        return {
+          eligible: false,
+          plan: "unknown",
+          planSource: "unknown" as const,
+          reason: `model '${model}' is not available on this Antigravity AGY account`,
+        };
+      }
+    }
     return evaluateAutoModelAccess(account, providerId, model, undefined, undefined, this.config.quotaPollIntervalMs);
   }
 
   private getExplicitAccessScope(model?: string, providerId?: string): AutoAccountScope | undefined {
     if (!model) return undefined;
     const provider = providerId ?? getProviderIdForPoolKey(this.resolveRequestPoolKey(model, providerId));
+    if (provider === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      const trimmed = model.trim();
+      return trimmed && !trimmed.toLowerCase().startsWith("agy:")
+        ? { providerId: provider, modelId: trimmed }
+        : undefined;
+    }
     return provider === "openai-codex" || (provider === DEFAULT_PROVIDER && requiresAntigravityAccessPolicy(model))
       ? { providerId: provider, modelId: model } : undefined;
   }
@@ -4847,6 +4901,31 @@ export class AccountRotator {
     const last = this.lastProviderActivity.get(providerId);
     if (!last || last.accountId === getAccountIdentity(candidate)) return 0;
     return Math.max(0, last.at + cooldownMs - now);
+  }
+
+  markAccountModelUnavailable(
+    account: AccountRuntime,
+    providerId: string,
+    model: string,
+  ): void {
+    if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      agyModelCatalog.markAccountModelMissing(getAccountIdentity(account), model);
+    }
+    this.log(
+      `[${account.config.label || account.config.email}] Model '${model}' not available on this ${providerId} account; excluding from routing for this model`,
+      "warn",
+    );
+    this.scheduleStateSave();
+    this.requestWaiterDrain();
+  }
+
+  hasPendingSwitchCooldown(model?: string, providerId?: string, now = Date.now()): boolean {
+    const targetProviderId =
+      providerId ??
+      (model ? getProviderIdForPoolKey(this.resolveRequestPoolKey(model, providerId)) : DEFAULT_PROVIDER);
+    const until = this.providerSwitchCooldownUntil.get(targetProviderId) ?? 0;
+    const remaining = until - now;
+    return remaining > 0 && remaining <= AccountRotator.MAX_SWITCH_COOLDOWN_QUEUE_WAIT_MS;
   }
 
   markError(account: AccountRuntime, error: string): void {

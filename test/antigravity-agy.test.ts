@@ -100,10 +100,10 @@ import type { AccountRuntime } from "../src/types.js";
 import { validateAccountConfig } from "../src/validators.js";
 import { normalizeAccountConfig } from "../src/config-normalize.js";
 import { resolveModelRoute, type ModelCatalogSource } from "../src/model-catalog.js";
-import { AccountRotator } from "../src/rotator.js";
+import { AccountRotator, getAccountIdentity } from "../src/rotator.js";
 import { serveRefreshQuotaApi } from "../src/dashboard.js";
 import { classifyUpstreamResponse } from "../src/proxy.js";
-import { initDb, setCachedState } from "../src/db-store.js";
+import { getCachedState, initDb, setCachedState } from "../src/db-store.js";
 import type { Config } from "../src/types.js";
 
 function fakeIdToken(claims: Record<string, unknown>): string {
@@ -2986,6 +2986,341 @@ describe("antigravity-agy provider", () => {
       } finally {
         antigravityAgyAdapter.forwardRequest = originalForward;
         antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
+      }
+    });
+
+    it("tracks per-account AGY model ownership, skips accounts lacking a model, and treats missing polled AGY pools as 0%", async () => {
+      await initDb();
+      await setCachedState({ modelAccounts: {}, accounts: {} });
+      agyModelCatalog.clearForTest();
+
+      const cfg = {
+        proxyPort: 51200,
+        requestsPerRotation: 0,
+        rotateOnQuotaDrop: 0,
+        quotaPollIntervalMs: 300_000,
+        routingPolicy: "sticky-quota",
+        providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
+        accounts: [
+          {
+            email: "no-neon@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-no-neon",
+                refreshToken: "rt-1",
+              },
+            ],
+          },
+          {
+            email: "has-neon@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-has-neon",
+                refreshToken: "rt-2",
+              },
+            ],
+          },
+        ],
+      } as unknown as Config;
+
+      let rotator: any;
+      let rotator2: any;
+      try {
+        rotator = new AccountRotator(cfg);
+        rotator.stopQuotaPolling();
+        rotator.ensureValidToken = async () => {};
+        rotator.ensureValidTokenForModel = async () => {};
+
+        const [acc0, acc1] = rotator.accounts;
+        acc0.lastQuotaPoll = Date.now();
+        acc0.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 7,
+            resetTime: null,
+            timerType: "5h",
+          },
+        ];
+        acc1.lastQuotaPoll = Date.now();
+        acc1.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 99,
+            resetTime: null,
+            timerType: "7d",
+          },
+          {
+            modelKey: AGY_QUOTA_POOL_CLAUDE,
+            displayName: "AGY Claude",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 98,
+            resetTime: null,
+            timerType: "7d",
+          },
+        ];
+
+        const noNeonEntries = extractModelsFromGetAvailableModelsResponse({
+          response: {
+            models: {
+              "gemini-4-hydrogen-xhigh": { model: "MODEL_PLACEHOLDER_M500" },
+            },
+          },
+        });
+        const hasNeonEntries = extractModelsFromGetAvailableModelsResponse({
+          response: {
+            models: {
+              "gemini-4-hydrogen-xhigh": { model: "MODEL_PLACEHOLDER_M500" },
+              "gemini-4-neon-xhigh": { model: "MODEL_PLACEHOLDER_M535" },
+            },
+          },
+        });
+        agyModelCatalog.updateModels([...noNeonEntries, ...hasNeonEntries]);
+        agyModelCatalog.setAccountModels(getAccountIdentity(acc0), noNeonEntries);
+        agyModelCatalog.setAccountModels(getAccountIdentity(acc1), hasNeonEntries);
+        rotator.setAgyModels(agyModelCatalog.getModelIds());
+
+        // Pin sticky-quota initially to acc0 (7% gemini)
+        const hydrogenAcc = await rotator.getActiveAccount(
+          "gemini-4-hydrogen-xhigh",
+          undefined,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(hydrogenAcc?.config.email, "no-neon@agy.test");
+        rotator.finishRequest(hydrogenAcc, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+        // Missing agy:claude pool after polling must evaluate to 0% and route to acc1
+        const statusBefore = rotator.getStatus();
+        assert.notEqual(statusBefore.activeAccounts[AGY_QUOTA_POOL_CLAUDE], "no-neon@agy.test");
+        const claudeAcc = await rotator.getActiveAccount(
+          AGY_QUOTA_POOL_CLAUDE,
+          undefined,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(claudeAcc?.config.email, "has-neon@agy.test");
+        rotator.finishRequest(claudeAcc, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+        // Re-pin back to acc0 for neon check
+        rotator.sharedStickyIndexByProvider.set(ANTIGRAVITY_AGY_PROVIDER_ID, 0);
+        rotator.modelState.set(AGY_QUOTA_POOL_GEMINI, {
+          activeAccountIndex: 0,
+          stickyAccountIndex: 0,
+          quotaAtRotationStart: 7,
+          requestsOnActiveAccount: 0,
+        });
+
+        // Account lacking gemini-4-neon-xhigh must not be picked
+        const neonAcc = await rotator.getActiveAccount(
+          "gemini-4-neon-xhigh",
+          undefined,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(neonAcc?.config.email, "has-neon@agy.test");
+        rotator.finishRequest(neonAcc, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+        // Verify persistence preserves per-account AGY ownership across restarts
+        await rotator.saveState();
+        const saved = getCachedState();
+        assert.ok(saved?.agyModelOwnership?.[getAccountIdentity(acc0)]);
+        assert.ok(saved?.agyModelOwnership?.[getAccountIdentity(acc1)]);
+
+        agyModelCatalog.clearForTest();
+        rotator2 = new AccountRotator(cfg);
+        rotator2.stopQuotaPolling();
+        assert.equal(
+          agyModelCatalog.accountHasModel(getAccountIdentity(acc0), "gemini-4-neon-xhigh"),
+          false,
+        );
+        assert.equal(
+          agyModelCatalog.accountHasModel(getAccountIdentity(acc1), "gemini-4-neon-xhigh"),
+          true,
+        );
+      } finally {
+        rotator?.stopQuotaPolling();
+        rotator2?.stopQuotaPolling();
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+        if (rotator2?.stateSaveTimer) {
+          clearTimeout(rotator2.stateSaveTimer);
+          rotator2.stateSaveTimer = null;
+        }
+        agyModelCatalog.clearForTest();
+        await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
+
+    it("excludes AGY account on 500 model-not-found without counting markError and rotates instead of self-rotating", async () => {
+      await initDb();
+      await setCachedState({ modelAccounts: {}, accounts: {} });
+      agyModelCatalog.clearForTest();
+      agyModelCatalog.updateModels([
+        {
+          id: "gemini-4-neon-xhigh",
+          modelEnum: "MODEL_PLACEHOLDER_M535",
+          displayName: "Gemini 4 Neon XHigh",
+          quotaPool: AGY_QUOTA_POOL_GEMINI,
+          contextWindow: 1_048_576,
+        },
+      ]);
+
+      const cfg = {
+        proxyPort: 51200,
+        requestsPerRotation: 0,
+        rotateOnQuotaDrop: 0,
+        quotaPollIntervalMs: 300_000,
+        routingPolicy: "sticky-quota",
+        providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
+        accounts: [
+          {
+            email: "first@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-first-500",
+                refreshToken: "rt-1",
+              },
+            ],
+          },
+          {
+            email: "second@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-second-500",
+                refreshToken: "rt-2",
+              },
+            ],
+          },
+        ],
+      } as unknown as Config;
+
+      const origForward = antigravityAgyAdapter.forwardRequest;
+      const origEnsureToken = antigravityAgyAdapter.ensureValidToken;
+      let rotator: any;
+      const attemptedAccounts: string[] = [];
+      try {
+        rotator = new AccountRotator(cfg);
+        rotator.stopQuotaPolling();
+        rotator.ensureValidToken = async () => {};
+        rotator.ensureValidTokenForModel = async () => {};
+        for (const acc of rotator.accounts) {
+          acc.lastQuotaPoll = Date.now();
+          acc.quota = [
+            {
+              modelKey: AGY_QUOTA_POOL_GEMINI,
+              displayName: "AGY Gemini",
+              providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+              percentRemaining: 80,
+              resetTime: null,
+              timerType: "5h",
+            },
+          ];
+        }
+        rotator.setAgyModels(["gemini-4-neon-xhigh"]);
+
+        // First confirm rotateToNext does NOT self-rotate back to shared acc0
+        const firstLease = await rotator.getActiveAccount(
+          "gemini-4-neon-xhigh",
+          undefined,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(firstLease?.config.email, "first@agy.test");
+        rotator.finishRequest(firstLease, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+        const forcedNext = await rotator.rotateToNext(
+          "gemini-4-neon-xhigh",
+          rotator.accounts[0],
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(forcedNext?.config.email, "second@agy.test");
+
+        // Reset shared pin back to acc0 without per-account ownership (acc0 unknown)
+        rotator.sharedStickyIndexByProvider.set(ANTIGRAVITY_AGY_PROVIDER_ID, 0);
+        rotator.modelState.set(AGY_QUOTA_POOL_GEMINI, {
+          activeAccountIndex: 0,
+          stickyAccountIndex: 0,
+          quotaAtRotationStart: 80,
+          requestsOnActiveAccount: 0,
+        });
+
+        antigravityAgyAdapter.ensureValidToken = async () => {};
+        antigravityAgyAdapter.forwardRequest = async (acc) => {
+          attemptedAccounts.push(acc.config.email);
+          if (acc.config.email === "first@agy.test") {
+            return {
+              endpoint: "https://127.0.0.1:38939",
+              response: new Response(
+                JSON.stringify({
+                  error: {
+                    code: 500,
+                    message:
+                      "unknown model key MODEL_PLACEHOLDER_M535: model not found (error ID: abc)",
+                    status: "UNKNOWN",
+                  },
+                }),
+                { status: 500, headers: { "content-type": "application/json" } },
+              ),
+            };
+          }
+          return {
+            endpoint: "https://127.0.0.1:38940",
+            response: new Response(
+              'data: {"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}\n\n',
+              { status: 200, headers: { "content-type": "text/event-stream" } },
+            ),
+          };
+        };
+
+        const outcome = await withRotation(
+          rotator,
+          "gemini-4-neon-xhigh",
+          {},
+          {
+            project: "",
+            model: "gemini-4-neon-xhigh",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => ({ text: await res.text() }),
+        );
+        assert.equal(outcome.ok, true, JSON.stringify(outcome));
+        assert.deepEqual(attemptedAccounts, ["first@agy.test", "second@agy.test"]);
+        assert.equal(
+          rotator.accounts[0].consecutiveErrors,
+          0,
+          "model-not-found must not penalize consecutiveErrors",
+        );
+        assert.equal(
+          agyModelCatalog.accountHasModel(
+            getAccountIdentity(rotator.accounts[0]),
+            "gemini-4-neon-xhigh",
+          ),
+          false,
+        );
+      } finally {
+        antigravityAgyAdapter.forwardRequest = origForward;
+        antigravityAgyAdapter.ensureValidToken = origEnsureToken;
+        rotator?.stopQuotaPolling();
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+        agyModelCatalog.clearForTest();
+        await setCachedState({ modelAccounts: {}, accounts: {} });
       }
     });
   });

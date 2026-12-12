@@ -3,6 +3,7 @@
 // (`StreamModelResponse` for pure text/thinking streams, `GetModelResponse` when
 // tools or tool messages are present), returning Gemini-native SSE Responses.
 
+import { getAccountIdentity } from "../../account-identity.js";
 import { isRequestPayloadLimitError } from "../../rate-limit-parser.js";
 import type { ForwardedResponse, RequestBody } from "../../proxy.js";
 import type { AccountRuntime } from "../../types.js";
@@ -225,13 +226,15 @@ export async function forwardAgyRequest(
   const lsManager = getAgyLanguageServerManager();
 
   return lsManager.withStreamHandle(account, async (handle) => {
-    // Hydrate model enum mapping if not yet discovered.
-    if (!agyModelCatalog.hasModel(body.model)) {
+    const accountId = getAccountIdentity(account);
+    // Hydrate model enum mapping if not yet discovered, or if this account has no ownership list yet.
+    if (!agyModelCatalog.hasModel(body.model) || !agyModelCatalog.hasAccountOwnership(accountId)) {
       const modelsRes = await getAvailableModels(handle, false, signal).catch(() => null);
       if (modelsRes) {
         const entries = extractModelsFromGetAvailableModelsResponse(modelsRes);
         if (entries.length > 0) {
           agyModelCatalog.updateModels(entries);
+          agyModelCatalog.setAccountModels(accountId, entries);
         }
       }
     }
