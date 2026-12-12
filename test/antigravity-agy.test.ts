@@ -52,6 +52,7 @@ import {
   callUnaryRpc,
   encodeConnectEnvelope,
   getAgyInferenceTimeoutMs,
+  isAgyAuthExpiredError,
 } from "../src/providers/antigravity-agy/ls-client.js";
 import {
   AGY_MAX_MESSAGES,
@@ -3508,6 +3509,195 @@ describe("antigravity-agy provider", () => {
         }
         agyModelCatalog.clearForTest();
         await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
+
+    it("detects revoked AGY auth on proto3 omitted hasValidAuth, internal 500 not-logged-in errors, and surfaces re-auth in refreshAccountQuota", async () => {
+      // 1. mapRpcErrorToResponse converts internal 500 "You are not logged into Antigravity." to 401 UNAUTHENTICATED
+      const internalNotLoggedIn = new AgyRpcError(
+        "internal",
+        "internal: failed to get load code assist response: error getting token source: You are not logged into Antigravity. (error ID: abc)",
+      );
+      assert.equal(isAgyAuthExpiredError(internalNotLoggedIn.message, internalNotLoggedIn.connectCode), true);
+      const mapped = mapRpcErrorToResponse(internalNotLoggedIn);
+      assert.equal(mapped.status, 401);
+      const mappedBody = (await mapped.json()) as { error?: { code?: number; status?: string } };
+      assert.equal(mappedBody.error?.code, 401);
+      assert.equal(mappedBody.error?.status, "UNAUTHENTICATED");
+
+      // 2. fetchAgyQuota marks provider invalid on proto3 empty authResult: {} (hasValidAuth omitted = false)
+      let mode: "empty-auth" | "internal-500-quota" = "empty-auth";
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const method = (req.url ?? "").split("/").pop() ?? "";
+          if (method === "GetAuthStatus") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify(
+                mode === "empty-auth"
+                  ? { authResult: {} }
+                  : { authResult: { hasValidAuth: true } },
+              ),
+            );
+            return;
+          }
+          if (method === "GetUserStatus") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                userStatus: {
+                  cascadeModelConfigData: {
+                    errorMessage: "error getting token source: You are not logged into Antigravity.",
+                  },
+                },
+              }),
+            );
+            return;
+          }
+          if (method === "GetAvailableModels") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ response: {} }));
+            return;
+          }
+          if (method === "RetrieveUserQuotaSummary") {
+            res.writeHead(500, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                code: "internal",
+                message:
+                  "internal: failed to get load code assist response: error getting token source: You are not logged into Antigravity.",
+              }),
+            );
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = (server.address() as { port: number }).port;
+      const lsManager = getAgyLanguageServerManager();
+      const origWithHandle = lsManager.withHandle.bind(lsManager);
+      (lsManager as unknown as { withHandle: typeof lsManager.withHandle }).withHandle = async (
+        _acc,
+        fn,
+      ) =>
+        fn(
+          {
+            accountId: "sub-revoked",
+            baseUrl: `http://127.0.0.1:${port}`,
+            csrfToken: "csrf-revoked",
+            port,
+            pid: 99999,
+            geminiDir: null,
+            mode: "file",
+            lastUsedAt: Date.now(),
+            inFlight: 1,
+            exited: false,
+            exitPromise: Promise.resolve(),
+            kill: async () => undefined,
+          } as ManagedLsHandle,
+          { sub: "sub-revoked", email: "revoked@agy.test", credential: {}, authenticated_at: 0, requires_reauth: false },
+        );
+
+      const makeAccount = (): AccountRuntime => ({
+        config: {
+          email: "revoked@agy.test",
+          refreshToken: "",
+          projectId: "",
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          credentials: [
+            {
+              provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+              providerAccountId: "sub-revoked",
+              refreshToken: "rt-revoked",
+            },
+          ],
+        },
+        accessToken: null,
+        tokenExpires: 0,
+        requestsSinceRotation: 0,
+        totalRequests: 0,
+        cooldownsByModel: {},
+        quotaExhaustedAt: 0,
+        quota: [],
+        lastQuotaPoll: 0,
+        lastUsed: 0,
+        lastError: null,
+        consecutiveErrors: 0,
+        disabled: false,
+        flagged: false,
+        inFlightRequests: 0,
+        inFlightByModel: {},
+        healthScore: 1,
+        tokenBucket: { tokens: 15, lastRefillAt: Date.now() },
+        allowFreshWindowStartsOverride: false,
+        dailyRequestCount: 0,
+        dailyRequestDay: "2026-12-12",
+      });
+
+      try {
+        const invalidCalls: Array<{ providerId: string; reason: string }> = [];
+        const baseCtx = {
+          log: () => {},
+          markFlagged: () => {},
+          reportQuotaPollFlag: () => {},
+          markProviderInvalid: (_acc: AccountRuntime, providerId: string, reason: string) => {
+            invalidCalls.push({ providerId, reason });
+          },
+          setProviderCooldown: () => {},
+        };
+
+        // Case A: proto3 omitted hasValidAuth ({ authResult: {} })
+        mode = "empty-auth";
+        await fetchAgyQuota(makeAccount(), { ...baseCtx, refreshMode: "full", forceRefresh: true });
+        assert.equal(invalidCalls.length, 1);
+        assert.equal(invalidCalls[0]?.providerId, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.match(invalidCalls[0]?.reason ?? "", /re-login|expired/i);
+
+        // Case B: GetAuthStatus says true, but RetrieveUserQuotaSummary throws internal 500 "You are not logged into Antigravity."
+        invalidCalls.length = 0;
+        mode = "internal-500-quota";
+        await fetchAgyQuota(makeAccount(), { ...baseCtx, refreshMode: "full", forceRefresh: true });
+        assert.equal(invalidCalls.length, 1);
+        assert.equal(invalidCalls[0]?.providerId, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.match(invalidCalls[0]?.reason ?? "", /not logged into Antigravity|expired/i);
+
+        // Case C: rotator.refreshAccountQuota surfaces the re-auth error message instead of generic text
+        mode = "empty-auth";
+        const origEnsureValid = antigravityAgyAdapter.ensureValidToken;
+        antigravityAgyAdapter.ensureValidToken = async () => undefined;
+        let rotator: any;
+        try {
+          rotator = new AccountRotator({
+            proxyPort: 51200,
+            bindHost: "127.0.0.1",
+            routingPolicy: "sticky-quota",
+            requestsPerRotation: 0,
+            rotateOnQuotaDrop: 0,
+            quotaPollIntervalMs: 900_000,
+            accounts: [makeAccount().config],
+          } as unknown as Config);
+          rotator.stopQuotaPolling();
+          const result = await rotator.refreshAccountQuota("revoked@agy.test");
+          assert.equal(result.ok, false);
+          assert.match(result.error ?? "", /re-login|expired/i);
+          assert.ok(rotator.accounts[0].invalidProviders?.[ANTIGRAVITY_AGY_PROVIDER_ID]);
+        } finally {
+          antigravityAgyAdapter.ensureValidToken = origEnsureValid;
+          rotator?.stopQuotaPolling();
+          if (rotator?.stateSaveTimer) {
+            clearTimeout(rotator.stateSaveTimer);
+            rotator.stateSaveTimer = null;
+          }
+          await setCachedState({ modelAccounts: {}, accounts: {} });
+        }
+      } finally {
+        (lsManager as unknown as { withHandle: typeof lsManager.withHandle }).withHandle = origWithHandle;
+        server.close();
       }
     });
   });

@@ -381,6 +381,41 @@ export class AgyLanguageServerManager {
     }
   }
 
+  /**
+   * Retire and kill any cached language_server worker for an account (e.g. after
+   * auth expiration or re-authentication so the next call loads fresh credentials).
+   */
+  invalidateAccountWorker(
+    account: AccountConfig | AccountRuntime,
+    reason?: string,
+  ): void {
+    const cfg = "config" in account ? account.config : account;
+    const keys = new Set<string>();
+    const resolved = this.vault.resolveAccountSync(cfg);
+    if (resolved?.sub) keys.add(resolved.sub);
+    for (const cred of cfg.credentials ?? []) {
+      if (cred.provider === "antigravity-agy" && cred.providerAccountId) {
+        keys.add(cred.providerAccountId);
+      }
+    }
+    if (cfg.email) {
+      keys.add(`email:${cfg.email.trim().toLowerCase()}`);
+    }
+    for (const key of keys) {
+      const handle = this.workers.get(key);
+      if (handle) {
+        this.recycleWorkerHandle(key, handle, reason ?? "credential invalidated");
+      }
+    }
+    if (this.keychainHandle && keys.has(this.keychainHandle.accountId)) {
+      this.recycleWorkerHandle(
+        this.keychainHandle.accountId,
+        this.keychainHandle,
+        reason ?? "credential invalidated",
+      );
+    }
+  }
+
   constructor(vault?: AgyAccountVault) {
     this.vault = vault ?? getAgyAccountVault();
   }

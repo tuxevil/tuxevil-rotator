@@ -15,6 +15,7 @@ import {
   AgyRpcError,
   getAvailableModels,
   getModelResponse,
+  isAgyAuthExpiredError,
   streamModelResponse,
 } from "./ls-client.js";
 import { getAgyLanguageServerManager } from "./ls-manager.js";
@@ -87,13 +88,17 @@ function extractRpcErrorDetails(rawBody: string): Record<string, unknown>[] {
 }
 
 export function mapRpcErrorToResponse(err: AgyRpcError): Response {
+  const authExpired = isAgyAuthExpiredError(err.message, err.connectCode);
   const payloadLimit =
+    !authExpired &&
     err.connectCode === "resource_exhausted" &&
     isRequestPayloadLimitError(err.message);
-  const httpStatus = payloadLimit ? 400 : err.httpStatus;
-  const statusLabel = payloadLimit
-    ? "INVALID_ARGUMENT"
-    : err.connectCode.toUpperCase();
+  const httpStatus = authExpired ? 401 : payloadLimit ? 400 : err.httpStatus;
+  const statusLabel = authExpired
+    ? "UNAUTHENTICATED"
+    : payloadLimit
+      ? "INVALID_ARGUMENT"
+      : err.connectCode.toUpperCase();
   const details = extractRpcErrorDetails(err.rawBody);
   const body = JSON.stringify({
     error: {
@@ -264,7 +269,10 @@ export async function forwardAgyRequest(
             }
           } catch (err) {
             if (err instanceof AgyRpcError) {
-              if (err.connectCode === "deadline_exceeded") {
+              if (
+                err.connectCode === "deadline_exceeded" ||
+                isAgyAuthExpiredError(err.message, err.connectCode)
+              ) {
                 lsManager.recycleWorkerHandle(handle.accountId, handle, err.message);
               }
               deferredStreamError = mapRpcErrorToResponse(err);
@@ -301,7 +309,10 @@ export async function forwardAgyRequest(
         await iter?.return?.().catch?.(() => undefined);
         cleanupSignalLink();
         if (err instanceof AgyRpcError) {
-          if (err.connectCode === "deadline_exceeded") {
+          if (
+            err.connectCode === "deadline_exceeded" ||
+            isAgyAuthExpiredError(err.message, err.connectCode)
+          ) {
             lsManager.recycleWorkerHandle(handle.accountId, handle, err.message);
           }
           return {
@@ -326,7 +337,11 @@ export async function forwardAgyRequest(
       onCancel: () => unaryAbort.abort(),
       onSettled: cleanupUnarySignal,
       onRpcError: (err) => {
-        if (err instanceof AgyRpcError && err.connectCode === "deadline_exceeded") {
+        if (
+          err instanceof AgyRpcError &&
+          (err.connectCode === "deadline_exceeded" ||
+            isAgyAuthExpiredError(err.message, err.connectCode))
+        ) {
           lsManager.recycleWorkerHandle(handle.accountId, handle, err.message);
         }
       },

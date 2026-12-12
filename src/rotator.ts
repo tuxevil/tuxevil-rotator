@@ -59,6 +59,7 @@ import {
   resolveAgyQuotaPool,
 } from "./providers/antigravity-agy/catalog.js";
 import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
+import { getAgyLanguageServerManager } from "./providers/antigravity-agy/ls-manager.js";
 import { getAgyAccountVault } from "./providers/antigravity-agy/vault.js";
 import { buildAccountAuthWarning } from "./providers/google-antigravity/aicode-eligibility.js";
 import {
@@ -5371,11 +5372,17 @@ export class AccountRotator {
     await this.saveState();
     this.requestWaiterDrain();
     if (!refreshed) {
+      const invalidReason = Object.values(account.invalidProviders ?? {}).find(
+        (reason) => Boolean(reason?.trim()),
+      );
+      const error = account.flagged
+        ? account.lastError || "Account was quarantined by provider"
+        : invalidReason || account.lastError || "Could not refresh quota from provider";
       return {
         ok: false,
         email: account.config.email,
         quota: account.quota,
-        error: "Could not refresh quota from provider",
+        error,
       };
     }
     return {
@@ -5822,6 +5829,9 @@ export class AccountRotator {
     account.providerTokens[providerId] = { accessToken: null, tokenExpires: 0 };
     if (!account.flagged) account.lastError = reason;
     if (providerId === DEFAULT_PROVIDER) this.reconcileDynamicCatalog();
+    if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      getAgyLanguageServerManager().invalidateAccountWorker(account, reason);
+    }
     this.log(`${account.config.email}: ${providerId} credential requires re-authentication`, "warn");
     this.scheduleStateSave();
   }
@@ -6866,6 +6876,9 @@ export class AccountRotator {
             delete existing.providerTokens;
           }
         }
+      }
+      if (updatedProviders.has(ANTIGRAVITY_AGY_PROVIDER_ID)) {
+        getAgyLanguageServerManager().invalidateAccountWorker(existing, "re-authenticated");
       }
       this.config.accounts[existingIndex] = existing.config;
       this.log(`${normalizedConfig.email}: account updated via hosted login`);

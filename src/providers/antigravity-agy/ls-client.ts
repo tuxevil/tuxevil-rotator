@@ -29,6 +29,24 @@ export class AgyRpcError extends Error {
   }
 }
 
+const AGY_AUTH_EXPIRED_RE =
+  /you are not logged into antigravity|error getting token source|not logged in|invalid_grant|token has been expired or revoked|oauth2:\s*cannot fetch token|failed to refresh (?:oauth )?token|re-?authenticate|re-?login required|\bunauthenticated\b/i;
+
+/**
+ * Antigravity's `language_server` often wraps revoked/expired Google OAuth
+ * credentials (e.g., after a password change) inside a Connect `internal`
+ * (HTTP 500) error such as `"error getting token source: You are not logged
+ * into Antigravity."` rather than `unauthenticated` (401).
+ */
+export function isAgyAuthExpiredError(
+  message: string | undefined | null,
+  connectCode?: string,
+): boolean {
+  if (connectCode?.trim().toLowerCase() === "unauthenticated") return true;
+  if (!message) return false;
+  return AGY_AUTH_EXPIRED_RE.test(message);
+}
+
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.toLowerCase();
   return (
@@ -403,6 +421,9 @@ export interface LsGetUserStatusResponse {
         teamsTier?: string;
         planName?: string;
       };
+    };
+    cascadeModelConfigData?: {
+      errorMessage?: string;
     };
   };
 }

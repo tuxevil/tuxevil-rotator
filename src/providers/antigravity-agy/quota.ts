@@ -21,6 +21,7 @@ import {
   getAuthStatus,
   getAvailableModels,
   getUserStatus,
+  isAgyAuthExpiredError,
   retrieveUserQuotaSummary,
   type LsRetrieveUserQuotaSummaryResponse,
 } from "./ls-client.js";
@@ -419,21 +420,45 @@ export async function fetchAgyQuota(
             return;
           }
         }
-        if (authResult.hasValidAuth === false) {
+        if (authResult.hasValidAuth !== true || authResult.headlessAuthRequired) {
+          lsManager.recycleWorkerHandle(handle.accountId, handle, "auth expired");
           ctx.markProviderInvalid?.(
             account,
             ANTIGRAVITY_AGY_PROVIDER_ID,
-            authResult.uiMessage || "Antigravity AGY authentication expired; re-login required",
+            authResult.uiMessage ||
+              authResult.generalError?.message ||
+              "Antigravity AGY authentication expired; re-login required",
           );
           return;
         }
       }
 
+      const swallowNonAuthError = (err: unknown): null => {
+        if (
+          err instanceof AgyRpcError &&
+          (err.httpStatus === 401 || isAgyAuthExpiredError(err.message, err.connectCode))
+        ) {
+          throw err;
+        }
+        return null;
+      };
+
       const [userStatusRes, modelsRes, quotaRes] = await Promise.all([
-        getUserStatus(handle).catch(() => null),
-        getAvailableModels(handle, forceRefresh).catch(() => null),
-        retrieveUserQuotaSummary(handle, forceRefresh).catch(() => null),
+        getUserStatus(handle).catch(swallowNonAuthError),
+        getAvailableModels(handle, forceRefresh).catch(swallowNonAuthError),
+        retrieveUserQuotaSummary(handle, forceRefresh),
       ]);
+
+      const userStatusError = userStatusRes?.userStatus?.cascadeModelConfigData?.errorMessage;
+      if (isAgyAuthExpiredError(userStatusError)) {
+        lsManager.recycleWorkerHandle(handle.accountId, handle, "auth expired");
+        ctx.markProviderInvalid?.(
+          account,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+          `Antigravity AGY authentication expired (${userStatusError}); re-login required`,
+        );
+        return;
+      }
 
       const rawTier =
         authResult?.licenseType ||
@@ -470,11 +495,18 @@ export async function fetchAgyQuota(
           return;
         }
       }
-      if (err.httpStatus === 401 || err.httpStatus === 403) {
+      if (
+        err.httpStatus === 401 ||
+        err.httpStatus === 403 ||
+        isAgyAuthExpiredError(err.message, err.connectCode)
+      ) {
+        lsManager.invalidateAccountWorker(account, "auth expired");
         ctx.markProviderInvalid?.(
           account,
           ANTIGRAVITY_AGY_PROVIDER_ID,
-          `Antigravity AGY returned ${err.connectCode}: ${err.message}`,
+          isAgyAuthExpiredError(err.message, err.connectCode)
+            ? `Antigravity AGY authentication expired (${err.message}); re-login required`
+            : `Antigravity AGY returned ${err.connectCode}: ${err.message}`,
         );
         return;
       }

@@ -190,6 +190,9 @@ export function invalidProviderMessage(providerId: string, error: string): strin
   if (/TOS_VIOLATION|disabled in this account for violation of Terms of Service/i.test(error)) {
     return `${label} unavailable: provider disabled this account for a Terms of Service violation.`;
   }
+  if (/not logged in|authentication expired|re-?login|re-?authenticate|invalid_grant|token source|unauthenticated|401/i.test(error)) {
+    return `${label} requires re-authentication (session expired or revoked).`;
+  }
   return `${label} unavailable: authentication or provider validation failed.`;
 }
 
