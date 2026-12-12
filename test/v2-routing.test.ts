@@ -2116,6 +2116,61 @@ describe("v2 routing and status", () => {
     }
   });
 
+  it("does not enforce accountSwitchCooldownMs when switching from an account lacking model access", async () => {
+    const { agyModelCatalog } = await import("../src/providers/antigravity-agy/catalog.js");
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.accountSwitchCooldownMs = 60_000;
+    config.accounts = [
+      { email: "no-neon@agy.test", refreshToken: "r0", projectId: "p0", tier: "pro", provider: "antigravity-agy", credentials: [{ provider: "antigravity-agy", providerAccountId: "sub-0", refreshToken: "r0" }] },
+      { email: "has-neon@agy.test", refreshToken: "r1", projectId: "p1", tier: "pro", provider: "antigravity-agy", credentials: [{ provider: "antigravity-agy", providerAccountId: "sub-1", refreshToken: "r1" }] },
+    ];
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    rotator.ensureValidToken = async () => {};
+    rotator.ensureValidTokenForModel = async () => {};
+    const hydroEntry = { id: "gemini-4-hydrogen-xhigh", modelEnum: "gemini-4-hydrogen-xhigh", displayName: "Hydrogen", contextWindow: 1_000_000, quotaPool: "agy:gemini" };
+    const neonEntry = { id: "gemini-4-neon-xhigh", modelEnum: "gemini-4-neon-xhigh", displayName: "Neon", contextWindow: 1_000_000, quotaPool: "agy:gemini" };
+    const now = Date.now();
+    const isoInHours = (h: number) => new Date(now + h * 3600_000).toISOString();
+
+    try {
+      agyModelCatalog.updateModels([hydroEntry, neonEntry]);
+      agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[0]), [hydroEntry]);
+      agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[1]), [hydroEntry, neonEntry]);
+      rotator.accounts[0].quota = [
+        { modelKey: "agy:gemini", displayName: "AGY Gemini", providerId: "antigravity-agy", percentRemaining: 40, resetTime: isoInHours(4), timerType: "7d", windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 40, resetTime: isoInHours(4), durationMs: 7 * 24 * 3600_000, active: true }] },
+      ];
+      rotator.accounts[1].quota = [
+        { modelKey: "agy:gemini", displayName: "AGY Gemini", providerId: "antigravity-agy", percentRemaining: 90, resetTime: isoInHours(24), timerType: "7d", windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 90, resetTime: isoInHours(24), durationMs: 7 * 24 * 3600_000, active: true }] },
+      ];
+
+      const h1 = await rotator.getActiveAccount("gemini-4-hydrogen-xhigh", undefined, "antigravity-agy");
+      assert.equal(h1?.config.email, "no-neon@agy.test");
+      rotator.finishRequest(h1, "agy:gemini", "antigravity-agy");
+
+      // Account 0 gets exhausted right after serving hydrogen.
+      rotator.markExhausted(rotator.accounts[0], "gemini-4-hydrogen-xhigh", 3 * 3600_000, "Quota reached", {
+        providerId: "antigravity-agy",
+        zeroQuotaDisplay: true,
+      });
+
+      // Another hydrogen request MUST still wait out account 0's 60s switch cooldown.
+      const blockedHydro = await rotator.rotateToNext("gemini-4-hydrogen-xhigh", rotator.accounts[0], "antigravity-agy");
+      assert.equal(blockedHydro, null);
+
+      // But neon (never supported by account 0) routes immediately to has-neon@agy.test without waiting 60s.
+      const neon = await rotator.getActiveAccount("gemini-4-neon-xhigh", undefined, "antigravity-agy");
+      assert.equal(neon?.config.email, "has-neon@agy.test");
+      rotator.finishRequest(neon, "agy:gemini", "antigravity-agy");
+    } finally {
+      agyModelCatalog.clearForTest();
+      clearTimeout(rotator.stateSaveTimer);
+      rotator.stateSaveTimer = null;
+      rotator.clearRequestWaiterWake?.();
+    }
+  });
+
   it("adds jitter and idle backoff to quota polling schedule", () => {
     const config = makeConfig();
     config.quotaPollIntervalMs = 300_000;

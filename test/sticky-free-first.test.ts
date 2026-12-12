@@ -565,4 +565,148 @@ describe("sticky-quota prefers Free accounts when the pin moves", () => {
 			rotator.clearRequestWaiterWake?.();
 		}
 	});
+
+	it("concurrently serves hydrogen on primary account and unsupported neon via scoped fallback despite 60s switch cooldown", async () => {
+		const config = {
+			proxyPort: 51200,
+			routingPolicy: "sticky-quota",
+			accountSwitchCooldownMs: 60_000,
+			maxConcurrentRequestsPerAccount: 1,
+			requestsPerRotation: 0,
+			rotateOnQuotaDrop: 0,
+			quotaPollIntervalMs: 900000,
+			accounts: [
+				"jeisson@example.com",
+				"damier@example.com",
+				"tome@example.com",
+			].map((email, i) => ({
+				email,
+				refreshToken: `rt${i}`,
+				projectId: `p${i}`,
+				tier: "pro",
+				provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+				credentials: [
+					{
+						provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+						providerAccountId: `sub-${i}`,
+						refreshToken: `rt${i}`,
+					},
+				],
+			})),
+		} as unknown as Config;
+
+		const rotator = new AccountRotator(config) as any;
+		rotator.stopQuotaPolling();
+		rotator.modelState.clear();
+		rotator.ensureValidToken = async () => {};
+		rotator.ensureValidTokenForModel = async () => {};
+		rotator.scheduleServeQuotaRefresh = () => {};
+		const now = Date.now();
+		const isoInHours = (h: number) => new Date(now + h * 3600_000).toISOString();
+		const makeGeminiQuota = (pct: number, hours: number) => [
+			{
+				modelKey: AGY_QUOTA_POOL_GEMINI,
+				displayName: "AGY Gemini",
+				providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+				percentRemaining: pct,
+				resetTime: isoInHours(hours),
+				timerType: "7d",
+				windows: [
+					{
+						id: "gemini-weekly",
+						window: "weekly",
+						label: "Weekly",
+						percentRemaining: pct,
+						resetTime: isoInHours(hours),
+						durationMs: 7 * 24 * 3600_000,
+						active: true,
+					},
+				],
+			},
+		];
+		const makeEntry = (id: string) => ({
+			id,
+			modelEnum: id,
+			displayName: id,
+			contextWindow: 1_000_000,
+			quotaPool: AGY_QUOTA_POOL_GEMINI,
+		});
+
+		try {
+			const hydroEntry = makeEntry("gemini-4-hydrogen-xhigh");
+			const neonEntry = makeEntry("gemini-4-neon-xhigh");
+			agyModelCatalog.updateModels([hydroEntry, neonEntry]);
+			// jeisson owns only hydrogen; damier & tome own both hydrogen and neon.
+			agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[0]), [hydroEntry]);
+			agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[1]), [hydroEntry, neonEntry]);
+			agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[2]), [hydroEntry, neonEntry]);
+
+			rotator.accounts[0].quota = makeGeminiQuota(25, 6);
+			rotator.accounts[1].quota = makeGeminiQuota(89, 24);
+			rotator.accounts[2].quota = makeGeminiQuota(95, 48);
+
+			// 1. Primary hydrogen pins on jeisson (soonest weekly reset).
+			const h1 = await rotator.getActiveAccount("gemini-4-hydrogen-xhigh", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+			assert.equal(h1?.config.email, "jeisson@example.com");
+
+			// 2. While jeisson is actively running hydrogen AND within 60s switch cooldown,
+			//    neon immediately routes to damier without waiting or overwriting agy:gemini primary state.
+			const n1 = await rotator.getActiveAccount("gemini-4-neon-xhigh", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+			assert.equal(n1?.config.email, "damier@example.com");
+			assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_GEMINI)?.activeAccountIndex, 0);
+
+			// 3. Finishing neon on damier must NOT impose 60s switch cooldown back onto jeisson for hydrogen.
+			rotator.finishRequest(h1, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+			rotator.finishRequest(n1, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+			const h2 = await rotator.getActiveAccount("gemini-4-hydrogen-xhigh", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+			assert.equal(h2?.config.email, "jeisson@example.com");
+
+			// 4. A saturated hydrogen queue on jeisson (1/1) must NOT head-of-line block neon on idle damier.
+			const hQueued = rotator.getActiveAccount("gemini-4-hydrogen-xhigh", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+			await new Promise((resolve) => setImmediate(resolve));
+			const n2 = await rotator.getActiveAccount("gemini-4-neon-xhigh", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+			assert.equal(n2?.config.email, "damier@example.com");
+
+			// Poll targets include both active primary (jeisson) and active fallback (damier).
+			const pollTargets = rotator.getActiveAgyPollTargets(Date.now());
+			assert.ok(pollTargets?.has(rotator.accounts[0]));
+			assert.ok(pollTargets?.has(rotator.accounts[1]));
+
+			// Finish active hydrogen so queued h3 drains cleanly onto jeisson.
+			rotator.finishRequest(h2, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+			const h3 = await hQueued;
+			assert.equal(h3?.config.email, "jeisson@example.com");
+			rotator.finishRequest(h3, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+			// 5. Fallback exhaustion respects 60s switch cooldown between neon-capable fallback accounts (damier -> tome)
+			//    without polluting jeisson's hydrogen activity.
+			rotator.finishRequest(n2, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+			rotator.markExhausted(rotator.accounts[1], "gemini-4-neon-xhigh", 3600_000, "Quota reached", {
+				providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+				zeroQuotaDisplay: true,
+			});
+			const blockedNeon = await rotator.rotateToNext("gemini-4-neon-xhigh", rotator.accounts[1], ANTIGRAVITY_AGY_PROVIDER_ID);
+			assert.equal(blockedNeon, null);
+			assert.equal(rotator.hasPendingSwitchCooldown("gemini-4-neon-xhigh", ANTIGRAVITY_AGY_PROVIDER_ID), true);
+
+			const h4 = await rotator.getActiveAccount("gemini-4-hydrogen-xhigh", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+			assert.equal(h4?.config.email, "jeisson@example.com");
+			rotator.finishRequest(h4, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+			// 6. After 61s on neon's fallback scope, neon switches cleanly to tome while jeisson stays active for hydrogen.
+			const neonSwitchKey = `${AGY_QUOTA_POOL_GEMINI}::model:gemini-4-neon-xhigh`;
+			const neonActivity = rotator.lastProviderActivity.get(neonSwitchKey);
+			assert.ok(neonActivity);
+			rotator.lastProviderActivity.set(neonSwitchKey, { ...neonActivity, at: Date.now() - 61_000 });
+			const n3 = await rotator.getActiveAccount("gemini-4-neon-xhigh", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+			assert.equal(n3?.config.email, "tome@example.com");
+			rotator.finishRequest(n3, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+			assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_GEMINI)?.activeAccountIndex, 0);
+		} finally {
+			agyModelCatalog.clearForTest();
+			clearTimeout(rotator.stateSaveTimer);
+			rotator.stateSaveTimer = null;
+			rotator.clearRequestWaiterWake?.();
+		}
+	});
 });
