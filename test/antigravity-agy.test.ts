@@ -81,6 +81,8 @@ import {
   AGY_QUOTA_POOL_GEMINI,
   agyModelCatalog,
   extractModelsFromGetAvailableModelsResponse,
+  extractModelsFromListAvailableResponse,
+  isUnsupportedAgyChatModel,
   parseAgyCliModelsOutput,
 } from "../src/providers/antigravity-agy/catalog.js";
 import {
@@ -858,6 +860,170 @@ describe("antigravity-agy provider", () => {
       agyModelCatalog.updateModels(entries);
       assert.equal(agyModelCatalog.resolveModelEnum("gemini-4-neon-high"), "MODEL_GOOGLE_GEMINI_4_NEON_HIGH");
       assert.equal(agyModelCatalog.resolveModelEnum("claude-sonnet-5-5-medium"), 1024);
+    });
+
+    it("excludes unsupported image-generation models from GetAvailableModels while keeping multimodal chat models", () => {
+      assert.equal(isUnsupportedAgyChatModel("gemini-nano-banana-3"), true);
+      assert.equal(isUnsupportedAgyChatModel("imagen-3"), true);
+      assert.equal(isUnsupportedAgyChatModel("custom-model", "Nano Banana 3"), true);
+      assert.equal(isUnsupportedAgyChatModel("custom-model", "Acme Image Generation"), true);
+      assert.equal(isUnsupportedAgyChatModel("gemini-4-neon-high", "Gemini 4 Neon (High)"), false);
+      assert.equal(isUnsupportedAgyChatModel("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"), false);
+
+      const entries = extractModelsFromGetAvailableModelsResponse({
+        response: {
+          models: {
+            "gemini-nano-banana-3": {
+              displayName: "Nano Banana 3",
+              model: "MODEL_GOOGLE_GEMINI_NANO_BANANA_3",
+              supportsImages: true,
+              maxTokens: 32_768,
+            },
+            "imagen-3": {
+              displayName: "Imagen 3",
+              model: "MODEL_GOOGLE_IMAGEN_3",
+              supportsImages: false,
+            },
+            "custom-img-only": {
+              displayName: "Studio Image Generation",
+              model: "MODEL_STUDIO_IMG",
+            },
+            "gemini-4-neon-high": {
+              displayName: "Gemini 4 Neon (High)",
+              model: "MODEL_GOOGLE_GEMINI_4_NEON_HIGH",
+              supportsImages: true,
+              maxTokens: 1_048_576,
+            },
+            "claude-sonnet-5-5-high": {
+              displayName: "Claude Sonnet 5.5 (High)",
+              model: "MODEL_CLAUDE_5_5_SONNET_HIGH",
+              supportsImages: true,
+              maxTokens: 200_000,
+            },
+          },
+        },
+      });
+
+      assert.deepEqual(
+        entries.map((e) => e.id),
+        ["gemini-4-neon-high", "claude-sonnet-5-5-high"],
+      );
+      assert.equal(entries[0]?.supportsImages, true);
+      assert.equal(entries[1]?.supportsImages, true);
+    });
+
+    it("excludes gemini-nano-banana-3 across ListAvailableModels, agy CLI output, and persisted catalog hydration", () => {
+      const listEntries = extractModelsFromListAvailableResponse({
+        models: [
+          {
+            modelId: "gemini-nano-banana-3",
+            model: "MODEL_GOOGLE_GEMINI_NANO_BANANA_3",
+            displayName: "Nano Banana 3",
+          },
+          {
+            modelId: "gemini-4-neon-high",
+            model: "MODEL_GOOGLE_GEMINI_4_NEON_HIGH",
+            displayName: "Gemini 4 Neon (High)",
+          },
+        ],
+        modelTiers: {
+          proModels: [
+            {
+              modelId: "claude-sonnet-5-5-high",
+              model: "MODEL_CLAUDE_5_5_SONNET_HIGH",
+              displayName: "Claude Sonnet 5.5 (High)",
+            },
+          ],
+          flashModels: [
+            {
+              modelId: "imagen-3",
+              model: "MODEL_GOOGLE_IMAGEN_3",
+              displayName: "Imagen 3",
+            },
+          ],
+        },
+      });
+      assert.deepEqual(
+        listEntries.map((e) => e.id),
+        ["gemini-4-neon-high", "claude-sonnet-5-5-high"],
+      );
+
+      const cliObjectEntries = parseAgyCliModelsOutput(
+        JSON.stringify({
+          models: [
+            { id: "gemini-nano-banana-3", displayName: "Nano Banana 3" },
+            { id: "gemini-4-neon-high", displayName: "Gemini 4 Neon (High)" },
+          ],
+        }),
+      );
+      assert.deepEqual(
+        cliObjectEntries.map((e) => e.id),
+        ["gemini-4-neon-high"],
+      );
+
+      const cliStringEntries = parseAgyCliModelsOutput(
+        JSON.stringify(["gemini-nano-banana-3", "claude-sonnet-5-5-high"]),
+      );
+      assert.deepEqual(
+        cliStringEntries.map((e) => e.id),
+        ["claude-sonnet-5-5-high"],
+      );
+
+      assert.deepEqual(
+        parseAgyCliModelsOutput(JSON.stringify({ models: ["gemini-nano-banana-3"] })),
+        [],
+      );
+
+      const cliTextEntries = parseAgyCliModelsOutput(
+        "gemini-nano-banana-3           Nano Banana 3\ngemini-4-neon-high             Gemini 4 Neon (High)\n",
+      );
+      assert.deepEqual(
+        cliTextEntries.map((e) => e.id),
+        ["gemini-4-neon-high"],
+      );
+
+      // Simulate persisted state.agyModelCatalog hydration on restart
+      agyModelCatalog.clearForTest();
+      agyModelCatalog.updateModels([
+        {
+          id: "gemini-nano-banana-3",
+          modelEnum: "MODEL_GOOGLE_GEMINI_NANO_BANANA_3",
+          displayName: "Nano Banana 3",
+          quotaPool: AGY_QUOTA_POOL_GEMINI,
+          contextWindow: 32_768,
+        },
+        {
+          id: "imagen-3",
+          modelEnum: "MODEL_GOOGLE_IMAGEN_3",
+          displayName: "Imagen 3",
+          quotaPool: AGY_QUOTA_POOL_GEMINI,
+          contextWindow: null,
+        },
+        {
+          id: "gemini-4-neon-high",
+          modelEnum: "MODEL_GOOGLE_GEMINI_4_NEON_HIGH",
+          displayName: "Gemini 4 Neon (High)",
+          quotaPool: AGY_QUOTA_POOL_GEMINI,
+          contextWindow: 1_048_576,
+          supportsImages: true,
+        },
+        {
+          id: "claude-sonnet-5-5-high",
+          modelEnum: "MODEL_CLAUDE_5_5_SONNET_HIGH",
+          displayName: "Claude Sonnet 5.5 (High)",
+          quotaPool: AGY_QUOTA_POOL_CLAUDE,
+          contextWindow: 200_000,
+          supportsImages: true,
+        },
+      ]);
+      assert.equal(agyModelCatalog.hasModel("gemini-nano-banana-3"), false);
+      assert.equal(agyModelCatalog.hasModel("imagen-3"), false);
+      assert.deepEqual(agyModelCatalog.getModelIds(), [
+        "gemini-4-neon-high",
+        "claude-sonnet-5-5-high",
+      ]);
+      assert.equal(agyModelCatalog.getModel("gemini-4-neon-high")?.supportsImages, true);
+      assert.equal(agyModelCatalog.getModel("claude-sonnet-5-5-high")?.supportsImages, true);
     });
 
     it("polls antigravity-agy only for the active serving account under sticky-quota and follows rotation", async () => {
@@ -1825,7 +1991,7 @@ describe("antigravity-agy provider", () => {
       assert.match(parsed.error?.message ?? "", /messages exceeds maximum of 256 items/);
     });
 
-    it("keeps agy sticky-quota pool pinned on short cooldowns while quota > 0 and keeps pools independent", async () => {
+    it("keeps agy sticky-quota pools pinned on short cooldowns while quota > 0 and shares the active sticky account", async () => {
       await initDb();
       await setCachedState({ modelAccounts: {}, accounts: {} });
       agyModelCatalog.clearForTest();
@@ -1952,22 +2118,16 @@ describe("antigravity-agy provider", () => {
         ];
         rotator.setAgyModels(["gemini-3-flash", "claude-sonnet-4-6"]);
 
-        // Pin agy:gemini on first@agy.test and agy:claude independently on second@agy.test
-        const gemini1 = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
+        // Pin agy:gemini on first@agy.test and verify agy:claude shares the active sticky account
+        const gemini1 = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(gemini1?.config.email, "first@agy.test");
         rotator.finishRequest(gemini1, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-        const claudeRotated = await rotator.rotateToNext(
-          "claude-sonnet-4-6",
-          rotator.accounts[0],
-          ANTIGRAVITY_AGY_PROVIDER_ID,
-        );
-        assert.equal(claudeRotated?.config.email, "second@agy.test");
-        const claudeActive = await rotator.getActiveAccount("claude-sonnet-4-6", ANTIGRAVITY_AGY_PROVIDER_ID);
-        assert.equal(claudeActive?.config.email, "second@agy.test");
+        const claudeActive = await rotator.getActiveAccount("claude-sonnet-4-6", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(claudeActive?.config.email, "first@agy.test");
         rotator.finishRequest(claudeActive, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-        // A 60s transient cooldown with 86% quota left must hold agy:gemini instead of spilling onto second@agy.test
+        // A 60s transient cooldown with 86% quota left must hold agy:gemini on first@agy.test instead of spilling onto second@agy.test
         rotator.markExhausted(
           rotator.accounts[0],
           "gemini-3-flash",
@@ -1975,22 +2135,21 @@ describe("antigravity-agy provider", () => {
           "RESOURCE_EXHAUSTED",
           { zeroQuotaDisplay: false, providerId: ANTIGRAVITY_AGY_PROVIDER_ID },
         );
-        const heldDuringShortCooldown = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const heldDuringShortCooldown = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(heldDuringShortCooldown, null);
         assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_GEMINI)?.activeAccountIndex, 0);
 
-        // Once the short cooldown expires, requests stay on first@agy.test
+        // Once the short cooldown expires, agy:gemini resumes on first@agy.test and agy:claude still shares it
         rotator.accounts[0].cooldownsByModel[AGY_QUOTA_POOL_GEMINI] = Date.now() - 1_000;
-        const resumed = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const resumed = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(resumed?.config.email, "first@agy.test");
         rotator.finishRequest(resumed, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-        // agy:claude stayed independently on second@agy.test throughout
-        const claudeStillSecond = await rotator.getActiveAccount("claude-sonnet-4-6", ANTIGRAVITY_AGY_PROVIDER_ID);
-        assert.equal(claudeStillSecond?.config.email, "second@agy.test");
-        rotator.finishRequest(claudeStillSecond, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+        const claudeStillFirst = await rotator.getActiveAccount("claude-sonnet-4-6", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(claudeStillFirst?.config.email, "first@agy.test");
+        rotator.finishRequest(claudeStillFirst, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-        // Cooldowns longer than 10 minutes (> SHARED_ACCOUNT_SHORT_COOLDOWN_MS) still rotate
+        // Cooldowns longer than 10 minutes (> SHARED_ACCOUNT_SHORT_COOLDOWN_MS) rotate and move the shared sticky pin
         rotator.markExhausted(
           rotator.accounts[0],
           "gemini-3-flash",
@@ -1998,25 +2157,29 @@ describe("antigravity-agy provider", () => {
           "RESOURCE_EXHAUSTED",
           { zeroQuotaDisplay: false, providerId: ANTIGRAVITY_AGY_PROVIDER_ID },
         );
-        const rotatedOnLongCooldown = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const rotatedOnLongCooldown = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(rotatedOnLongCooldown?.config.email, "second@agy.test");
         rotator.finishRequest(rotatedOnLongCooldown, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-        // Once preferred account recovers, it is restored; if quota hits 0%, even 60s rotates
+        const claudeConvergedToSecond = await rotator.getActiveAccount("claude-sonnet-4-6", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(claudeConvergedToSecond?.config.email, "second@agy.test");
+        rotator.finishRequest(claudeConvergedToSecond, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+        // Once first@agy.test recovers, shared sticky stays on second@agy.test until 0% quota; then even 60s rotates back
         rotator.accounts[0].cooldownsByModel[AGY_QUOTA_POOL_GEMINI] = Date.now() - 1_000;
-        const restored = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
-        assert.equal(restored?.config.email, "first@agy.test");
-        rotator.finishRequest(restored, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+        const stillOnSecond = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(stillOnSecond?.config.email, "second@agy.test");
+        rotator.finishRequest(stillOnSecond, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
         rotator.markExhausted(
-          rotator.accounts[0],
+          rotator.accounts[1],
           "gemini-3-flash",
           60_000,
           "quota_exhausted",
           { providerId: ANTIGRAVITY_AGY_PROVIDER_ID },
         );
-        const rotatedOnZeroQuota = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
-        assert.equal(rotatedOnZeroQuota?.config.email, "second@agy.test");
+        const rotatedOnZeroQuota = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(rotatedOnZeroQuota?.config.email, "first@agy.test");
         rotator.finishRequest(rotatedOnZeroQuota, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
       } finally {
         rotator?.stopQuotaPolling();

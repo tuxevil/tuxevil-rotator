@@ -29,13 +29,25 @@ export function resolveAgyQuotaPool(modelId: string): string {
   return AGY_QUOTA_POOL_GEMINI;
 }
 
+export function isUnsupportedAgyChatModel(modelId: string, displayName?: string): boolean {
+  const id = modelId.trim().toLowerCase();
+  if (!id) return true;
+  if (/(?:^|[-_/])(?:nano-banana|imagen|image-gen|image-generation)(?:$|[-_/0-9])/i.test(id)) {
+    return true;
+  }
+  if (displayName && /\b(?:nano\s*banana|image\s+generation)\b/i.test(displayName)) {
+    return true;
+  }
+  return false;
+}
+
 export class AgyModelCatalog {
   private readonly byId = new Map<string, AgyModelEntry>();
 
   updateModels(entries: AgyModelEntry[]): void {
     for (const entry of entries) {
       const id = entry.id.trim();
-      if (!id) continue;
+      if (!id || isUnsupportedAgyChatModel(id, entry.displayName)) continue;
       const existing = this.byId.get(id.toLowerCase());
       this.byId.set(id.toLowerCase(), {
         ...existing,
@@ -85,6 +97,7 @@ function toCatalogEntry(opt: LsModelOption): AgyModelEntry | null {
   if (!rawId) return null;
   const modelEnum = opt.model ?? rawId;
   const displayName = opt.displayName?.trim() || rawId;
+  if (isUnsupportedAgyChatModel(rawId, displayName)) return null;
   return {
     id: rawId,
     modelEnum,
@@ -129,6 +142,7 @@ export function extractModelsFromGetAvailableModelsResponse(
     const modelEnum =
       info?.model !== undefined && info.model !== "" ? info.model : id;
     const displayName = info?.displayName?.trim() || id;
+    if (isUnsupportedAgyChatModel(id, displayName)) continue;
     const contextWindow =
       typeof info?.maxTokens === "number" && info.maxTokens > 0
         ? info.maxTokens
@@ -170,6 +184,7 @@ export function parseAgyCliModelsOutput(stdout: string): AgyModelEntry[] {
       for (const item of list) {
         if (typeof item === "string" && item.trim()) {
           const id = item.trim();
+          if (isUnsupportedAgyChatModel(id)) continue;
           entries.push({
             id,
             modelEnum: id,
@@ -190,6 +205,7 @@ export function parseAgyCliModelsOutput(stdout: string): AgyModelEntry[] {
             (typeof obj.displayName === "string" && obj.displayName.trim()) ||
             (typeof obj.name === "string" && obj.name.trim()) ||
             id;
+          if (isUnsupportedAgyChatModel(id, displayName)) continue;
           entries.push({
             id,
             modelEnum:
@@ -202,7 +218,7 @@ export function parseAgyCliModelsOutput(stdout: string): AgyModelEntry[] {
           });
         }
       }
-      if (entries.length > 0) return entries;
+      if (list.length > 0) return entries;
     } catch {
       // fall through to text line parsing
     }
@@ -216,6 +232,7 @@ export function parseAgyCliModelsOutput(stdout: string): AgyModelEntry[] {
     if (!match) continue;
     const id = match[1].trim();
     const displayName = match[2].trim();
+    if (isUnsupportedAgyChatModel(id, displayName)) continue;
     out.push({
       id,
       modelEnum: id,
