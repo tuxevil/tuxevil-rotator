@@ -51,14 +51,18 @@ import {
   callServerStreamRpc,
   callUnaryRpc,
   encodeConnectEnvelope,
+  getAgyInferenceTimeoutMs,
+  isAgyAuthExpiredError,
 } from "../src/providers/antigravity-agy/ls-client.js";
 import {
   AGY_MAX_MESSAGES,
+  AGY_MAX_THINKING_SIGNATURE_BYTES,
   buildGetModelResponseRequest,
   createDeferredGeminiSseResponseFromUnary,
   createGeminiSseResponseFromStream,
   createGeminiSseResponseFromUnary,
 } from "../src/providers/antigravity-agy/translator.js";
+import { withRotation } from "../src/proxy.js";
 import {
   forwardUnaryWithPreheaderGrace,
   mapRpcErrorToResponse,
@@ -78,6 +82,8 @@ import {
   AGY_QUOTA_POOL_GEMINI,
   agyModelCatalog,
   extractModelsFromGetAvailableModelsResponse,
+  extractModelsFromListAvailableResponse,
+  isUnsupportedAgyChatModel,
   parseAgyCliModelsOutput,
 } from "../src/providers/antigravity-agy/catalog.js";
 import {
@@ -91,13 +97,14 @@ import { createGoogleStreamAccumulator } from "../src/providers/google-antigravi
 import { openAIToAntigravityBody } from "../src/providers/google-antigravity/translators.js";
 import { cacheThoughtSignature } from "../src/compat/cache.js";
 import { getProviderAdapter, isKnownProvider } from "../src/providers/registry.js";
+import type { AccountRuntime } from "../src/types.js";
 import { validateAccountConfig } from "../src/validators.js";
 import { normalizeAccountConfig } from "../src/config-normalize.js";
 import { resolveModelRoute, type ModelCatalogSource } from "../src/model-catalog.js";
-import { AccountRotator } from "../src/rotator.js";
+import { AccountRotator, getAccountIdentity } from "../src/rotator.js";
 import { serveRefreshQuotaApi } from "../src/dashboard.js";
 import { classifyUpstreamResponse } from "../src/proxy.js";
-import { initDb, setCachedState } from "../src/db-store.js";
+import { getCachedState, initDb, setCachedState } from "../src/db-store.js";
 import type { Config } from "../src/types.js";
 
 function fakeIdToken(claims: Record<string, unknown>): string {
@@ -426,6 +433,13 @@ describe("antigravity-agy provider", () => {
   });
 
   describe("language_server args & Connect-RPC client", () => {
+    it("replaces lone surrogates so the LS proto JSON parser never sees \\udXXX escapes", () => {
+      const frame = encodeConnectEnvelope({ text: `abc\ud83d...` });
+      const json = frame.subarray(5).toString("utf8");
+      assert.ok(!/\\ud[89a-f]/i.test(json), json);
+      assert.equal(JSON.parse(json).text, "abc\ufffd...");
+    });
+
     it("builds Antigravity.app-identical baseLsArgs and parses PORT_PATTERN", () => {
       const args = buildBaseLsArgs({
         ideVersion: "2.39.0",
@@ -854,6 +868,170 @@ describe("antigravity-agy provider", () => {
       agyModelCatalog.updateModels(entries);
       assert.equal(agyModelCatalog.resolveModelEnum("gemini-4-neon-high"), "MODEL_GOOGLE_GEMINI_4_NEON_HIGH");
       assert.equal(agyModelCatalog.resolveModelEnum("claude-sonnet-5-5-medium"), 1024);
+    });
+
+    it("excludes unsupported image-generation models from GetAvailableModels while keeping multimodal chat models", () => {
+      assert.equal(isUnsupportedAgyChatModel("gemini-nano-banana-3"), true);
+      assert.equal(isUnsupportedAgyChatModel("imagen-3"), true);
+      assert.equal(isUnsupportedAgyChatModel("custom-model", "Nano Banana 3"), true);
+      assert.equal(isUnsupportedAgyChatModel("custom-model", "Acme Image Generation"), true);
+      assert.equal(isUnsupportedAgyChatModel("gemini-4-neon-high", "Gemini 4 Neon (High)"), false);
+      assert.equal(isUnsupportedAgyChatModel("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"), false);
+
+      const entries = extractModelsFromGetAvailableModelsResponse({
+        response: {
+          models: {
+            "gemini-nano-banana-3": {
+              displayName: "Nano Banana 3",
+              model: "MODEL_GOOGLE_GEMINI_NANO_BANANA_3",
+              supportsImages: true,
+              maxTokens: 32_768,
+            },
+            "imagen-3": {
+              displayName: "Imagen 3",
+              model: "MODEL_GOOGLE_IMAGEN_3",
+              supportsImages: false,
+            },
+            "custom-img-only": {
+              displayName: "Studio Image Generation",
+              model: "MODEL_STUDIO_IMG",
+            },
+            "gemini-4-neon-high": {
+              displayName: "Gemini 4 Neon (High)",
+              model: "MODEL_GOOGLE_GEMINI_4_NEON_HIGH",
+              supportsImages: true,
+              maxTokens: 1_048_576,
+            },
+            "claude-sonnet-5-5-high": {
+              displayName: "Claude Sonnet 5.5 (High)",
+              model: "MODEL_CLAUDE_5_5_SONNET_HIGH",
+              supportsImages: true,
+              maxTokens: 200_000,
+            },
+          },
+        },
+      });
+
+      assert.deepEqual(
+        entries.map((e) => e.id),
+        ["gemini-4-neon-high", "claude-sonnet-5-5-high"],
+      );
+      assert.equal(entries[0]?.supportsImages, true);
+      assert.equal(entries[1]?.supportsImages, true);
+    });
+
+    it("excludes gemini-nano-banana-3 across ListAvailableModels, agy CLI output, and persisted catalog hydration", () => {
+      const listEntries = extractModelsFromListAvailableResponse({
+        models: [
+          {
+            modelId: "gemini-nano-banana-3",
+            model: "MODEL_GOOGLE_GEMINI_NANO_BANANA_3",
+            displayName: "Nano Banana 3",
+          },
+          {
+            modelId: "gemini-4-neon-high",
+            model: "MODEL_GOOGLE_GEMINI_4_NEON_HIGH",
+            displayName: "Gemini 4 Neon (High)",
+          },
+        ],
+        modelTiers: {
+          proModels: [
+            {
+              modelId: "claude-sonnet-5-5-high",
+              model: "MODEL_CLAUDE_5_5_SONNET_HIGH",
+              displayName: "Claude Sonnet 5.5 (High)",
+            },
+          ],
+          flashModels: [
+            {
+              modelId: "imagen-3",
+              model: "MODEL_GOOGLE_IMAGEN_3",
+              displayName: "Imagen 3",
+            },
+          ],
+        },
+      });
+      assert.deepEqual(
+        listEntries.map((e) => e.id),
+        ["gemini-4-neon-high", "claude-sonnet-5-5-high"],
+      );
+
+      const cliObjectEntries = parseAgyCliModelsOutput(
+        JSON.stringify({
+          models: [
+            { id: "gemini-nano-banana-3", displayName: "Nano Banana 3" },
+            { id: "gemini-4-neon-high", displayName: "Gemini 4 Neon (High)" },
+          ],
+        }),
+      );
+      assert.deepEqual(
+        cliObjectEntries.map((e) => e.id),
+        ["gemini-4-neon-high"],
+      );
+
+      const cliStringEntries = parseAgyCliModelsOutput(
+        JSON.stringify(["gemini-nano-banana-3", "claude-sonnet-5-5-high"]),
+      );
+      assert.deepEqual(
+        cliStringEntries.map((e) => e.id),
+        ["claude-sonnet-5-5-high"],
+      );
+
+      assert.deepEqual(
+        parseAgyCliModelsOutput(JSON.stringify({ models: ["gemini-nano-banana-3"] })),
+        [],
+      );
+
+      const cliTextEntries = parseAgyCliModelsOutput(
+        "gemini-nano-banana-3           Nano Banana 3\ngemini-4-neon-high             Gemini 4 Neon (High)\n",
+      );
+      assert.deepEqual(
+        cliTextEntries.map((e) => e.id),
+        ["gemini-4-neon-high"],
+      );
+
+      // Simulate persisted state.agyModelCatalog hydration on restart
+      agyModelCatalog.clearForTest();
+      agyModelCatalog.updateModels([
+        {
+          id: "gemini-nano-banana-3",
+          modelEnum: "MODEL_GOOGLE_GEMINI_NANO_BANANA_3",
+          displayName: "Nano Banana 3",
+          quotaPool: AGY_QUOTA_POOL_GEMINI,
+          contextWindow: 32_768,
+        },
+        {
+          id: "imagen-3",
+          modelEnum: "MODEL_GOOGLE_IMAGEN_3",
+          displayName: "Imagen 3",
+          quotaPool: AGY_QUOTA_POOL_GEMINI,
+          contextWindow: null,
+        },
+        {
+          id: "gemini-4-neon-high",
+          modelEnum: "MODEL_GOOGLE_GEMINI_4_NEON_HIGH",
+          displayName: "Gemini 4 Neon (High)",
+          quotaPool: AGY_QUOTA_POOL_GEMINI,
+          contextWindow: 1_048_576,
+          supportsImages: true,
+        },
+        {
+          id: "claude-sonnet-5-5-high",
+          modelEnum: "MODEL_CLAUDE_5_5_SONNET_HIGH",
+          displayName: "Claude Sonnet 5.5 (High)",
+          quotaPool: AGY_QUOTA_POOL_CLAUDE,
+          contextWindow: 200_000,
+          supportsImages: true,
+        },
+      ]);
+      assert.equal(agyModelCatalog.hasModel("gemini-nano-banana-3"), false);
+      assert.equal(agyModelCatalog.hasModel("imagen-3"), false);
+      assert.deepEqual(agyModelCatalog.getModelIds(), [
+        "gemini-4-neon-high",
+        "claude-sonnet-5-5-high",
+      ]);
+      assert.equal(agyModelCatalog.getModel("gemini-4-neon-high")?.supportsImages, true);
+      assert.equal(agyModelCatalog.getModel("claude-sonnet-5-5-high")?.supportsImages, true);
     });
 
     it("polls antigravity-agy only for the active serving account under sticky-quota and follows rotation", async () => {
@@ -1949,7 +2127,7 @@ describe("antigravity-agy provider", () => {
         rotator.setAgyModels(["gemini-3-flash", "claude-sonnet-4-6"]);
 
         // Pin agy:gemini on first@agy.test and agy:claude independently on second@agy.test
-        const gemini1 = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const gemini1 = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(gemini1?.config.email, "first@agy.test");
         rotator.finishRequest(gemini1, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
@@ -1959,7 +2137,7 @@ describe("antigravity-agy provider", () => {
           ANTIGRAVITY_AGY_PROVIDER_ID,
         );
         assert.equal(claudeRotated?.config.email, "second@agy.test");
-        const claudeActive = await rotator.getActiveAccount("claude-sonnet-4-6", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const claudeActive = await rotator.getActiveAccount("claude-sonnet-4-6", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(claudeActive?.config.email, "second@agy.test");
         rotator.finishRequest(claudeActive, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
 
@@ -1971,18 +2149,18 @@ describe("antigravity-agy provider", () => {
           "RESOURCE_EXHAUSTED",
           { zeroQuotaDisplay: false, providerId: ANTIGRAVITY_AGY_PROVIDER_ID },
         );
-        const heldDuringShortCooldown = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const heldDuringShortCooldown = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(heldDuringShortCooldown, null);
         assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_GEMINI)?.activeAccountIndex, 0);
 
         // Once the short cooldown expires, requests stay on first@agy.test
         rotator.accounts[0].cooldownsByModel[AGY_QUOTA_POOL_GEMINI] = Date.now() - 1_000;
-        const resumed = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const resumed = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(resumed?.config.email, "first@agy.test");
         rotator.finishRequest(resumed, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
         // agy:claude stayed independently on second@agy.test throughout
-        const claudeStillSecond = await rotator.getActiveAccount("claude-sonnet-4-6", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const claudeStillSecond = await rotator.getActiveAccount("claude-sonnet-4-6", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(claudeStillSecond?.config.email, "second@agy.test");
         rotator.finishRequest(claudeStillSecond, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
 
@@ -1994,13 +2172,13 @@ describe("antigravity-agy provider", () => {
           "RESOURCE_EXHAUSTED",
           { zeroQuotaDisplay: false, providerId: ANTIGRAVITY_AGY_PROVIDER_ID },
         );
-        const rotatedOnLongCooldown = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const rotatedOnLongCooldown = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(rotatedOnLongCooldown?.config.email, "second@agy.test");
         rotator.finishRequest(rotatedOnLongCooldown, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
         // Once preferred account recovers, it is restored; if quota hits 0%, even 60s rotates
         rotator.accounts[0].cooldownsByModel[AGY_QUOTA_POOL_GEMINI] = Date.now() - 1_000;
-        const restored = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const restored = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(restored?.config.email, "first@agy.test");
         rotator.finishRequest(restored, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
@@ -2011,7 +2189,7 @@ describe("antigravity-agy provider", () => {
           "quota_exhausted",
           { providerId: ANTIGRAVITY_AGY_PROVIDER_ID },
         );
-        const rotatedOnZeroQuota = await rotator.getActiveAccount("gemini-3-flash", ANTIGRAVITY_AGY_PROVIDER_ID);
+        const rotatedOnZeroQuota = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(rotatedOnZeroQuota?.config.email, "second@agy.test");
         rotator.finishRequest(rotatedOnZeroQuota, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
       } finally {
@@ -2350,6 +2528,1301 @@ describe("antigravity-agy provider", () => {
       resolveRpc({ response: "done" });
       while (!(await reader.read()).done) {
         // drain
+      }
+    });
+
+    it("strips oversized thinking_signature (> 65536 bytes) while keeping valid signatures", () => {
+      const oversized = "A".repeat(AGY_MAX_THINKING_SIGNATURE_BYTES + 128);
+      const valid = "B".repeat(512);
+      const { request } = buildGetModelResponseRequest(
+        {
+          project: "",
+          model: "gemini-4-hydrogen-xhigh",
+          request: {
+            contents: [
+              { role: "user", parts: [{ text: "Step 1" }] },
+              {
+                role: "model",
+                parts: [
+                  { thought: true, text: "long thought", thoughtSignature: oversized },
+                  { functionCall: { id: "c1", name: "read_file", args: { path: "a.ts" } }, thoughtSignature: oversized },
+                ],
+              },
+              {
+                role: "user",
+                parts: [{ functionResponse: { id: "c1", name: "read_file", response: { ok: true } } }],
+              },
+              {
+                role: "model",
+                parts: [
+                  { thought: true, text: "short thought", thoughtSignature: valid },
+                  { functionCall: { id: "c2", name: "read_file", args: { path: "b.ts" } }, thoughtSignature: valid },
+                ],
+              },
+              {
+                role: "user",
+                parts: [{ functionResponse: { id: "c2", name: "read_file", response: { ok: true } } }],
+              },
+              { role: "user", parts: [{ text: "Final" }] },
+            ],
+          },
+        } as never,
+        "MODEL_GOOGLE_GEMINI_4_HYDROGEN_XHIGH",
+      );
+      const modelMsgs = (request.messages ?? []).filter(
+        (m) => m.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL",
+      );
+      assert.equal(modelMsgs.length, 2);
+      assert.equal(modelMsgs[0]?.thinkingSignature, undefined);
+      assert.equal(modelMsgs[0]?.toolCalls?.[0]?.thinkingSignature, undefined);
+      assert.equal(modelMsgs[1]?.thinkingSignature, valid);
+      assert.equal(modelMsgs[1]?.toolCalls?.[0]?.thinkingSignature, valid);
+    });
+
+    it("surfaces deferred post-header AGY 429 errors so withRotation marks the account exhausted and rotates", async () => {
+      let rejectRpc!: (err: unknown) => void;
+      const rpcPromise = new Promise<{ response: string }>((_resolve, reject) => {
+        rejectRpc = reject;
+      });
+      const { result: forwarded, completed } = await forwardUnaryWithPreheaderGrace({
+        rpcPromise,
+        endpoint: "https://127.0.0.1:43210",
+        model: "gemini-4-hydrogen-xhigh",
+        graceMs: 10,
+      });
+      assert.equal(forwarded.response.status, 200);
+      assert.equal(forwarded.getDeferredErrorResponse?.(), null);
+
+      const originalForward = antigravityAgyAdapter.forwardRequest;
+      const originalEnsureToken = antigravityAgyAdapter.ensureValidToken;
+      antigravityAgyAdapter.forwardRequest = async () => forwarded;
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+      const exhaustedCalls: Array<{ model: string; cooldownMs: number; reason: string; zeroQuotaDisplay?: boolean }> = [];
+      const account = {
+        config: {
+          email: "deferred-429@agy.test",
+          label: "deferred-429",
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, refreshToken: "rt" }],
+        },
+        quota: [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "Gemini Models",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 12,
+            resetTime: null,
+            timerType: "5h",
+          },
+        ],
+        cooldownsByModel: {},
+        inFlightRequests: 0,
+        inFlightByModel: {},
+        disabled: false,
+        flagged: false,
+      } as unknown as AccountRuntime;
+      const fakeRotator = {
+        getConfig: () => ({
+          routingPolicy: "sticky-quota",
+          maxRetries: 1,
+          accounts: [account.config],
+        }),
+        getAccountCount: () => 1,
+        getOllamaModels: () => [],
+        getCodexModels: () => [],
+        getAgyModels: () => ["gemini-4-hydrogen-xhigh"],
+        resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+        getActiveAccount: async () => account,
+        finishRequest: () => {},
+        recordRequest: () => {
+          throw new Error("recordRequest should not be called on deferred 429 error");
+        },
+        markExhausted: (
+          _acc: AccountRuntime,
+          model: string,
+          cooldownMs: number,
+          reason: string,
+          opts?: { zeroQuotaDisplay?: boolean },
+        ) => {
+          exhaustedCalls.push({ model, cooldownMs, reason, zeroQuotaDisplay: opts?.zeroQuotaDisplay });
+        },
+        recordProvider429: () => {},
+        rotateToNext: async () => null,
+        getConversationLink: () => null,
+        linkConversation: () => {},
+        recordProxyEvent: () => {},
+        getSafetyJitterMs: () => 0,
+        getGlobalDelayMs: () => 0,
+        recordUpstreamAttempt: () => {},
+        markError: () => {},
+      } as unknown as AccountRotator;
+
+      try {
+        const outcome = await withRotation(
+          fakeRotator,
+          "gemini-4-hydrogen-xhigh",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-xhigh",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => {
+            const reader = res.body!.getReader();
+            const first = await reader.read();
+            assert.equal(new TextDecoder().decode(first.value), ": keepalive\n\n");
+            rejectRpc(
+              new AgyRpcError(
+                "resource_exhausted",
+                "transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 3h19m15s.",
+              ),
+            );
+            try {
+              while (!(await reader.read()).done) {
+                // drain until error
+              }
+            } catch {
+              // expected stream error after deferred RPC rejection
+            }
+            return { streamError: "deferred 429" };
+          },
+        );
+        assert.equal(outcome.ok, true);
+        await completed;
+        assert.equal(exhaustedCalls.length, 1);
+        assert.equal(exhaustedCalls[0]?.zeroQuotaDisplay, true);
+        assert.ok(
+          exhaustedCalls[0]!.cooldownMs >= (3 * 3600 + 19 * 60) * 1000,
+          `expected parsed ~3h19m cooldown, got ${exhaustedCalls[0]!.cooldownMs}`,
+        );
+      } finally {
+        antigravityAgyAdapter.forwardRequest = originalForward;
+        antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
+      }
+    });
+
+    it("handles thrown deferred AgyRpcError 429 from non-streaming onSuccess as 429 exhaustion instead of markError/502", async () => {
+      const originalForward = antigravityAgyAdapter.forwardRequest;
+      const originalEnsureToken = antigravityAgyAdapter.ensureValidToken;
+      let rejectRpc!: (err: unknown) => void;
+      const rpcPromise = new Promise<never>((_resolve, reject) => {
+        rejectRpc = reject;
+      });
+      const deferred = forwardUnaryWithPreheaderGrace({
+        rpcPromise,
+        endpoint: "https://127.0.0.1:46001",
+        model: "gemini-4-hydrogen-medium",
+        graceMs: 5,
+      });
+
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+      antigravityAgyAdapter.forwardRequest = async () => {
+        const { result } = await deferred;
+        return result;
+      };
+
+      const exhaustedCalls: Array<{ model: string; cooldownMs: number; reason: string }> = [];
+      let markErrorCalls = 0;
+      const account = {
+        config: { email: "unary-429@example.com", type: "pro", tier: "pro" },
+        accessToken: "test-token",
+        tokenExpires: Date.now() + 60_000,
+        quota: [],
+        cooldownsByModel: {},
+        lastQuotaPoll: 0,
+        lastUsed: 0,
+        lastError: null,
+        consecutiveErrors: 0,
+        disabled: false,
+        flagged: false,
+        inFlightRequests: 0,
+        inFlightByModel: {},
+        healthScore: 1,
+        tokenBucket: { tokens: 50, lastRefillAt: Date.now() },
+      } as unknown as AccountRuntime;
+
+      const fakeRotator = {
+        getConfig: () => ({
+          routingPolicy: "sticky-quota",
+          maxRetries: 1,
+          accounts: [account.config],
+        }),
+        getAccountCount: () => 1,
+        getOllamaModels: () => [],
+        getCodexModels: () => [],
+        getAgyModels: () => ["gemini-4-hydrogen-medium"],
+        resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+        getActiveAccount: async () => account,
+        finishRequest: () => {},
+        recordRequest: () => false,
+        markExhausted: (_acc: AccountRuntime, model: string, cooldownMs: number, reason: string) => {
+          exhaustedCalls.push({ model, cooldownMs, reason });
+        },
+        recordProvider429: () => {},
+        rotateToNext: async () => null,
+        getRetryAfterMs: () => 60_000,
+        getConversationLink: () => null,
+        linkConversation: () => {},
+        recordProxyEvent: () => {},
+        getSafetyJitterMs: () => 0,
+        getGlobalDelayMs: () => 0,
+        recordUpstreamAttempt: () => {},
+        markError: () => {
+          markErrorCalls += 1;
+        },
+      } as unknown as AccountRotator;
+
+      try {
+        const outcome = await withRotation(
+          fakeRotator,
+          "gemini-4-hydrogen-medium",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-medium",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => {
+            setTimeout(() => {
+              rejectRpc(
+                new AgyRpcError(
+                  "resource_exhausted",
+                  "transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 3h25m57s.",
+                ),
+              );
+            }, 15);
+            return await res.text();
+          },
+        );
+        assert.equal(outcome.ok, false);
+        assert.equal(outcome.status, 429);
+        assert.equal(outcome.retryAfterMs, 60_000);
+        assert.equal(markErrorCalls, 0);
+        assert.equal(exhaustedCalls.length, 1);
+        assert.ok(exhaustedCalls[0]!.cooldownMs >= (3 * 3600 + 25 * 60) * 1000);
+      } finally {
+        antigravityAgyAdapter.forwardRequest = originalForward;
+        antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
+      }
+    });
+
+    it("defaults getAgyInferenceTimeoutMs to 240000ms and honors TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS", () => {
+      const prev = process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
+      try {
+        delete process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
+        assert.equal(getAgyInferenceTimeoutMs(), 240_000);
+        process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS = "300000";
+        assert.equal(getAgyInferenceTimeoutMs(), 300_000);
+        process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS = "invalid";
+        assert.equal(getAgyInferenceTimeoutMs(), 240_000);
+      } finally {
+        if (prev === undefined) delete process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
+        else process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS = prev;
+      }
+    });
+
+    it("recycleWorkerHandle evicts wedged handles and kills retired workers immediately on <=1 inFlight or repeated timeouts", async () => {
+      const vault = new AgyAccountVault();
+      const manager = new AgyLanguageServerManager(vault);
+      let killCount1 = 0;
+      const busyHandle: ManagedLsHandle = {
+        accountId: "acc-wedged",
+        port: 41001,
+        pid: 99001,
+        geminiDir: null,
+        mode: "file",
+        baseUrl: "https://127.0.0.1:41001",
+        csrfToken: "csrf-1",
+        lastUsedAt: Date.now(),
+        inFlight: 2,
+        consecutiveTimeouts: 0,
+        retired: false,
+        exited: false,
+        exitPromise: Promise.resolve(),
+        kill: async () => {
+          killCount1 += 1;
+          busyHandle.exited = true;
+        },
+      };
+      (manager as unknown as { workers: Map<string, ManagedLsHandle> }).workers.set("acc-wedged", busyHandle);
+
+      manager.recycleWorkerHandle("acc-wedged", busyHandle, "timeout 1");
+      assert.equal(
+        (manager as unknown as { workers: Map<string, ManagedLsHandle> }).workers.has("acc-wedged"),
+        false,
+      );
+      assert.equal(busyHandle.retired, true);
+      assert.equal(busyHandle.consecutiveTimeouts, 1);
+      assert.equal(killCount1, 0);
+
+      manager.recycleWorkerHandle("acc-wedged", busyHandle, "timeout 2");
+      assert.equal(busyHandle.consecutiveTimeouts, 2);
+      assert.equal(killCount1, 1);
+
+      let killCount2 = 0;
+      const singleHandle: ManagedLsHandle = {
+        ...busyHandle,
+        accountId: "acc-single",
+        pid: 99002,
+        inFlight: 1,
+        consecutiveTimeouts: 0,
+        retired: false,
+        exited: false,
+        kill: async () => {
+          killCount2 += 1;
+          singleHandle.exited = true;
+        },
+      };
+      (manager as unknown as { workers: Map<string, ManagedLsHandle> }).workers.set("acc-single", singleHandle);
+      manager.recycleWorkerHandle("acc-single", singleHandle, "timeout single");
+      assert.equal(
+        (manager as unknown as { workers: Map<string, ManagedLsHandle> }).workers.has("acc-single"),
+        false,
+      );
+      assert.equal(singleHandle.retired, true);
+      assert.equal(killCount2, 1);
+    });
+
+    it("forwardUnaryWithPreheaderGrace notifies onRpcError when deadline_exceeded settles after grace", async () => {
+      let rejectRpc!: (err: unknown) => void;
+      const rpcPromise = new Promise<never>((_resolve, reject) => {
+        rejectRpc = reject;
+      });
+      const seenErrors: unknown[] = [];
+      const { result, completed } = await forwardUnaryWithPreheaderGrace({
+        rpcPromise,
+        endpoint: "https://127.0.0.1:41002",
+        model: "gemini-4-hydrogen-medium",
+        graceMs: 5,
+        onRpcError: (err) => {
+          seenErrors.push(err);
+        },
+      });
+      assert.equal(result.response.status, 200);
+      rejectRpc(new AgyRpcError("deadline_exceeded", "timed out after 240000ms"));
+      await result.response.text().catch(() => "");
+      await completed;
+      assert.equal(seenErrors.length, 1);
+      assert.ok(seenErrors[0] instanceof AgyRpcError);
+      assert.equal((seenErrors[0] as AgyRpcError).connectCode, "deadline_exceeded");
+    });
+
+    it("withRotation does not count post-keepalive aborted streams as successful recordRequest", async () => {
+      const account = {
+        config: {
+          email: "aborted@example.com",
+          enabled: true,
+          type: "pro",
+          tier: "pro",
+          providers: { [ANTIGRAVITY_AGY_PROVIDER_ID]: {} },
+        },
+        accessToken: "test-token",
+        tokenExpires: Date.now() + 60_000,
+        quota: [],
+        cooldownsByModel: {},
+        lastQuotaPoll: 0,
+        lastUsed: 0,
+        lastError: null,
+        consecutiveErrors: 0,
+        disabled: false,
+        flagged: false,
+        inFlightRequests: 0,
+        inFlightByModel: {},
+        healthScore: 1,
+        tokenBucket: { tokens: 50, lastRefillAt: Date.now() },
+      } as unknown as AccountRuntime;
+      let recordRequestCalls = 0;
+      const logMessages: string[] = [];
+      const originalForward = antigravityAgyAdapter.forwardRequest;
+      const originalEnsureToken = antigravityAgyAdapter.ensureValidToken;
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+      antigravityAgyAdapter.forwardRequest = async () => ({
+        endpoint: "https://127.0.0.1:41999",
+        response: new Response(": keepalive\n\n", {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+      });
+      const fakeRotator = {
+        getConfig: () => ({
+          routingPolicy: "sticky-quota",
+          maxRetries: 1,
+          accounts: [account.config],
+        }),
+        getAccountCount: () => 1,
+        getOllamaModels: () => [],
+        getCodexModels: () => [],
+        getAgyModels: () => ["gemini-4-hydrogen-medium"],
+        resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+        getActiveAccount: async () => account,
+        finishRequest: () => {},
+        recordUpstreamAttempt: () => {},
+        getGlobalDelayMs: () => 0,
+        getSafetyJitterMs: () => 0,
+        getRetryAfterMs: () => 0,
+        recordProxyEvent: (msg: string) => {
+          logMessages.push(msg);
+        },
+        recordLatency: () => {},
+        markExhausted: () => {},
+        markError: () => {},
+        recordRequest: () => {
+          recordRequestCalls += 1;
+          return false;
+        },
+        rotateToNext: async () => {},
+      } as unknown as AccountRotator;
+
+      try {
+        const outcome = await withRotation(
+          fakeRotator,
+          "gemini-4-hydrogen-medium",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-medium",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => {
+            await res.text();
+            return { text: "", inputTokens: 0, outputTokens: 0, aborted: true };
+          },
+        );
+        assert.equal(outcome.ok, true, JSON.stringify(outcome));
+        assert.equal(recordRequestCalls, 0);
+        assert.ok(logMessages.some((m) => m.includes("status=499") && m.includes("client-aborted")));
+      } finally {
+        antigravityAgyAdapter.forwardRequest = originalForward;
+        antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
+      }
+    });
+
+    it("tracks per-account AGY model ownership, skips accounts lacking a model, and treats missing polled AGY pools as 0%", async () => {
+      await initDb();
+      await setCachedState({ modelAccounts: {}, accounts: {} });
+      agyModelCatalog.clearForTest();
+
+      const cfg = {
+        proxyPort: 51200,
+        requestsPerRotation: 0,
+        rotateOnQuotaDrop: 0,
+        quotaPollIntervalMs: 300_000,
+        routingPolicy: "sticky-quota",
+        providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
+        accounts: [
+          {
+            email: "no-neon@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-no-neon",
+                refreshToken: "rt-1",
+              },
+            ],
+          },
+          {
+            email: "has-neon@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-has-neon",
+                refreshToken: "rt-2",
+              },
+            ],
+          },
+        ],
+      } as unknown as Config;
+
+      let rotator: any;
+      let rotator2: any;
+      try {
+        rotator = new AccountRotator(cfg);
+        rotator.stopQuotaPolling();
+        rotator.ensureValidToken = async () => {};
+        rotator.ensureValidTokenForModel = async () => {};
+
+        const [acc0, acc1] = rotator.accounts;
+        acc0.lastQuotaPoll = Date.now();
+        acc0.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 7,
+            resetTime: null,
+            timerType: "5h",
+          },
+        ];
+        acc1.lastQuotaPoll = Date.now();
+        acc1.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 99,
+            resetTime: null,
+            timerType: "7d",
+          },
+          {
+            modelKey: AGY_QUOTA_POOL_CLAUDE,
+            displayName: "AGY Claude",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 98,
+            resetTime: null,
+            timerType: "7d",
+          },
+        ];
+
+        const noNeonEntries = extractModelsFromGetAvailableModelsResponse({
+          response: {
+            models: {
+              "gemini-4-hydrogen-xhigh": { model: "MODEL_PLACEHOLDER_M500" },
+            },
+          },
+        });
+        const hasNeonEntries = extractModelsFromGetAvailableModelsResponse({
+          response: {
+            models: {
+              "gemini-4-hydrogen-xhigh": { model: "MODEL_PLACEHOLDER_M500" },
+              "gemini-4-neon-xhigh": { model: "MODEL_PLACEHOLDER_M535" },
+            },
+          },
+        });
+        agyModelCatalog.updateModels([...noNeonEntries, ...hasNeonEntries]);
+        agyModelCatalog.setAccountModels(getAccountIdentity(acc0), noNeonEntries);
+        agyModelCatalog.setAccountModels(getAccountIdentity(acc1), hasNeonEntries);
+        rotator.setAgyModels(agyModelCatalog.getModelIds());
+
+        // Pin sticky-quota initially to acc0 (7% gemini)
+        const hydrogenAcc = await rotator.getActiveAccount(
+          "gemini-4-hydrogen-xhigh",
+          undefined,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(hydrogenAcc?.config.email, "no-neon@agy.test");
+        rotator.finishRequest(hydrogenAcc, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+        // Missing agy:claude pool after polling must evaluate to 0% and route to acc1
+        const statusBefore = rotator.getStatus();
+        assert.notEqual(statusBefore.activeAccounts[AGY_QUOTA_POOL_CLAUDE], "no-neon@agy.test");
+        const claudeAcc = await rotator.getActiveAccount(
+          AGY_QUOTA_POOL_CLAUDE,
+          undefined,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(claudeAcc?.config.email, "has-neon@agy.test");
+        rotator.finishRequest(claudeAcc, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+        // Pin gemini pool back to acc0 for neon check
+        rotator.modelState.set(AGY_QUOTA_POOL_GEMINI, {
+          activeAccountIndex: 0,
+          stickyAccountIndex: 0,
+          quotaAtRotationStart: 7,
+          requestsOnActiveAccount: 0,
+        });
+
+        // Account lacking gemini-4-neon-xhigh must not be picked
+        const neonAcc = await rotator.getActiveAccount(
+          "gemini-4-neon-xhigh",
+          undefined,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(neonAcc?.config.email, "has-neon@agy.test");
+        rotator.finishRequest(neonAcc, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+        // Verify persistence preserves per-account AGY ownership across restarts
+        await rotator.saveState();
+        const saved = getCachedState();
+        assert.ok(saved?.agyModelOwnership?.[getAccountIdentity(acc0)]);
+        assert.ok(saved?.agyModelOwnership?.[getAccountIdentity(acc1)]);
+
+        agyModelCatalog.clearForTest();
+        rotator2 = new AccountRotator(cfg);
+        rotator2.stopQuotaPolling();
+        assert.equal(
+          agyModelCatalog.accountHasModel(getAccountIdentity(acc0), "gemini-4-neon-xhigh"),
+          false,
+        );
+        assert.equal(
+          agyModelCatalog.accountHasModel(getAccountIdentity(acc1), "gemini-4-neon-xhigh"),
+          true,
+        );
+      } finally {
+        rotator?.stopQuotaPolling();
+        rotator2?.stopQuotaPolling();
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+        if (rotator2?.stateSaveTimer) {
+          clearTimeout(rotator2.stateSaveTimer);
+          rotator2.stateSaveTimer = null;
+        }
+        agyModelCatalog.clearForTest();
+        await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
+
+    it("excludes AGY account on 500 model-not-found without counting markError and rotates instead of self-rotating", async () => {
+      await initDb();
+      await setCachedState({ modelAccounts: {}, accounts: {} });
+      agyModelCatalog.clearForTest();
+      agyModelCatalog.updateModels([
+        {
+          id: "gemini-4-neon-xhigh",
+          modelEnum: "MODEL_PLACEHOLDER_M535",
+          displayName: "Gemini 4 Neon XHigh",
+          quotaPool: AGY_QUOTA_POOL_GEMINI,
+          contextWindow: 1_048_576,
+        },
+      ]);
+
+      const cfg = {
+        proxyPort: 51200,
+        requestsPerRotation: 0,
+        rotateOnQuotaDrop: 0,
+        quotaPollIntervalMs: 300_000,
+        routingPolicy: "sticky-quota",
+        providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
+        accounts: [
+          {
+            email: "first@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-first-500",
+                refreshToken: "rt-1",
+              },
+            ],
+          },
+          {
+            email: "second@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [
+              {
+                provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                providerAccountId: "sub-second-500",
+                refreshToken: "rt-2",
+              },
+            ],
+          },
+        ],
+      } as unknown as Config;
+
+      const origForward = antigravityAgyAdapter.forwardRequest;
+      const origEnsureToken = antigravityAgyAdapter.ensureValidToken;
+      let rotator: any;
+      const attemptedAccounts: string[] = [];
+      try {
+        rotator = new AccountRotator(cfg);
+        rotator.stopQuotaPolling();
+        rotator.ensureValidToken = async () => {};
+        rotator.ensureValidTokenForModel = async () => {};
+        for (const acc of rotator.accounts) {
+          acc.lastQuotaPoll = Date.now();
+          acc.quota = [
+            {
+              modelKey: AGY_QUOTA_POOL_GEMINI,
+              displayName: "AGY Gemini",
+              providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+              percentRemaining: 80,
+              resetTime: null,
+              timerType: "5h",
+            },
+          ];
+        }
+        rotator.setAgyModels(["gemini-4-neon-xhigh"]);
+
+        // First confirm rotateToNext does NOT self-rotate back to shared acc0
+        const firstLease = await rotator.getActiveAccount(
+          "gemini-4-neon-xhigh",
+          undefined,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(firstLease?.config.email, "first@agy.test");
+        rotator.finishRequest(firstLease, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+        const forcedNext = await rotator.rotateToNext(
+          "gemini-4-neon-xhigh",
+          rotator.accounts[0],
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(forcedNext?.config.email, "second@agy.test");
+
+        // Pin back to acc0 without per-account ownership (acc0 unknown)
+        rotator.modelState.set(AGY_QUOTA_POOL_GEMINI, {
+          activeAccountIndex: 0,
+          stickyAccountIndex: 0,
+          quotaAtRotationStart: 80,
+          requestsOnActiveAccount: 0,
+        });
+
+        antigravityAgyAdapter.ensureValidToken = async () => {};
+        antigravityAgyAdapter.forwardRequest = async (acc) => {
+          attemptedAccounts.push(acc.config.email);
+          if (acc.config.email === "first@agy.test") {
+            return {
+              endpoint: "https://127.0.0.1:38939",
+              response: new Response(
+                JSON.stringify({
+                  error: {
+                    code: 500,
+                    message:
+                      "unknown model key MODEL_PLACEHOLDER_M535: model not found (error ID: abc)",
+                    status: "UNKNOWN",
+                  },
+                }),
+                { status: 500, headers: { "content-type": "application/json" } },
+              ),
+            };
+          }
+          return {
+            endpoint: "https://127.0.0.1:38940",
+            response: new Response(
+              'data: {"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}\n\n',
+              { status: 200, headers: { "content-type": "text/event-stream" } },
+            ),
+          };
+        };
+
+        const outcome = await withRotation(
+          rotator,
+          "gemini-4-neon-xhigh",
+          {},
+          {
+            project: "",
+            model: "gemini-4-neon-xhigh",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => ({ text: await res.text() }),
+        );
+        assert.equal(outcome.ok, true, JSON.stringify(outcome));
+        assert.deepEqual(attemptedAccounts, ["first@agy.test", "second@agy.test"]);
+        assert.equal(
+          rotator.accounts[0].consecutiveErrors,
+          0,
+          "model-not-found must not penalize consecutiveErrors",
+        );
+        assert.equal(
+          agyModelCatalog.accountHasModel(
+            getAccountIdentity(rotator.accounts[0]),
+            "gemini-4-neon-xhigh",
+          ),
+          false,
+        );
+      } finally {
+        antigravityAgyAdapter.forwardRequest = origForward;
+        antigravityAgyAdapter.ensureValidToken = origEnsureToken;
+        rotator?.stopQuotaPolling();
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+        agyModelCatalog.clearForTest();
+        await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
+
+    it("rotates claude and gemini independently prioritizing confirmed model first then soonest weekly reset", async () => {
+      await initDb();
+      await setCachedState({ modelAccounts: {}, accounts: {} });
+      agyModelCatalog.clearForTest();
+
+      const now = Date.now();
+      const isoInHours = (h: number) => new Date(now + h * 3600_000).toISOString();
+
+      const cfg = {
+        proxyPort: 51200,
+        requestsPerRotation: 0,
+        rotateOnQuotaDrop: 0,
+        quotaPollIntervalMs: 300_000,
+        routingPolicy: "sticky-quota",
+        providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
+        accounts: [
+          {
+            email: "free-late@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "free",
+            credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, providerAccountId: "sub-fl", refreshToken: "rt-fl" }],
+          },
+          {
+            email: "pro-unprobed-sooner@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, providerAccountId: "sub-pu", refreshToken: "rt-pu" }],
+          },
+          {
+            email: "pro-confirmed-later@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, providerAccountId: "sub-pc", refreshToken: "rt-pc" }],
+          },
+          {
+            email: "claude-soonest@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, providerAccountId: "sub-cs", refreshToken: "rt-cs" }],
+          },
+        ],
+      } as unknown as Config;
+
+      let rotator: any;
+      try {
+        rotator = new AccountRotator(cfg);
+        rotator.stopQuotaPolling();
+        rotator.ensureValidToken = async () => {};
+        rotator.ensureValidTokenForModel = async () => {};
+
+        const [freeLate, proUnprobed, proConfirmed, claudeSoonest] = rotator.accounts;
+        // acc0: free tier, confirmed gemini-4-neon-high, weekly reset in 96h, 5h reset in 1h (5h must NOT beat sooner weekly!)
+        freeLate.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 40,
+            resetTime: isoInHours(1),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 40, resetTime: isoInHours(96), durationMs: 7 * 24 * 3600_000, active: true },
+              { id: "5h", window: "5h", label: "5h", percentRemaining: 90, resetTime: isoInHours(1), durationMs: 5 * 3600_000, active: true },
+            ],
+          },
+        ];
+        // acc1: unprobed (null ownership), weekly reset in 2h
+        proUnprobed.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 80,
+            resetTime: isoInHours(2),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 80, resetTime: isoInHours(2), durationMs: 7 * 24 * 3600_000, active: true },
+            ],
+          },
+          {
+            modelKey: AGY_QUOTA_POOL_CLAUDE,
+            displayName: "AGY Claude",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 90,
+            resetTime: isoInHours(36),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 90, resetTime: isoInHours(36), durationMs: 7 * 24 * 3600_000, active: true },
+            ],
+          },
+        ];
+        // acc2: confirmed gemini-4-neon-high + claude-sonnet-5-5-high, weekly reset in 10h
+        proConfirmed.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 60,
+            resetTime: isoInHours(10),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 60, resetTime: isoInHours(10), durationMs: 7 * 24 * 3600_000, active: true },
+              { id: "5h", window: "5h", label: "5h", percentRemaining: 100, resetTime: null, durationMs: 5 * 3600_000, active: false },
+            ],
+          },
+          {
+            modelKey: AGY_QUOTA_POOL_CLAUDE,
+            displayName: "AGY Claude",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 70,
+            resetTime: isoInHours(24),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 70, resetTime: isoInHours(24), durationMs: 7 * 24 * 3600_000, active: true },
+            ],
+          },
+        ];
+        // acc3: gemini 0%, confirmed claude-sonnet-5-5-high with soonest weekly reset (3h)
+        claudeSoonest.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 0,
+            resetTime: isoInHours(3),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 0, resetTime: isoInHours(3), durationMs: 7 * 24 * 3600_000, active: true },
+            ],
+          },
+          {
+            modelKey: AGY_QUOTA_POOL_CLAUDE,
+            displayName: "AGY Claude",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 38,
+            resetTime: isoInHours(3),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 38, resetTime: isoInHours(3), durationMs: 7 * 24 * 3600_000, active: true },
+            ],
+          },
+        ];
+
+        const confirmedEntries = extractModelsFromGetAvailableModelsResponse({
+          response: {
+            models: {
+              "gemini-4-neon-high": { model: "MODEL_GOOGLE_GEMINI_4_NEON_HIGH" },
+              "claude-sonnet-5-5-high": { model: "MODEL_CLAUDE_SONNET_5_5_HIGH" },
+            },
+          },
+        });
+        agyModelCatalog.updateModels(confirmedEntries);
+        agyModelCatalog.setAccountModels(getAccountIdentity(freeLate), confirmedEntries);
+        agyModelCatalog.setAccountModels(getAccountIdentity(proConfirmed), confirmedEntries);
+        agyModelCatalog.setAccountModels(getAccountIdentity(claudeSoonest), confirmedEntries);
+        rotator.setAgyModels(agyModelCatalog.getModelIds());
+
+        // For gemini-4-neon-high: confirmed acc2 (10h weekly) beats unprobed acc1 (2h weekly) AND beats confirmed free acc0 (96h weekly even with 1h 5h window)
+        const pickedGem = await rotator.getActiveAccount("gemini-4-neon-high", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(pickedGem?.config.email, "pro-confirmed-later@agy.test");
+        rotator.finishRequest(pickedGem, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+        // Independently for claude-sonnet-5-5-high: picks claude-soonest (3h weekly) without disturbing agy:gemini pin on acc2
+        const pickedClaude = await rotator.getActiveAccount("claude-sonnet-5-5-high", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(pickedClaude?.config.email, "claude-soonest@agy.test");
+        rotator.finishRequest(pickedClaude, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_GEMINI)?.activeAccountIndex, 2);
+        assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_CLAUDE)?.activeAccountIndex, 3);
+
+        // If all confirmed accounts exhaust gemini, falls back to unprobed acc1 cleanly
+        freeLate.quota[0].percentRemaining = 0;
+        proConfirmed.quota[0].percentRemaining = 0;
+        const fallbackGem = await rotator.getActiveAccount("gemini-4-neon-high", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(fallbackGem?.config.email, "pro-unprobed-sooner@agy.test");
+        rotator.finishRequest(fallbackGem, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+      } finally {
+        rotator?.stopQuotaPolling();
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+        agyModelCatalog.clearForTest();
+        await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
+
+    it("detects revoked AGY auth on proto3 omitted hasValidAuth, internal 500 not-logged-in errors, and surfaces re-auth in refreshAccountQuota", async () => {
+      // 1. mapRpcErrorToResponse converts internal 500 "You are not logged into Antigravity." to 401 UNAUTHENTICATED
+      const internalNotLoggedIn = new AgyRpcError(
+        "internal",
+        "internal: failed to get load code assist response: error getting token source: You are not logged into Antigravity. (error ID: abc)",
+      );
+      assert.equal(isAgyAuthExpiredError(internalNotLoggedIn.message, internalNotLoggedIn.connectCode), true);
+      const mapped = mapRpcErrorToResponse(internalNotLoggedIn);
+      assert.equal(mapped.status, 401);
+      const mappedBody = (await mapped.json()) as { error?: { code?: number; status?: string } };
+      assert.equal(mappedBody.error?.code, 401);
+      assert.equal(mappedBody.error?.status, "UNAUTHENTICATED");
+
+      // 2. fetchAgyQuota marks provider invalid on proto3 empty authResult: {} (hasValidAuth omitted = false)
+      let mode: "empty-auth" | "internal-500-quota" = "empty-auth";
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const method = (req.url ?? "").split("/").pop() ?? "";
+          if (method === "GetAuthStatus") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify(
+                mode === "empty-auth"
+                  ? { authResult: {} }
+                  : { authResult: { hasValidAuth: true } },
+              ),
+            );
+            return;
+          }
+          if (method === "GetUserStatus") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                userStatus: {
+                  cascadeModelConfigData: {
+                    errorMessage: "error getting token source: You are not logged into Antigravity.",
+                  },
+                },
+              }),
+            );
+            return;
+          }
+          if (method === "GetAvailableModels") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ response: {} }));
+            return;
+          }
+          if (method === "RetrieveUserQuotaSummary") {
+            res.writeHead(500, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                code: "internal",
+                message:
+                  "internal: failed to get load code assist response: error getting token source: You are not logged into Antigravity.",
+              }),
+            );
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = (server.address() as { port: number }).port;
+      const lsManager = getAgyLanguageServerManager();
+      const origWithHandle = lsManager.withHandle.bind(lsManager);
+      (lsManager as unknown as { withHandle: typeof lsManager.withHandle }).withHandle = async (
+        _acc,
+        fn,
+      ) =>
+        fn(
+          {
+            accountId: "sub-revoked",
+            baseUrl: `http://127.0.0.1:${port}`,
+            csrfToken: "csrf-revoked",
+            port,
+            pid: 99999,
+            geminiDir: null,
+            mode: "file",
+            lastUsedAt: Date.now(),
+            inFlight: 1,
+            exited: false,
+            exitPromise: Promise.resolve(),
+            kill: async () => undefined,
+          } as ManagedLsHandle,
+          { sub: "sub-revoked", email: "revoked@agy.test", credential: {}, authenticated_at: 0, requires_reauth: false },
+        );
+
+      const makeAccount = (): AccountRuntime => ({
+        config: {
+          email: "revoked@agy.test",
+          refreshToken: "",
+          projectId: "",
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          credentials: [
+            {
+              provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+              providerAccountId: "sub-revoked",
+              refreshToken: "rt-revoked",
+            },
+          ],
+        },
+        accessToken: null,
+        tokenExpires: 0,
+        requestsSinceRotation: 0,
+        totalRequests: 0,
+        cooldownsByModel: {},
+        quotaExhaustedAt: 0,
+        quota: [],
+        lastQuotaPoll: 0,
+        lastUsed: 0,
+        lastError: null,
+        consecutiveErrors: 0,
+        disabled: false,
+        flagged: false,
+        inFlightRequests: 0,
+        inFlightByModel: {},
+        healthScore: 1,
+        tokenBucket: { tokens: 15, lastRefillAt: Date.now() },
+        allowFreshWindowStartsOverride: false,
+        dailyRequestCount: 0,
+        dailyRequestDay: "2026-12-12",
+      });
+
+      try {
+        const invalidCalls: Array<{ providerId: string; reason: string }> = [];
+        const baseCtx = {
+          log: () => {},
+          markFlagged: () => {},
+          reportQuotaPollFlag: () => {},
+          markProviderInvalid: (_acc: AccountRuntime, providerId: string, reason: string) => {
+            invalidCalls.push({ providerId, reason });
+          },
+          setProviderCooldown: () => {},
+        };
+
+        // Case A: proto3 omitted hasValidAuth ({ authResult: {} })
+        mode = "empty-auth";
+        await fetchAgyQuota(makeAccount(), { ...baseCtx, refreshMode: "full", forceRefresh: true });
+        assert.equal(invalidCalls.length, 1);
+        assert.equal(invalidCalls[0]?.providerId, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.match(invalidCalls[0]?.reason ?? "", /re-login|expired/i);
+
+        // Case B: GetAuthStatus says true, but RetrieveUserQuotaSummary throws internal 500 "You are not logged into Antigravity."
+        invalidCalls.length = 0;
+        mode = "internal-500-quota";
+        await fetchAgyQuota(makeAccount(), { ...baseCtx, refreshMode: "full", forceRefresh: true });
+        assert.equal(invalidCalls.length, 1);
+        assert.equal(invalidCalls[0]?.providerId, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.match(invalidCalls[0]?.reason ?? "", /not logged into Antigravity|expired/i);
+
+        // Case C: rotator.refreshAccountQuota surfaces the re-auth error message instead of generic text
+        mode = "empty-auth";
+        const origEnsureValid = antigravityAgyAdapter.ensureValidToken;
+        antigravityAgyAdapter.ensureValidToken = async () => undefined;
+        let rotator: any;
+        try {
+          rotator = new AccountRotator({
+            proxyPort: 51200,
+            bindHost: "127.0.0.1",
+            routingPolicy: "sticky-quota",
+            requestsPerRotation: 0,
+            rotateOnQuotaDrop: 0,
+            quotaPollIntervalMs: 900_000,
+            accounts: [makeAccount().config],
+          } as unknown as Config);
+          rotator.stopQuotaPolling();
+          const result = await rotator.refreshAccountQuota("revoked@agy.test");
+          assert.equal(result.ok, false);
+          assert.match(result.error ?? "", /re-login|expired/i);
+          assert.ok(rotator.accounts[0].invalidProviders?.[ANTIGRAVITY_AGY_PROVIDER_ID]);
+        } finally {
+          antigravityAgyAdapter.ensureValidToken = origEnsureValid;
+          rotator?.stopQuotaPolling();
+          if (rotator?.stateSaveTimer) {
+            clearTimeout(rotator.stateSaveTimer);
+            rotator.stateSaveTimer = null;
+          }
+          await setCachedState({ modelAccounts: {}, accounts: {} });
+        }
+      } finally {
+        (lsManager as unknown as { withHandle: typeof lsManager.withHandle }).withHandle = origWithHandle;
+        server.close();
+      }
+    });
+
+    it("uses weekly resetTime (not 5h) for summary and cooldown when weekly limit is 0% and 5h has remaining quota", async () => {
+      const now = Date.parse("2026-12-12T11:25:00Z");
+      const reset5h = "2026-12-12T15:41:48Z";
+      const resetWeekly = "2026-12-13T21:33:27Z";
+
+      // 1. parseRetrieveUserQuotaSummary selects weekly reset when weekly=0% and 5h=95%
+      const rows = parseRetrieveUserQuotaSummary(
+        {
+          response: {
+            groups: [
+              {
+                displayName: "Gemini Models",
+                buckets: [
+                  { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0, resetTime: resetWeekly },
+                  { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.95, resetTime: reset5h },
+                ],
+              },
+            ],
+          },
+        },
+        now,
+      );
+      assert.equal(rows[0]?.percentRemaining, 0);
+      assert.equal(rows[0]?.timerType, "7d");
+      assert.equal(rows[0]?.resetTime, resetWeekly);
+
+      // 2. When BOTH weekly=0% and 5h=0%, latest blocking window (weekly) still wins
+      const bothZero = parseRetrieveUserQuotaSummary(
+        {
+          response: {
+            groups: [
+              {
+                displayName: "Gemini Models",
+                buckets: [
+                  { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0, resetTime: resetWeekly },
+                  { bucketId: "gemini-5h", window: "5h", remainingFraction: 0, resetTime: reset5h },
+                ],
+              },
+            ],
+          },
+        },
+        now,
+      );
+      assert.equal(bothZero[0]?.resetTime, resetWeekly);
+      assert.equal(bothZero[0]?.timerType, "7d");
+
+      // 3. markExhausted and reconcileExpiredQuotaWindows keep/heal cooldown to the weekly reset
+      let rotator: any;
+      try {
+        rotator = new AccountRotator({
+          proxyPort: 51200,
+          bindHost: "127.0.0.1",
+          routingPolicy: "sticky-quota",
+          requestsPerRotation: 0,
+          rotateOnQuotaDrop: 0,
+          quotaPollIntervalMs: 900_000,
+          accounts: [
+            {
+              email: "weekly-zero@agy.test",
+              refreshToken: "",
+              projectId: "",
+              provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+              credentials: [
+                {
+                  provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                  providerAccountId: "sub-weekly-zero",
+                  refreshToken: "rt-weekly-zero",
+                },
+              ],
+            },
+          ],
+        } as unknown as Config);
+        rotator.stopQuotaPolling();
+        const futureNow = Date.now();
+        const future5h = new Date(futureNow + 4 * 3600_000).toISOString();
+        const futureWeeklyMs = futureNow + 34 * 3600_000;
+        const futureWeekly = new Date(futureWeeklyMs).toISOString();
+        rotator.accounts[0].quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "Gemini Models",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 0,
+            resetTime: future5h,
+            timerType: "7d",
+            windows: [
+              { id: "gemini-weekly", window: "weekly", label: "Weekly", percentRemaining: 0, resetTime: futureWeekly, durationMs: 7 * 24 * 3600_000, active: true },
+              { id: "gemini-5h", window: "5h", label: "5h", percentRemaining: 95, resetTime: future5h, durationMs: 5 * 3600_000, active: true },
+            ],
+          },
+        ];
+        rotator.accounts[0].cooldownsByModel[AGY_QUOTA_POOL_GEMINI] = Date.parse(future5h);
+
+        // getStatus() runs reconcileExpiredQuotaWindows -> heals both resetTime and cooldownsByModel to weekly
+        const status = rotator.getStatus();
+        const accStatus = status.accounts.find((a: any) => a.email === "weekly-zero@agy.test");
+        assert.equal(accStatus?.quota[0]?.resetTime, futureWeekly);
+        assert.equal(accStatus?.cooldownsByModel[AGY_QUOTA_POOL_GEMINI], futureWeeklyMs);
+
+        // markExhausted with 34h cooldown does not let an active 5h window overwrite quota.resetTime back to 4h
+        rotator.markExhausted(rotator.accounts[0], AGY_QUOTA_POOL_GEMINI, 34 * 3600_000, "RESOURCE_EXHAUSTED", {
+          providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+          zeroQuotaDisplay: true,
+        });
+        assert.ok(
+          Date.parse(rotator.accounts[0].quota[0].resetTime) >= futureNow + 33 * 3600_000,
+          `expected weekly resetTime, got ${rotator.accounts[0].quota[0].resetTime}`,
+        );
+      } finally {
+        rotator?.stopQuotaPolling();
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+        await setCachedState({ modelAccounts: {}, accounts: {} });
       }
     });
   });

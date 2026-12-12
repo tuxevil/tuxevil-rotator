@@ -3,7 +3,9 @@
 // `GetAvailableModels`, `RetrieveUserQuotaSummary`), with an optional fallback
 // parser for `agy usage --json` (exact port of cc-switch's subscription_agy.rs).
 
+import { getAccountIdentity } from "../../account-identity.js";
 import { observeQuota } from "../../quota-observation.js";
+import { resolveQuotaSummaryResetTime } from "../../quota-reset.js";
 import type { AccountRuntime, AntigravitySanction, ModelQuota, QuotaWindow } from "../../types.js";
 import type { QuotaFetchContext } from "../adapter.js";
 import { formatQuotaResetRemaining, sortQuotaPools } from "../credential-helpers.js";
@@ -20,6 +22,7 @@ import {
   getAuthStatus,
   getAvailableModels,
   getUserStatus,
+  isAgyAuthExpiredError,
   retrieveUserQuotaSummary,
   type LsRetrieveUserQuotaSummaryResponse,
 } from "./ls-client.js";
@@ -186,14 +189,19 @@ function buildRowsFromGroups(groups: RawGroup[], now = Date.now()): ModelQuota[]
     const dominant = windows.reduce((best, w) => {
       if (w.percentRemaining < best.percentRemaining) return w;
       if (w.percentRemaining > best.percentRemaining) return best;
+      if (w.percentRemaining === 0 && best.percentRemaining === 0) {
+        const wReset = w.resetTime ? Date.parse(w.resetTime) : -Infinity;
+        const bestReset = best.resetTime ? Date.parse(best.resetTime) : -Infinity;
+        if (Number.isFinite(wReset) && Number.isFinite(bestReset) && wReset !== bestReset) {
+          return wReset > bestReset ? w : best;
+        }
+        return (w.durationMs ?? -Infinity) > (best.durationMs ?? -Infinity) ? w : best;
+      }
       if (w.active !== best.active) return w.active ? w : best;
       return (w.durationMs ?? Infinity) < (best.durationMs ?? Infinity) ? w : best;
     }, windows[0]);
 
-    const earliestReset = windows
-      .map((w) => w.resetTime)
-      .filter((r): r is string => Boolean(r))
-      .sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
+    const summaryReset = resolveQuotaSummaryResetTime(windows);
 
     const timerType = classifyTimerType(
       dominant.window,
@@ -208,7 +216,7 @@ function buildRowsFromGroups(groups: RawGroup[], now = Date.now()): ModelQuota[]
       windows,
       ...(info.description ? { groupDescription: info.description } : {}),
       percentRemaining: dominant.percentRemaining,
-      resetTime: earliestReset,
+      resetTime: summaryReset,
       timerType,
     };
     row.observation = observeQuota(row, now, "derived", "reported");
@@ -352,10 +360,12 @@ export async function fetchAgyQuota(
   ctx: QuotaFetchContext,
 ): Promise<void> {
   const lsManager = getAgyLanguageServerManager();
+  const accountId = getAccountIdentity(account);
   const quotaOnly =
     ctx.refreshMode === "quota-only" &&
     account.lastQuotaPoll > 0 &&
-    agyModelCatalog.getModelIds().length > 0;
+    agyModelCatalog.getModelIds().length > 0 &&
+    agyModelCatalog.hasAccountOwnership(accountId);
   const forceRefresh = ctx.forceRefresh === true;
   try {
     await lsManager.withHandle(account, async (handle) => {
@@ -416,21 +426,45 @@ export async function fetchAgyQuota(
             return;
           }
         }
-        if (authResult.hasValidAuth === false) {
+        if (authResult.hasValidAuth !== true || authResult.headlessAuthRequired) {
+          lsManager.recycleWorkerHandle(handle.accountId, handle, "auth expired");
           ctx.markProviderInvalid?.(
             account,
             ANTIGRAVITY_AGY_PROVIDER_ID,
-            authResult.uiMessage || "Antigravity AGY authentication expired; re-login required",
+            authResult.uiMessage ||
+              authResult.generalError?.message ||
+              "Antigravity AGY authentication expired; re-login required",
           );
           return;
         }
       }
 
+      const swallowNonAuthError = (err: unknown): null => {
+        if (
+          err instanceof AgyRpcError &&
+          (err.httpStatus === 401 || isAgyAuthExpiredError(err.message, err.connectCode))
+        ) {
+          throw err;
+        }
+        return null;
+      };
+
       const [userStatusRes, modelsRes, quotaRes] = await Promise.all([
-        getUserStatus(handle).catch(() => null),
-        getAvailableModels(handle, forceRefresh).catch(() => null),
-        retrieveUserQuotaSummary(handle, forceRefresh).catch(() => null),
+        getUserStatus(handle).catch(swallowNonAuthError),
+        getAvailableModels(handle, forceRefresh).catch(swallowNonAuthError),
+        retrieveUserQuotaSummary(handle, forceRefresh),
       ]);
+
+      const userStatusError = userStatusRes?.userStatus?.cascadeModelConfigData?.errorMessage;
+      if (isAgyAuthExpiredError(userStatusError)) {
+        lsManager.recycleWorkerHandle(handle.accountId, handle, "auth expired");
+        ctx.markProviderInvalid?.(
+          account,
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+          `Antigravity AGY authentication expired (${userStatusError}); re-login required`,
+        );
+        return;
+      }
 
       const rawTier =
         authResult?.licenseType ||
@@ -447,6 +481,7 @@ export async function fetchAgyQuota(
         const entries = extractModelsFromGetAvailableModelsResponse(modelsRes);
         if (entries.length > 0) {
           agyModelCatalog.updateModels(entries);
+          agyModelCatalog.setAccountModels(accountId, entries);
         }
       }
 
@@ -466,11 +501,18 @@ export async function fetchAgyQuota(
           return;
         }
       }
-      if (err.httpStatus === 401 || err.httpStatus === 403) {
+      if (
+        err.httpStatus === 401 ||
+        err.httpStatus === 403 ||
+        isAgyAuthExpiredError(err.message, err.connectCode)
+      ) {
+        lsManager.invalidateAccountWorker(account, "auth expired");
         ctx.markProviderInvalid?.(
           account,
           ANTIGRAVITY_AGY_PROVIDER_ID,
-          `Antigravity AGY returned ${err.connectCode}: ${err.message}`,
+          isAgyAuthExpiredError(err.message, err.connectCode)
+            ? `Antigravity AGY authentication expired (${err.message}); re-login required`
+            : `Antigravity AGY returned ${err.connectCode}: ${err.message}`,
         );
         return;
       }

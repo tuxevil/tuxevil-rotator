@@ -29,15 +29,34 @@ export function resolveAgyQuotaPool(modelId: string): string {
   return AGY_QUOTA_POOL_GEMINI;
 }
 
+export function isUnsupportedAgyChatModel(modelId: string, displayName?: string): boolean {
+  const id = modelId.trim().toLowerCase();
+  if (!id) return true;
+  if (/(?:^|[-_/])(?:nano-banana|imagen|image-gen|image-generation)(?:$|[-_/0-9])/i.test(id)) {
+    return true;
+  }
+  if (displayName && /\b(?:nano\s*banana|image\s+generation)\b/i.test(displayName)) {
+    return true;
+  }
+  return false;
+}
+
 export class AgyModelCatalog {
   private readonly byId = new Map<string, AgyModelEntry>();
+  private readonly accountModels = new Map<string, Set<string>>();
+  private readonly accountMissingModels = new Map<string, Map<string, number>>();
+
+  private normalizeId(id: string): string {
+    return id.trim().replace(/^models\//i, "").toLowerCase();
+  }
 
   updateModels(entries: AgyModelEntry[]): void {
     for (const entry of entries) {
       const id = entry.id.trim();
-      if (!id) continue;
-      const existing = this.byId.get(id.toLowerCase());
-      this.byId.set(id.toLowerCase(), {
+      if (!id || isUnsupportedAgyChatModel(id, entry.displayName)) continue;
+      const key = this.normalizeId(id);
+      const existing = this.byId.get(key);
+      this.byId.set(key, {
         ...existing,
         ...entry,
         id,
@@ -45,8 +64,101 @@ export class AgyModelCatalog {
     }
   }
 
+  setAccountModels(accountId: string, entries: readonly AgyModelEntry[]): void {
+    if (!accountId) return;
+    const ids = new Set<string>();
+    const missingMap = this.accountMissingModels.get(accountId);
+    for (const entry of entries) {
+      const rawId = entry.id.trim();
+      if (!rawId || isUnsupportedAgyChatModel(rawId, entry.displayName)) continue;
+      const clean = this.normalizeId(rawId);
+      if (!clean) continue;
+      ids.add(clean);
+      missingMap?.delete(clean);
+    }
+    if (missingMap && missingMap.size === 0) {
+      this.accountMissingModels.delete(accountId);
+    }
+    if (ids.size > 0) {
+      this.accountModels.set(accountId, ids);
+    }
+  }
+
+  hasAccountOwnership(accountId: string): boolean {
+    return Boolean(accountId) && this.accountModels.has(accountId);
+  }
+
+  markAccountModelMissing(
+    accountId: string,
+    modelId: string,
+    ttlMs = 6 * 60 * 60 * 1000,
+    now = Date.now(),
+  ): void {
+    const clean = this.normalizeId(modelId);
+    if (!accountId || !clean) return;
+    let missingMap = this.accountMissingModels.get(accountId);
+    if (!missingMap) {
+      missingMap = new Map<string, number>();
+      this.accountMissingModels.set(accountId, missingMap);
+    }
+    missingMap.set(clean, now + Math.max(1_000, ttlMs));
+    this.accountModels.get(accountId)?.delete(clean);
+  }
+
+  accountHasModel(accountId: string, modelId: string, now = Date.now()): boolean | null {
+    const clean = this.normalizeId(modelId);
+    if (!accountId || !clean) return null;
+    const missingMap = this.accountMissingModels.get(accountId);
+    if (missingMap) {
+      const expiresAt = missingMap.get(clean);
+      if (expiresAt !== undefined) {
+        if (expiresAt > now) return false;
+        missingMap.delete(clean);
+        if (missingMap.size === 0) {
+          this.accountMissingModels.delete(accountId);
+        }
+      }
+    }
+    const owned = this.accountModels.get(accountId);
+    if (owned) {
+      return owned.has(clean);
+    }
+    return null;
+  }
+
+  getPersistedAccountOwnership(validAccountIds: Iterable<string>): Record<string, string[]> {
+    const valid = new Set(validAccountIds);
+    const result: Record<string, string[]> = {};
+    for (const [accountId, models] of this.accountModels.entries()) {
+      if (!valid.has(accountId) || models.size === 0) continue;
+      result[accountId] = Array.from(models).sort();
+    }
+    return result;
+  }
+
+  restorePersistedAccountOwnership(
+    ownership: Record<string, string[]> | undefined,
+    validAccountIds: Iterable<string>,
+  ): void {
+    if (!ownership || typeof ownership !== "object") return;
+    const valid = new Set(validAccountIds);
+    for (const [accountId, modelIds] of Object.entries(ownership)) {
+      if (!valid.has(accountId) || !Array.isArray(modelIds)) continue;
+      const ids = new Set<string>();
+      for (const rawId of modelIds) {
+        if (typeof rawId !== "string") continue;
+        const clean = this.normalizeId(rawId);
+        if (!clean || isUnsupportedAgyChatModel(clean)) continue;
+        ids.add(clean);
+      }
+      if (ids.size > 0) {
+        this.accountModels.set(accountId, ids);
+      }
+    }
+  }
+
   getModel(id: string): AgyModelEntry | undefined {
-    const clean = id.trim().replace(/^models\//i, "").toLowerCase();
+    const clean = this.normalizeId(id);
     return this.byId.get(clean);
   }
 
@@ -72,6 +184,8 @@ export class AgyModelCatalog {
 
   clearForTest(): void {
     this.byId.clear();
+    this.accountModels.clear();
+    this.accountMissingModels.clear();
   }
 }
 
@@ -85,6 +199,7 @@ function toCatalogEntry(opt: LsModelOption): AgyModelEntry | null {
   if (!rawId) return null;
   const modelEnum = opt.model ?? rawId;
   const displayName = opt.displayName?.trim() || rawId;
+  if (isUnsupportedAgyChatModel(rawId, displayName)) return null;
   return {
     id: rawId,
     modelEnum,
@@ -129,6 +244,7 @@ export function extractModelsFromGetAvailableModelsResponse(
     const modelEnum =
       info?.model !== undefined && info.model !== "" ? info.model : id;
     const displayName = info?.displayName?.trim() || id;
+    if (isUnsupportedAgyChatModel(id, displayName)) continue;
     const contextWindow =
       typeof info?.maxTokens === "number" && info.maxTokens > 0
         ? info.maxTokens
@@ -170,6 +286,7 @@ export function parseAgyCliModelsOutput(stdout: string): AgyModelEntry[] {
       for (const item of list) {
         if (typeof item === "string" && item.trim()) {
           const id = item.trim();
+          if (isUnsupportedAgyChatModel(id)) continue;
           entries.push({
             id,
             modelEnum: id,
@@ -190,6 +307,7 @@ export function parseAgyCliModelsOutput(stdout: string): AgyModelEntry[] {
             (typeof obj.displayName === "string" && obj.displayName.trim()) ||
             (typeof obj.name === "string" && obj.name.trim()) ||
             id;
+          if (isUnsupportedAgyChatModel(id, displayName)) continue;
           entries.push({
             id,
             modelEnum:
@@ -202,7 +320,7 @@ export function parseAgyCliModelsOutput(stdout: string): AgyModelEntry[] {
           });
         }
       }
-      if (entries.length > 0) return entries;
+      if (list.length > 0) return entries;
     } catch {
       // fall through to text line parsing
     }
@@ -216,6 +334,7 @@ export function parseAgyCliModelsOutput(stdout: string): AgyModelEntry[] {
     if (!match) continue;
     const id = match[1].trim();
     const displayName = match[2].trim();
+    if (isUnsupportedAgyChatModel(id, displayName)) continue;
     out.push({
       id,
       modelEnum: id,

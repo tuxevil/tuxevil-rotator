@@ -31,6 +31,8 @@ import type { AccountRotator } from "./rotator.js";
 import { COMPACT_SESSION_REQUIRED, conversationGuardMode } from "./conversation-guard.js";
 import { DEFAULT_PROVIDER, getProviderAdapter, getProviderForAccount, findProviderForModel, isKnownProvider } from "./providers/registry.js";
 import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
+import { AgyRpcError } from "./providers/antigravity-agy/ls-client.js";
+import { mapRpcErrorToResponse } from "./providers/antigravity-agy/forward.js";
 import {
   isProviderModelOff,
   isRequestOff,
@@ -389,6 +391,11 @@ export interface RequestBody {
 export interface ForwardedResponse {
   response: Response;
   endpoint: string;
+  /**
+   * Optional error Response captured after HTTP 200 SSE headers were already
+   * flushed (e.g. an AGY unary 429/403 arriving after the pre-header grace window).
+   */
+  getDeferredErrorResponse?: () => Response | null;
 }
 
 export type BenchmarkResultStatus = "success" | "failed" | "skipped";
@@ -811,6 +818,13 @@ async function invalidateProviderAfterForbidden(
   return { kind: "retry" };
 }
 
+function isAgyModelNotFoundError(providerId: string, errorText: string): boolean {
+  return (
+    providerId === ANTIGRAVITY_AGY_PROVIDER_ID &&
+    /(?:unknown model key\b.*model not found|\bmodel not found\b)/i.test(errorText)
+  );
+}
+
 async function handleUpstreamAccountAction(
   options: UpstreamActionHandlerOptions,
 ): Promise<UpstreamActionDecision> {
@@ -912,8 +926,11 @@ async function handleUpstreamAccountAction(
       );
     }
 
+    const poolRetryAfterMs = rotator.getRetryAfterMs?.(model, provider.id) ?? 0;
+    const effectiveRetryAfterMs =
+      poolRetryAfterMs > 0 ? Math.min(action.cooldownMs, poolRetryAfterMs) : action.cooldownMs;
     return buildFailureDecision(options, 429, action.errorText, {
-      retryAfterMs: action.cooldownMs,
+      retryAfterMs: effectiveRetryAfterMs,
       providerResourceExhausted: action.providerResourceExhausted,
     });
   }
@@ -1069,6 +1086,24 @@ async function handleUpstreamAccountAction(
   );
   recordFailureAttempt?.(action.httpStatus);
   logRequestEnd(action.httpStatus, `endpoint=${action.endpoint}`);
+  const agyModelNotFound = isAgyModelNotFoundError(provider.id, action.errorText);
+  if (agyModelNotFound) {
+    rotator.markAccountModelUnavailable?.(account, provider.id, model);
+    if (!options.canRetry) {
+      return buildFailureDecision(options, action.httpStatus, action.errorText);
+    }
+    const nextAccount = await rotateAndRelease();
+    if (nextAccount) {
+      return { kind: "retry" };
+    }
+    if (rotator.hasPendingSwitchCooldown?.(model, provider.id)) {
+      return { kind: "retry" };
+    }
+    return buildNoReplacementDecision(
+      options,
+      `no account with model '${model}' remained after ${label} returned model not found`,
+    );
+  }
   // MODEL_CAPACITY_EXHAUSTED is model-wide, not an account fault: marking the
   // error would disable healthy accounts after 5 consecutive capacity spikes.
   const modelCapacityExhausted = isModelCapacityExhaustedError(action.errorText);
@@ -1102,6 +1137,78 @@ async function handleUpstreamAccountAction(
     );
   }
   return { kind: "retry" };
+}
+
+function resolveDeferredUpstreamErrorResponse(
+  forwarded: ForwardedResponse | undefined,
+  err?: unknown,
+): Response | null {
+  const deferred = forwarded?.getDeferredErrorResponse?.() ?? null;
+  if (deferred) return deferred;
+  const rootErr = err instanceof PreFlushStreamError && err.cause !== undefined ? err.cause : err;
+  if (rootErr instanceof AgyRpcError) {
+    return mapRpcErrorToResponse(rootErr);
+  }
+  return null;
+}
+
+async function processDeferredUpstreamError(params: {
+  deferredResponse: Response;
+  endpoint: string;
+  provider: ProviderAdapter;
+  rotator: AccountRotator;
+  account: AccountRuntime;
+  credentialGeneration: string;
+  model: string;
+  modelKey: string;
+  label: string;
+  context: RotationAttemptContext;
+  originalHeaders: Record<string, string>;
+  logRequestEnd: (status: string | number, extra?: string) => void;
+  rotateAndRelease: () => Promise<AccountRuntime | null>;
+  canRetry: boolean;
+  ranSingleAccountApiRetry: boolean;
+  writeLog: (message: string, level?: "info" | "warn" | "error") => void;
+  recordFailureAttempt?: (statusCode: number) => void;
+  conversationFingerprint?: string | null;
+  conversationGuardStrict?: boolean;
+}): Promise<UpstreamActionDecision | null> {
+  const action = await classifyUpstreamResponse(
+    params.deferredResponse.clone(),
+    params.endpoint,
+    params.account,
+    params.model,
+    params.modelKey,
+    params.provider.id,
+  );
+  if (action.kind === "success") return null;
+  observeAccessAttempt(
+    params.account.config,
+    params.provider.id,
+    params.model,
+    params.originalHeaders,
+    params.deferredResponse.status,
+    action.errorText,
+  );
+  return handleUpstreamAccountAction({
+    action,
+    provider: params.provider,
+    rotator: params.rotator,
+    account: params.account,
+    credentialGeneration: params.credentialGeneration,
+    model: params.model,
+    modelKey: params.modelKey,
+    label: params.label,
+    context: params.context,
+    logRequestEnd: params.logRequestEnd,
+    rotateAndRelease: params.rotateAndRelease,
+    canRetry: params.canRetry,
+    ranSingleAccountApiRetry: params.ranSingleAccountApiRetry,
+    writeLog: params.writeLog,
+    recordFailureAttempt: params.recordFailureAttempt,
+    conversationFingerprint: params.conversationFingerprint,
+    conversationGuardStrict: params.conversationGuardStrict,
+  });
 }
 
 function failureDecisionToOutcome<T>(
@@ -1640,6 +1747,7 @@ export async function withRotation<T>(
     ? model
     : body.catalogModel ?? model;
   const autoScope = providerId && (body.displayModel?.toLowerCase() === "auto" ||
+    (providerId === ANTIGRAVITY_AGY_PROVIDER_ID && !policyModel.trim().toLowerCase().startsWith("agy:")) ||
     (providerId === DEFAULT_PROVIDER && requiresAntigravityAccessPolicy(policyModel)))
     ? { providerId, modelId: policyModel }
     : undefined;
@@ -1818,8 +1926,14 @@ export async function withRotation<T>(
     );
 
     let accessHttpStatus: number | null = null;
+    let activeProvider: ProviderAdapter | undefined;
+    let activeCredGen = "";
+    let ranApiRetryThisAttempt = false;
+    let forwarded: ForwardedResponse | undefined;
+    let activeContext: RotationAttemptContext | undefined;
     try {
       const provider = providerAdapterForModel(account, model, rotator, providerId);
+      activeProvider = provider;
       abortProviderId = provider.id;
       if (requestIsOff(provider.id)) return modelOffOutcome();
       const skipJitter = Boolean(
@@ -1869,6 +1983,7 @@ export async function withRotation<T>(
         );
       }
       const credentialGeneration = getCredentialGeneration(account, provider.id);
+      activeCredGen = credentialGeneration;
       rotator.recordUpstreamAttempt(account);
       const accountRetryKey = account.config.email || label;
       const alreadyApiRetriedAccount = apiRetriedAccounts.has(accountRetryKey);
@@ -1879,9 +1994,9 @@ export async function withRotation<T>(
           ? buildAntigravityApiRetryConfig(rotator)
           : null;
       forceSingleAccountApiRetry = false;
-      const ranApiRetryThisAttempt = Boolean(inlineRetryCfg);
+      ranApiRetryThisAttempt = Boolean(inlineRetryCfg);
       if (ranApiRetryThisAttempt) apiRetriedAccounts.add(accountRetryKey);
-      const forwarded = await provider.forwardRequest(
+      forwarded = await provider.forwardRequest(
         account,
         { ...body },
         originalHeaders,
@@ -1915,6 +2030,7 @@ export async function withRotation<T>(
         selectionConfidence: body.selectionConfidence,
         selectionReason: body.selectionReason,
       };
+      activeContext = context;
 
       // Preserve explicit-model behavior. Auto uses payment/plan and timeout
       // responses as request-local exclusions before any client bytes are sent.
@@ -1994,6 +2110,42 @@ export async function withRotation<T>(
 
       // success
       const result = await onSuccess(response, context);
+      const deferredErrorResponse = forwarded.getDeferredErrorResponse?.() ?? null;
+      if (deferredErrorResponse) {
+        const decision = await processDeferredUpstreamError({
+          deferredResponse: deferredErrorResponse,
+          endpoint,
+          provider,
+          rotator,
+          account,
+          credentialGeneration,
+          model,
+          modelKey,
+          label,
+          context,
+          originalHeaders,
+          logRequestEnd,
+          rotateAndRelease,
+          canRetry: false,
+          ranSingleAccountApiRetry: ranApiRetryThisAttempt,
+          writeLog: (message, level = "info") => log(message, rotator, level),
+          conversationFingerprint: fingerprint,
+          conversationGuardStrict: guardMode === "strict",
+        });
+        if (decision) {
+          return { ok: true, result, endpoint, context };
+        }
+      }
+      const clientAborted =
+        Boolean(signal?.aborted) ||
+        (result !== null &&
+          typeof result === "object" &&
+          "aborted" in result &&
+          Boolean((result as { aborted?: unknown }).aborted));
+      if (clientAborted) {
+        logRequestEnd(499, `endpoint=${endpoint} client-aborted`);
+        return { ok: true, result, endpoint, context };
+      }
       observeAccessAttempt(account.config, provider.id, model, originalHeaders, response.ok && result && typeof result === "object" && "streamError" in result && result.streamError ? 502 : response.status);
       // Strict mode pins the conversation on every successful turn (the
       // documented opt-in contract). Advisory mode never creates a link on
@@ -2025,6 +2177,49 @@ export async function withRotation<T>(
     } catch (err) {
       if (signal?.aborted) {
         return buildAbortOutcome();
+      }
+      const deferredErrResponse = resolveDeferredUpstreamErrorResponse(forwarded, err);
+      if (deferredErrResponse && activeProvider) {
+        const fallbackContext: RotationAttemptContext = activeContext ?? {
+          account,
+          label,
+          modelKey,
+          displayModelKey,
+          requestId,
+          requestStartMs,
+          endpoint: "unknown",
+          retries: attempt + extraSingleAccountRetries,
+          providerId: activeProvider.id,
+          requestedModel: body.displayModel || model,
+          selectedModel: model,
+          selectionMode: body.selectionMode,
+          selectionConfidence: body.selectionConfidence,
+          selectionReason: body.selectionReason,
+        };
+        const decision = await processDeferredUpstreamError({
+          deferredResponse: deferredErrResponse,
+          endpoint: fallbackContext.endpoint,
+          provider: activeProvider,
+          rotator,
+          account,
+          credentialGeneration: activeCredGen || getCredentialGeneration(account, activeProvider.id),
+          model,
+          modelKey,
+          label,
+          context: fallbackContext,
+          originalHeaders,
+          logRequestEnd,
+          rotateAndRelease,
+          canRetry: attempt < maxRetries,
+          ranSingleAccountApiRetry: ranApiRetryThisAttempt,
+          writeLog: (message, level = "info") => log(message, rotator, level),
+          conversationFingerprint: fingerprint,
+          conversationGuardStrict: guardMode === "strict",
+        });
+        if (decision) {
+          if (decision.kind === "retry") continue;
+          return failureDecisionToOutcome(decision);
+        }
       }
       if (accessHttpStatus === null || accessHttpStatus < 400) observeAccessAttempt(account.config, providerId ?? DEFAULT_PROVIDER, model, originalHeaders, null, "", isFetchTransportError(err));
       const formattedError = formatError(err);
@@ -2476,6 +2671,11 @@ async function handleProxyRequest(
     };
 
     let accessHttpStatus: number | null = null;
+    let activeProvider: ProviderAdapter | undefined;
+    let activeCredGen = "";
+    let ranApiRetryThisAttempt = false;
+    let forwarded: ForwardedResponse | undefined;
+    let activeContext: RotationAttemptContext | undefined;
     try {
       if (requestIsOff()) {
         sendModelOff();
@@ -2510,6 +2710,7 @@ async function handleProxyRequest(
         rotator,
         providerId,
       );
+      activeProvider = provider;
       await provider.ensureValidToken(account);
       await rotator.ensureProviderSession?.(account, provider.id, clientController.signal);
       if (requestIsOff()) {
@@ -2533,6 +2734,7 @@ async function handleProxyRequest(
         return;
       }
       const credentialGeneration = getCredentialGeneration(account, provider.id);
+      activeCredGen = credentialGeneration;
       rotator.recordUpstreamAttempt(account);
       const accountRetryKey = account.config.email || label;
       const alreadyApiRetriedAccount = apiRetriedAccounts.has(accountRetryKey);
@@ -2543,9 +2745,9 @@ async function handleProxyRequest(
           ? buildAntigravityApiRetryConfig(rotator)
           : null;
       forceSingleAccountApiRetry = false;
-      const ranApiRetryThisAttempt = Boolean(inlineRetryCfg);
+      ranApiRetryThisAttempt = Boolean(inlineRetryCfg);
       if (ranApiRetryThisAttempt) apiRetriedAccounts.add(accountRetryKey);
-      const forwarded = await provider.forwardRequest(
+      forwarded = await provider.forwardRequest(
         account,
         { ...body },
         flattenHeaders(req.headers),
@@ -2579,6 +2781,7 @@ async function handleProxyRequest(
         selectionConfidence: body.selectionConfidence,
         selectionReason: body.selectionReason,
       };
+      activeContext = context;
 
       if (!response.ok) observeAccessAttempt(account.config, provider.id, body.model, flattenHeaders(req.headers), response.status);
       const action = await classifyUpstreamResponse(
@@ -2677,12 +2880,17 @@ async function handleProxyRequest(
           rotator.getConfig?.()?.sseKeepaliveIntervalMs,
           provider.id === DEFAULT_PROVIDER ? FIRST_EVENT_TIMEOUT_MS : undefined,
         );
-        shouldRotate = rotator.recordRequest(account, body.model, providerId);
         const totalMs = Date.now() - requestStartMs;
         const ttfbMs = usage?.firstByteMs ?? totalMs;
-        const outcomeStatus = usage?.streamError ? 502 : response.status;
-        observeAccessAttempt(account.config, provider.id, body.model, flattenHeaders(req.headers), response.ok ? outcomeStatus : response.status);
-        rotator.recordLatency(body.displayModel || body.model, ttfbMs, totalMs);
+        const clientAborted = clientController.signal.aborted || res.destroyed;
+        if (!clientAborted) {
+          shouldRotate = rotator.recordRequest(account, body.model, providerId);
+        }
+        const outcomeStatus = clientAborted ? 499 : usage?.streamError ? 502 : response.status;
+        if (!clientAborted) {
+          observeAccessAttempt(account.config, provider.id, body.model, flattenHeaders(req.headers), response.ok ? outcomeStatus : response.status);
+          rotator.recordLatency(body.displayModel || body.model, ttfbMs, totalMs);
+        }
         logRequestEnd(outcomeStatus, `ttfbMs=${ttfbMs} inTokens=${usage?.inputTokens ?? 0} outTokens=${usage?.outputTokens ?? 0} endpoint=${endpoint}`);
         rotator.recordRequestLog({
           model: displayModelKey,
@@ -2724,6 +2932,28 @@ async function handleProxyRequest(
         proxyLog(`[${label}] Stream setup error: ${err}`, "warn");
         if (err instanceof PreFlushStreamError) throw err;
       }
+      const deferredAfterStream = forwarded.getDeferredErrorResponse?.() ?? null;
+      if (deferredAfterStream) {
+        await processDeferredUpstreamError({
+          deferredResponse: deferredAfterStream,
+          endpoint,
+          provider,
+          rotator,
+          account,
+          credentialGeneration,
+          model: body.model,
+          modelKey,
+          label,
+          context,
+          originalHeaders: flattenHeaders(req.headers),
+          logRequestEnd,
+          rotateAndRelease,
+          canRetry: false,
+          ranSingleAccountApiRetry: ranApiRetryThisAttempt,
+          writeLog: proxyLog,
+          recordFailureAttempt: recordOutcome,
+        });
+      }
       res.end();
 
       if (shouldRotate) {
@@ -2732,6 +2962,53 @@ async function handleProxyRequest(
       return;
     } catch (err) {
       if (clientController.signal.aborted || res.destroyed) return;
+      const deferredErrResponse = resolveDeferredUpstreamErrorResponse(forwarded, err);
+      if (deferredErrResponse && activeProvider) {
+        const fallbackContext: RotationAttemptContext = activeContext ?? {
+          account,
+          label,
+          modelKey,
+          displayModelKey,
+          requestId,
+          requestStartMs,
+          endpoint: "unknown",
+          retries: attempt + extraSingleAccountRetries,
+          providerId: activeProvider.id,
+          requestedModel: body.displayModel || body.model,
+          selectedModel: body.model,
+          selectionMode: body.selectionMode,
+          selectionConfidence: body.selectionConfidence,
+          selectionReason: body.selectionReason,
+        };
+        const decision = await processDeferredUpstreamError({
+          deferredResponse: deferredErrResponse,
+          endpoint: fallbackContext.endpoint,
+          provider: activeProvider,
+          rotator,
+          account,
+          credentialGeneration: activeCredGen || getCredentialGeneration(account, activeProvider.id),
+          model: body.model,
+          modelKey,
+          label,
+          context: fallbackContext,
+          originalHeaders: flattenHeaders(req.headers),
+          logRequestEnd,
+          rotateAndRelease,
+          canRetry: !res.headersSent && !res.destroyed && attempt < maxRetries,
+          ranSingleAccountApiRetry: ranApiRetryThisAttempt,
+          writeLog: proxyLog,
+          recordFailureAttempt: recordOutcome,
+        });
+        if (decision) {
+          if (!res.headersSent && !res.destroyed) {
+            if (decision.kind === "retry") continue;
+            sendFailureDecision(decision);
+            return;
+          }
+          res.end();
+          return;
+        }
+      }
       if (accessHttpStatus === null || accessHttpStatus < 400) observeAccessAttempt(account.config, providerId, body.model, flattenHeaders(req.headers), null, "", isFetchTransportError(err));
       const formattedError = formatError(err);
       proxyLog(
