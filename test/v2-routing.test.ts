@@ -2922,7 +2922,6 @@ describe("v2 routing and status", () => {
     const rotator = new AccountRotator(config) as any;
     rotator.stopQuotaPolling();
     rotator.modelState.clear();
-    rotator.sharedStickyIndexByProvider.clear();
     rotator.lastProviderActivity.clear();
     rotator.defaultIndex = 0;
     rotator.ensureValidToken = async () => {};
@@ -2966,7 +2965,6 @@ describe("v2 routing and status", () => {
     const rotator = new AccountRotator(config) as any;
     rotator.stopQuotaPolling();
     rotator.modelState.clear();
-    rotator.sharedStickyIndexByProvider.clear();
     rotator.lastProviderActivity.clear();
     rotator.defaultIndex = 0;
     rotator.ensureValidToken = async () => {};
@@ -3018,7 +3016,6 @@ describe("v2 routing and status", () => {
     const rotator = new AccountRotator(config) as any;
     rotator.stopQuotaPolling();
     rotator.modelState.clear();
-    rotator.sharedStickyIndexByProvider.clear();
     rotator.lastProviderActivity.clear();
     rotator.defaultIndex = 0;
     rotator.ensureValidToken = async () => {};
@@ -3216,7 +3213,7 @@ describe("v2 routing and status", () => {
     }
   });
 
-  it("keeps getActiveAgyPollTargets and getSharedStickyIndex read-only while activateModelAccount syncs sibling AGY pools", async () => {
+  it("keeps getActiveAgyPollTargets read-only and selects soonest weekly reset in routingDiagnostics for independent AGY pools", async () => {
     const config = makeConfig();
     config.routingPolicy = "sticky-quota";
     config.accounts = [
@@ -3240,29 +3237,22 @@ describe("v2 routing and status", () => {
     const rotator = new AccountRotator(config) as any;
     rotator.stopQuotaPolling();
     rotator.modelState.clear();
-    rotator.sharedStickyIndexByProvider.clear();
     rotator.lastProviderActivity.clear();
     rotator.defaultIndex = 0;
     rotator.ensureValidToken = async () => {};
     rotator.ensureValidTokenForModel = async () => {};
     try {
-      for (const acc of rotator.accounts) {
-        acc.cooldownsByModel = {};
-        acc.quota = [
-          { modelKey: "agy:gemini", displayName: "AGY Gemini", providerId: "antigravity-agy", percentRemaining: 80, resetTime: null, timerType: "5h" },
-          { modelKey: "agy:claude", displayName: "AGY Claude", providerId: "antigravity-agy", percentRemaining: 80, resetTime: null, timerType: "7d" },
-        ];
-      }
-
-      // getSharedStickyIndex fallback must not write into sharedStickyIndexByProvider.
-      rotator.lastProviderActivity.set("antigravity-agy", {
-        accountId: getAccountIdentity(rotator.accounts[1]),
-        email: rotator.accounts[1].config.email,
-        at: Date.now(),
-      });
-      assert.equal(rotator.getSharedStickyIndex("antigravity-agy"), 1);
-      assert.equal(rotator.sharedStickyIndexByProvider.has("antigravity-agy"), false);
-      rotator.lastProviderActivity.clear();
+      const now = Date.now();
+      rotator.accounts[0].cooldownsByModel = {};
+      rotator.accounts[0].quota = [
+        { modelKey: "agy:gemini", displayName: "AGY Gemini", providerId: "antigravity-agy", percentRemaining: 80, resetTime: null, timerType: "5h" },
+        { modelKey: "agy:claude", displayName: "AGY Claude", providerId: "antigravity-agy", percentRemaining: 80, resetTime: new Date(now + 48 * 3600_000).toISOString(), timerType: "7d", windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 80, resetTime: new Date(now + 48 * 3600_000).toISOString(), durationMs: 7 * 24 * 3600_000, active: true }] },
+      ];
+      rotator.accounts[1].cooldownsByModel = {};
+      rotator.accounts[1].quota = [
+        { modelKey: "agy:gemini", displayName: "AGY Gemini", providerId: "antigravity-agy", percentRemaining: 80, resetTime: null, timerType: "5h" },
+        { modelKey: "agy:claude", displayName: "AGY Claude", providerId: "antigravity-agy", percentRemaining: 60, resetTime: new Date(now + 4 * 3600_000).toISOString(), timerType: "7d", windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 60, resetTime: new Date(now + 4 * 3600_000).toISOString(), durationMs: 7 * 24 * 3600_000, active: true }] },
+      ];
 
       rotator.modelState.set("agy:gemini", {
         activeAccountIndex: 0,
@@ -3276,10 +3266,8 @@ describe("v2 routing and status", () => {
         quotaAtRotationStart: 80,
         requestsOnActiveAccount: 0,
       });
-      assert.equal(rotator.getSharedStickyIndex("antigravity-agy"), 0);
-      assert.equal(rotator.sharedStickyIndexByProvider.has("antigravity-agy"), false);
 
-      // getActiveAgyPollTargets must not mutate modelState or sharedStickyIndexByProvider.
+      // getActiveAgyPollTargets must not mutate modelState.
       const stateBeforePoll = new Map(
         Array.from(rotator.modelState.entries(), ([k, v]: [string, any]) => [k, { ...v }]),
       );
@@ -3288,21 +3276,17 @@ describe("v2 routing and status", () => {
         Array.from(rotator.modelState.entries()),
         Array.from(stateBeforePoll.entries()),
       );
-      assert.equal(rotator.sharedStickyIndexByProvider.has("antigravity-agy"), false);
 
-      // Moving the shared pin on a request immediately syncs sibling AGY pools.
+      // Rotating agy:gemini leaves agy:claude independent.
       rotator.accounts[0].quota[0].percentRemaining = 0;
       const switched = await rotator.getActiveAccount("agy:gemini", undefined, "antigravity-agy");
       assert.equal(switched?.config.email, "agy-refine-2@agy.test");
-      assert.equal(rotator.sharedStickyIndexByProvider.get("antigravity-agy"), 1);
-      assert.equal(rotator.modelState.get("agy:claude")?.activeAccountIndex, 1);
-      assert.equal(rotator.modelState.get("agy:claude")?.stickyAccountIndex, 1);
-      const pollTargetsAfterSwitch = rotator.getActiveAgyPollTargets() as Set<any>;
-      assert.deepEqual(
-        Array.from(pollTargetsAfterSwitch, (acc) => acc.config.email),
-        ["agy-refine-2@agy.test"],
-      );
+      assert.equal(rotator.modelState.get("agy:claude")?.activeAccountIndex, 0);
       rotator.finishRequest(switched, "agy:gemini", "antigravity-agy");
+
+      // routingDiagnostics["agy:claude"].selectedEmail matches soonest weekly reset (agy-refine-2, 4h vs 48h).
+      const status = rotator.getStatus();
+      assert.equal(status.routingDiagnostics["agy:claude"]?.selectedEmail, "agy-refine-2@agy.test");
     } finally {
       clearTimeout(rotator.stateSaveTimer);
       rotator.stateSaveTimer = null;

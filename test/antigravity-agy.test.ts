@@ -1991,7 +1991,7 @@ describe("antigravity-agy provider", () => {
       assert.match(parsed.error?.message ?? "", /messages exceeds maximum of 256 items/);
     });
 
-    it("keeps agy sticky-quota pools pinned on short cooldowns while quota > 0 and shares the active sticky account", async () => {
+    it("keeps agy sticky-quota pool pinned on short cooldowns while quota > 0 and keeps pools independent", async () => {
       await initDb();
       await setCachedState({ modelAccounts: {}, accounts: {} });
       agyModelCatalog.clearForTest();
@@ -2118,16 +2118,22 @@ describe("antigravity-agy provider", () => {
         ];
         rotator.setAgyModels(["gemini-3-flash", "claude-sonnet-4-6"]);
 
-        // Pin agy:gemini on first@agy.test and verify agy:claude shares the active sticky account
+        // Pin agy:gemini on first@agy.test and agy:claude independently on second@agy.test
         const gemini1 = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(gemini1?.config.email, "first@agy.test");
         rotator.finishRequest(gemini1, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
+        const claudeRotated = await rotator.rotateToNext(
+          "claude-sonnet-4-6",
+          rotator.accounts[0],
+          ANTIGRAVITY_AGY_PROVIDER_ID,
+        );
+        assert.equal(claudeRotated?.config.email, "second@agy.test");
         const claudeActive = await rotator.getActiveAccount("claude-sonnet-4-6", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
-        assert.equal(claudeActive?.config.email, "first@agy.test");
+        assert.equal(claudeActive?.config.email, "second@agy.test");
         rotator.finishRequest(claudeActive, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-        // A 60s transient cooldown with 86% quota left must hold agy:gemini on first@agy.test instead of spilling onto second@agy.test
+        // A 60s transient cooldown with 86% quota left must hold agy:gemini instead of spilling onto second@agy.test
         rotator.markExhausted(
           rotator.accounts[0],
           "gemini-3-flash",
@@ -2139,17 +2145,18 @@ describe("antigravity-agy provider", () => {
         assert.equal(heldDuringShortCooldown, null);
         assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_GEMINI)?.activeAccountIndex, 0);
 
-        // Once the short cooldown expires, agy:gemini resumes on first@agy.test and agy:claude still shares it
+        // Once the short cooldown expires, requests stay on first@agy.test
         rotator.accounts[0].cooldownsByModel[AGY_QUOTA_POOL_GEMINI] = Date.now() - 1_000;
         const resumed = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
         assert.equal(resumed?.config.email, "first@agy.test");
         rotator.finishRequest(resumed, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-        const claudeStillFirst = await rotator.getActiveAccount("claude-sonnet-4-6", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
-        assert.equal(claudeStillFirst?.config.email, "first@agy.test");
-        rotator.finishRequest(claudeStillFirst, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+        // agy:claude stayed independently on second@agy.test throughout
+        const claudeStillSecond = await rotator.getActiveAccount("claude-sonnet-4-6", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(claudeStillSecond?.config.email, "second@agy.test");
+        rotator.finishRequest(claudeStillSecond, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-        // Cooldowns longer than 10 minutes (> SHARED_ACCOUNT_SHORT_COOLDOWN_MS) rotate and move the shared sticky pin
+        // Cooldowns longer than 10 minutes (> SHARED_ACCOUNT_SHORT_COOLDOWN_MS) still rotate
         rotator.markExhausted(
           rotator.accounts[0],
           "gemini-3-flash",
@@ -2161,25 +2168,21 @@ describe("antigravity-agy provider", () => {
         assert.equal(rotatedOnLongCooldown?.config.email, "second@agy.test");
         rotator.finishRequest(rotatedOnLongCooldown, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-        const claudeConvergedToSecond = await rotator.getActiveAccount("claude-sonnet-4-6", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
-        assert.equal(claudeConvergedToSecond?.config.email, "second@agy.test");
-        rotator.finishRequest(claudeConvergedToSecond, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
-
-        // Once first@agy.test recovers, shared sticky stays on second@agy.test until 0% quota; then even 60s rotates back
+        // Once preferred account recovers, it is restored; if quota hits 0%, even 60s rotates
         rotator.accounts[0].cooldownsByModel[AGY_QUOTA_POOL_GEMINI] = Date.now() - 1_000;
-        const stillOnSecond = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
-        assert.equal(stillOnSecond?.config.email, "second@agy.test");
-        rotator.finishRequest(stillOnSecond, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+        const restored = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(restored?.config.email, "first@agy.test");
+        rotator.finishRequest(restored, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
         rotator.markExhausted(
-          rotator.accounts[1],
+          rotator.accounts[0],
           "gemini-3-flash",
           60_000,
           "quota_exhausted",
           { providerId: ANTIGRAVITY_AGY_PROVIDER_ID },
         );
         const rotatedOnZeroQuota = await rotator.getActiveAccount("gemini-3-flash", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
-        assert.equal(rotatedOnZeroQuota?.config.email, "first@agy.test");
+        assert.equal(rotatedOnZeroQuota?.config.email, "second@agy.test");
         rotator.finishRequest(rotatedOnZeroQuota, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
       } finally {
         rotator?.stopQuotaPolling();
@@ -3109,8 +3112,7 @@ describe("antigravity-agy provider", () => {
         assert.equal(claudeAcc?.config.email, "has-neon@agy.test");
         rotator.finishRequest(claudeAcc, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-        // Re-pin back to acc0 for neon check
-        rotator.sharedStickyIndexByProvider.set(ANTIGRAVITY_AGY_PROVIDER_ID, 0);
+        // Pin gemini pool back to acc0 for neon check
         rotator.modelState.set(AGY_QUOTA_POOL_GEMINI, {
           activeAccountIndex: 0,
           stickyAccountIndex: 0,
@@ -3248,8 +3250,7 @@ describe("antigravity-agy provider", () => {
         );
         assert.equal(forcedNext?.config.email, "second@agy.test");
 
-        // Reset shared pin back to acc0 without per-account ownership (acc0 unknown)
-        rotator.sharedStickyIndexByProvider.set(ANTIGRAVITY_AGY_PROVIDER_ID, 0);
+        // Pin back to acc0 without per-account ownership (acc0 unknown)
         rotator.modelState.set(AGY_QUOTA_POOL_GEMINI, {
           activeAccountIndex: 0,
           stickyAccountIndex: 0,
@@ -3314,6 +3315,192 @@ describe("antigravity-agy provider", () => {
       } finally {
         antigravityAgyAdapter.forwardRequest = origForward;
         antigravityAgyAdapter.ensureValidToken = origEnsureToken;
+        rotator?.stopQuotaPolling();
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+        agyModelCatalog.clearForTest();
+        await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
+
+    it("rotates claude and gemini independently prioritizing confirmed model first then soonest weekly reset", async () => {
+      await initDb();
+      await setCachedState({ modelAccounts: {}, accounts: {} });
+      agyModelCatalog.clearForTest();
+
+      const now = Date.now();
+      const isoInHours = (h: number) => new Date(now + h * 3600_000).toISOString();
+
+      const cfg = {
+        proxyPort: 51200,
+        requestsPerRotation: 0,
+        rotateOnQuotaDrop: 0,
+        quotaPollIntervalMs: 300_000,
+        routingPolicy: "sticky-quota",
+        providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
+        accounts: [
+          {
+            email: "free-late@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "free",
+            credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, providerAccountId: "sub-fl", refreshToken: "rt-fl" }],
+          },
+          {
+            email: "pro-unprobed-sooner@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, providerAccountId: "sub-pu", refreshToken: "rt-pu" }],
+          },
+          {
+            email: "pro-confirmed-later@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, providerAccountId: "sub-pc", refreshToken: "rt-pc" }],
+          },
+          {
+            email: "claude-soonest@agy.test",
+            provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+            tier: "pro",
+            credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, providerAccountId: "sub-cs", refreshToken: "rt-cs" }],
+          },
+        ],
+      } as unknown as Config;
+
+      let rotator: any;
+      try {
+        rotator = new AccountRotator(cfg);
+        rotator.stopQuotaPolling();
+        rotator.ensureValidToken = async () => {};
+        rotator.ensureValidTokenForModel = async () => {};
+
+        const [freeLate, proUnprobed, proConfirmed, claudeSoonest] = rotator.accounts;
+        // acc0: free tier, confirmed gemini-4-neon-high, weekly reset in 96h, 5h reset in 1h (5h must NOT beat sooner weekly!)
+        freeLate.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 40,
+            resetTime: isoInHours(1),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 40, resetTime: isoInHours(96), durationMs: 7 * 24 * 3600_000, active: true },
+              { id: "5h", window: "5h", label: "5h", percentRemaining: 90, resetTime: isoInHours(1), durationMs: 5 * 3600_000, active: true },
+            ],
+          },
+        ];
+        // acc1: unprobed (null ownership), weekly reset in 2h
+        proUnprobed.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 80,
+            resetTime: isoInHours(2),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 80, resetTime: isoInHours(2), durationMs: 7 * 24 * 3600_000, active: true },
+            ],
+          },
+          {
+            modelKey: AGY_QUOTA_POOL_CLAUDE,
+            displayName: "AGY Claude",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 90,
+            resetTime: isoInHours(36),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 90, resetTime: isoInHours(36), durationMs: 7 * 24 * 3600_000, active: true },
+            ],
+          },
+        ];
+        // acc2: confirmed gemini-4-neon-high + claude-sonnet-5-5-high, weekly reset in 10h
+        proConfirmed.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 60,
+            resetTime: isoInHours(10),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 60, resetTime: isoInHours(10), durationMs: 7 * 24 * 3600_000, active: true },
+              { id: "5h", window: "5h", label: "5h", percentRemaining: 100, resetTime: null, durationMs: 5 * 3600_000, active: false },
+            ],
+          },
+          {
+            modelKey: AGY_QUOTA_POOL_CLAUDE,
+            displayName: "AGY Claude",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 70,
+            resetTime: isoInHours(24),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 70, resetTime: isoInHours(24), durationMs: 7 * 24 * 3600_000, active: true },
+            ],
+          },
+        ];
+        // acc3: gemini 0%, confirmed claude-sonnet-5-5-high with soonest weekly reset (3h)
+        claudeSoonest.quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "AGY Gemini",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 0,
+            resetTime: isoInHours(3),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 0, resetTime: isoInHours(3), durationMs: 7 * 24 * 3600_000, active: true },
+            ],
+          },
+          {
+            modelKey: AGY_QUOTA_POOL_CLAUDE,
+            displayName: "AGY Claude",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 38,
+            resetTime: isoInHours(3),
+            timerType: "7d",
+            windows: [
+              { id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 38, resetTime: isoInHours(3), durationMs: 7 * 24 * 3600_000, active: true },
+            ],
+          },
+        ];
+
+        const confirmedEntries = extractModelsFromGetAvailableModelsResponse({
+          response: {
+            models: {
+              "gemini-4-neon-high": { model: "MODEL_GOOGLE_GEMINI_4_NEON_HIGH" },
+              "claude-sonnet-5-5-high": { model: "MODEL_CLAUDE_SONNET_5_5_HIGH" },
+            },
+          },
+        });
+        agyModelCatalog.updateModels(confirmedEntries);
+        agyModelCatalog.setAccountModels(getAccountIdentity(freeLate), confirmedEntries);
+        agyModelCatalog.setAccountModels(getAccountIdentity(proConfirmed), confirmedEntries);
+        agyModelCatalog.setAccountModels(getAccountIdentity(claudeSoonest), confirmedEntries);
+        rotator.setAgyModels(agyModelCatalog.getModelIds());
+
+        // For gemini-4-neon-high: confirmed acc2 (10h weekly) beats unprobed acc1 (2h weekly) AND beats confirmed free acc0 (96h weekly even with 1h 5h window)
+        const pickedGem = await rotator.getActiveAccount("gemini-4-neon-high", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(pickedGem?.config.email, "pro-confirmed-later@agy.test");
+        rotator.finishRequest(pickedGem, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+        // Independently for claude-sonnet-5-5-high: picks claude-soonest (3h weekly) without disturbing agy:gemini pin on acc2
+        const pickedClaude = await rotator.getActiveAccount("claude-sonnet-5-5-high", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(pickedClaude?.config.email, "claude-soonest@agy.test");
+        rotator.finishRequest(pickedClaude, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_GEMINI)?.activeAccountIndex, 2);
+        assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_CLAUDE)?.activeAccountIndex, 3);
+
+        // If all confirmed accounts exhaust gemini, falls back to unprobed acc1 cleanly
+        freeLate.quota[0].percentRemaining = 0;
+        proConfirmed.quota[0].percentRemaining = 0;
+        const fallbackGem = await rotator.getActiveAccount("gemini-4-neon-high", undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+        assert.equal(fallbackGem?.config.email, "pro-unprobed-sooner@agy.test");
+        rotator.finishRequest(fallbackGem, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
+      } finally {
         rotator?.stopQuotaPolling();
         if (rotator?.stateSaveTimer) {
           clearTimeout(rotator.stateSaveTimer);

@@ -106,20 +106,21 @@ describe("sticky-quota prefers Free accounts when the pin moves", () => {
 		assert.equal(picked?.config.email, "acc0@example.com", "tier-first still prefers the better tier");
 	});
 
-	it("shares one sticky account across antigravity-agy pools without hitting switch cooldown or polling idle accounts", async () => {
+	it("rotates agy:gemini and agy:claude independently by soonest weekly reset", async () => {
+		const now = Date.now();
+		const isoInHours = (h: number) => new Date(now + h * 3600_000).toISOString();
 		const config = {
 			proxyPort: 51200,
 			bindHost: "127.0.0.1",
 			routingPolicy: "sticky-quota",
-			accountSwitchCooldownMs: 60_000,
 			requestsPerRotation: 0,
 			rotateOnQuotaDrop: 0,
 			quotaPollIntervalMs: 900000,
-			accounts: [0, 1].map((i) => ({
+			accounts: ["pro", "pro", "free"].map((tier, i) => ({
 				email: `agy${i}@example.com`,
 				refreshToken: `rt${i}`,
 				projectId: `p${i}`,
-				tier: "pro",
+				tier,
 				provider: ANTIGRAVITY_AGY_PROVIDER_ID,
 				credentials: [
 					{
@@ -136,58 +137,84 @@ describe("sticky-quota prefers Free accounts when the pin moves", () => {
 		rotator.ensureValidToken = async () => {};
 		rotator.ensureValidTokenForModel = async () => {};
 		try {
-			for (const account of rotator.accounts) {
-				account.quota = [
-					{
-						modelKey: AGY_QUOTA_POOL_GEMINI,
-						displayName: "AGY Gemini",
-						providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
-						percentRemaining: 80,
-						resetTime: null,
-						timerType: "5h",
-					},
-					{
-						modelKey: AGY_QUOTA_POOL_CLAUDE,
-						displayName: "AGY Claude",
-						providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
-						percentRemaining: 80,
-						resetTime: null,
-						timerType: "7d",
-					},
-				];
-			}
+			// acc0: gemini weekly in 4h (pro), claude fresh
+			rotator.accounts[0].quota = [
+				{
+					modelKey: AGY_QUOTA_POOL_GEMINI,
+					displayName: "AGY Gemini",
+					providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+					percentRemaining: 80,
+					resetTime: isoInHours(4),
+					timerType: "7d",
+					windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 80, resetTime: isoInHours(4), durationMs: 7 * 24 * 3600_000, active: true }],
+				},
+				{
+					modelKey: AGY_QUOTA_POOL_CLAUDE,
+					displayName: "AGY Claude",
+					providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+					percentRemaining: 100,
+					resetTime: null,
+					timerType: "fresh",
+					windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 100, resetTime: null, durationMs: 7 * 24 * 3600_000, active: false }],
+				},
+			];
+			// acc1: gemini 0%, claude weekly in 3h (pro) -> must win claude over free acc2
+			rotator.accounts[1].quota = [
+				{
+					modelKey: AGY_QUOTA_POOL_GEMINI,
+					displayName: "AGY Gemini",
+					providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+					percentRemaining: 0,
+					resetTime: isoInHours(2),
+					timerType: "7d",
+				},
+				{
+					modelKey: AGY_QUOTA_POOL_CLAUDE,
+					displayName: "AGY Claude",
+					providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+					percentRemaining: 38,
+					resetTime: isoInHours(3),
+					timerType: "7d",
+					windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 38, resetTime: isoInHours(3), durationMs: 7 * 24 * 3600_000, active: true }],
+				},
+			];
+			// acc2: free tier, both weekly in 48h
+			rotator.accounts[2].quota = [
+				{
+					modelKey: AGY_QUOTA_POOL_GEMINI,
+					displayName: "AGY Gemini",
+					providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+					percentRemaining: 90,
+					resetTime: isoInHours(48),
+					timerType: "7d",
+					windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 90, resetTime: isoInHours(48), durationMs: 7 * 24 * 3600_000, active: true }],
+				},
+				{
+					modelKey: AGY_QUOTA_POOL_CLAUDE,
+					displayName: "AGY Claude",
+					providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+					percentRemaining: 90,
+					resetTime: isoInHours(48),
+					timerType: "7d",
+					windows: [{ id: "weekly", window: "weekly", label: "Weekly", percentRemaining: 90, resetTime: isoInHours(48), durationMs: 7 * 24 * 3600_000, active: true }],
+				},
+			];
 
-			const gem = await rotator.getActiveAccount(
-				AGY_QUOTA_POOL_GEMINI,
-				undefined,
-				ANTIGRAVITY_AGY_PROVIDER_ID,
-			);
+			const gem = await rotator.getActiveAccount(AGY_QUOTA_POOL_GEMINI, undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
 			assert.equal(gem?.config.email, "agy0@example.com");
 			rotator.finishRequest(gem, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
 
-			// Even if modelState previously pointed agy:claude at account 1, the shared AGY
-			// sticky pin converges it onto account 0 without triggering the 60s switch cooldown.
-			rotator.modelState.set(AGY_QUOTA_POOL_CLAUDE, {
-				activeAccountIndex: 1,
-				stickyAccountIndex: 1,
-				quotaAtRotationStart: 80,
-				requestsOnActiveAccount: 0,
-			});
-
-			const cla = await rotator.getActiveAccount(
-				AGY_QUOTA_POOL_CLAUDE,
-				undefined,
-				ANTIGRAVITY_AGY_PROVIDER_ID,
-			);
-			assert.equal(cla?.config.email, "agy0@example.com");
-			assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_CLAUDE)?.activeAccountIndex, 0);
+			const cla = await rotator.getActiveAccount(AGY_QUOTA_POOL_CLAUDE, undefined, ANTIGRAVITY_AGY_PROVIDER_ID);
+			assert.equal(cla?.config.email, "agy1@example.com");
 			rotator.finishRequest(cla, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+
+			assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_GEMINI)?.activeAccountIndex, 0);
+			assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_CLAUDE)?.activeAccountIndex, 1);
 
 			const targets = rotator.getActiveAgyPollTargets() as Set<any>;
 			assert.deepEqual(
-				Array.from(targets, (acc) => acc.config.email),
-				["agy0@example.com"],
-				"idle second AGY account must not be polled when shared account serves both pools",
+				Array.from(targets, (acc) => acc.config.email).sort(),
+				["agy0@example.com", "agy1@example.com"],
 			);
 		} finally {
 			clearTimeout(rotator.stateSaveTimer);
@@ -196,7 +223,7 @@ describe("sticky-quota prefers Free accounts when the pin moves", () => {
 		}
 	});
 
-	it("converges agy:claude onto the replacement account after agy:gemini moves the shared AGY pin", async () => {
+	it("still prefers Free accounts on equal fresh weekly resets", () => {
 		const config = {
 			proxyPort: 51200,
 			bindHost: "127.0.0.1",
@@ -204,11 +231,11 @@ describe("sticky-quota prefers Free accounts when the pin moves", () => {
 			requestsPerRotation: 0,
 			rotateOnQuotaDrop: 0,
 			quotaPollIntervalMs: 900000,
-			accounts: [0, 1].map((i) => ({
-				email: `agy${i}@example.com`,
+			accounts: ["pro", "free"].map((tier, i) => ({
+				email: `fresh-${i}@example.com`,
 				refreshToken: `rt${i}`,
 				projectId: `p${i}`,
-				tier: "pro",
+				tier,
 				provider: ANTIGRAVITY_AGY_PROVIDER_ID,
 				credentials: [
 					{
@@ -222,69 +249,24 @@ describe("sticky-quota prefers Free accounts when the pin moves", () => {
 
 		const rotator = new AccountRotator(config) as any;
 		rotator.stopQuotaPolling();
-		rotator.ensureValidToken = async () => {};
-		rotator.ensureValidTokenForModel = async () => {};
 		try {
 			for (const account of rotator.accounts) {
 				account.quota = [
 					{
-						modelKey: AGY_QUOTA_POOL_GEMINI,
-						displayName: "AGY Gemini",
-						providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
-						percentRemaining: 80,
-						resetTime: null,
-						timerType: "5h",
-					},
-					{
 						modelKey: AGY_QUOTA_POOL_CLAUDE,
 						displayName: "AGY Claude",
 						providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
-						percentRemaining: 80,
+						percentRemaining: 100,
 						resetTime: null,
-						timerType: "7d",
+						timerType: "fresh",
 					},
 				];
 			}
-
-			const gem0 = await rotator.getActiveAccount(
-				AGY_QUOTA_POOL_GEMINI,
-				undefined,
-				ANTIGRAVITY_AGY_PROVIDER_ID,
-			);
-			assert.equal(gem0?.config.email, "agy0@example.com");
-			rotator.finishRequest(gem0, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
-
-			const cla0 = await rotator.getActiveAccount(
-				AGY_QUOTA_POOL_CLAUDE,
-				undefined,
-				ANTIGRAVITY_AGY_PROVIDER_ID,
-			);
-			assert.equal(cla0?.config.email, "agy0@example.com");
-			rotator.finishRequest(cla0, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
-
-			// Exhaust agy:gemini on account 0 while agy:claude still has 80% on account 0.
-			rotator.accounts[0].quota[0].percentRemaining = 0;
-
-			const gem1 = await rotator.getActiveAccount(
-				AGY_QUOTA_POOL_GEMINI,
-				undefined,
-				ANTIGRAVITY_AGY_PROVIDER_ID,
-			);
-			assert.equal(gem1?.config.email, "agy1@example.com");
-			rotator.finishRequest(gem1, AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID);
-
-			const cla1 = await rotator.getActiveAccount(
-				AGY_QUOTA_POOL_CLAUDE,
-				undefined,
-				ANTIGRAVITY_AGY_PROVIDER_ID,
-			);
-			assert.equal(cla1?.config.email, "agy1@example.com");
-			assert.equal(rotator.modelState.get(AGY_QUOTA_POOL_CLAUDE)?.activeAccountIndex, 1);
-			rotator.finishRequest(cla1, AGY_QUOTA_POOL_CLAUDE, ANTIGRAVITY_AGY_PROVIDER_ID);
+			const picked = rotator.pickBestModelAccount(AGY_QUOTA_POOL_CLAUDE, Date.now(), -1);
+			assert.equal(picked?.config.email, "fresh-1@example.com");
 		} finally {
 			clearTimeout(rotator.stateSaveTimer);
 			rotator.stateSaveTimer = null;
-			rotator.clearRequestWaiterWake?.();
 		}
 	});
 });

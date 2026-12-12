@@ -305,7 +305,6 @@ export class AccountRotator {
   private modelState = new Map<string, ModelRotationState>();
   // Fallback for requests where model can't be resolved
   private defaultIndex = 0;
-  private sharedStickyIndexByProvider = new Map<string, number>();
   private static readonly MAX_SWITCH_COOLDOWN_QUEUE_WAIT_MS = 120_000;
   private startTime = Date.now();
   private quotaPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1084,10 +1083,6 @@ export class AccountRotator {
           }
         }
         this.reconcileExpiredQuotaWindows(account, now);
-      }
-      if (this.config.routingPolicy === "sticky-quota") {
-        this.pinSharedStickyAccount(AGY_QUOTA_POOL_GEMINI, now);
-        this.pinSharedStickyAccount(AGY_QUOTA_POOL_CLAUDE, now);
       }
       this.log("Loaded persisted state");
       if (prunedDeprecatedModels) {
@@ -2104,6 +2099,117 @@ export class AccountRotator {
     return policy === "sequential-quota" || policy === "sticky-quota";
   }
 
+  private isWeeklyResetPriorityPool(modelKey: string): boolean {
+    const lower = modelKey.trim().toLowerCase();
+    return (
+      lower === AGY_QUOTA_POOL_CLAUDE ||
+      lower === AGY_QUOTA_POOL_GEMINI ||
+      lower === "claude" ||
+      lower === "gemini"
+    );
+  }
+
+  private getWeeklyResetAtMs(
+    account: AccountRuntime,
+    modelKey: string,
+    now: number,
+  ): number {
+    const quotaKey = this.resolveQuotaLookupKey(account, modelKey);
+    const q = this.findAccountQuotaRow(account, quotaKey);
+    if (!q) return Infinity;
+    if (Array.isArray(q.windows) && q.windows.length > 0) {
+      let earliestWeekly = Infinity;
+      for (const w of q.windows) {
+        const winKey = w.window?.trim().toLowerCase() ?? "";
+        const isWeekly =
+          winKey === "weekly" ||
+          winKey === "7d" ||
+          (w.durationMs !== undefined &&
+            w.durationMs >= 6 * 24 * 3600_000 &&
+            w.durationMs <= 8 * 24 * 3600_000);
+        if (!isWeekly || !w.resetTime) continue;
+        const resetMs = Date.parse(w.resetTime);
+        if (Number.isFinite(resetMs) && resetMs > now && resetMs < earliestWeekly) {
+          earliestWeekly = resetMs;
+        }
+      }
+      return earliestWeekly;
+    }
+    if (q.resetTime) {
+      const resetMs = Date.parse(q.resetTime);
+      if (
+        Number.isFinite(resetMs) &&
+        resetMs > now &&
+        (q.timerType === "7d" || resetMs - now > 6 * 3600_000)
+      ) {
+        return resetMs;
+      }
+    }
+    return Infinity;
+  }
+
+  private isModelConfirmedActiveForAccount(
+    account: AccountRuntime,
+    modelKey: string,
+    autoScope?: AutoAccountScope,
+  ): boolean {
+    const modelId = autoScope?.modelId;
+    if (!modelId) return false;
+    const providerId = autoScope?.providerId ?? getProviderIdForPoolKey(modelKey);
+    if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      return agyModelCatalog.accountHasModel(getAccountIdentity(account), modelId) === true;
+    }
+    if (providerId === DEFAULT_PROVIDER) {
+      return dynamicCatalog.hasModelForAccount(getAccountIdentity(account), modelId);
+    }
+    return false;
+  }
+
+  private isBetterWeeklyResetCandidate(
+    candidate: {
+      account: AccountRuntime;
+      modelConfirmed: boolean;
+      weeklyResetAt: number;
+      quota: number;
+      tierRank: number;
+    },
+    current: {
+      account: AccountRuntime;
+      modelConfirmed: boolean;
+      weeklyResetAt: number;
+      quota: number;
+      tierRank: number;
+    } | null,
+    policy: Config["routingPolicy"],
+  ): boolean {
+    if (!current) return true;
+    if (candidate.modelConfirmed !== current.modelConfirmed) {
+      return candidate.modelConfirmed;
+    }
+    const candTimed = Number.isFinite(candidate.weeklyResetAt);
+    const currTimed = Number.isFinite(current.weeklyResetAt);
+    if (candTimed !== currTimed) {
+      return candTimed;
+    }
+    if (candTimed && currTimed && candidate.weeklyResetAt !== current.weeklyResetAt) {
+      return candidate.weeklyResetAt < current.weeklyResetAt;
+    }
+    const candFree = candidate.tierRank === FREE_TIER_RANK;
+    const currFree = current.tierRank === FREE_TIER_RANK;
+    if (candFree !== currFree) {
+      return candFree;
+    }
+    if (policy === "sticky-quota") {
+      const partialNew = candidate.quota > 0 && candidate.quota < 100;
+      const partialCur = current.quota > 0 && current.quota < 100;
+      if (partialNew !== partialCur) return partialNew;
+      if (partialNew && partialCur && candidate.quota !== current.quota) {
+        return candidate.quota < current.quota;
+      }
+    }
+    return false;
+  }
+
   private pickBestModelAccount(
     modelKey: string,
     now: number,
@@ -2122,11 +2228,10 @@ export class AccountRotator {
     } | null = null;
     const policy = this.config.routingPolicy || "timer-first";
     const sequentialOrder = this.isQuotaAwarePolicy(policy);
+    const weeklyPriority = sequentialOrder && this.isWeeklyResetPriorityPool(modelKey);
 
     if (this.isSharedStickyPool(modelKey)) {
-      const providerId = getProviderIdForPoolKey(modelKey);
-      const sharedIdx = this.getSharedStickyIndex(providerId);
-      const shared = this.accounts[sharedIdx];
+      const shared = this.accounts[this.defaultIndex];
       if (
         shared &&
         !this.isSharedAccountSpent(shared, modelKey, now) &&
@@ -2137,7 +2242,7 @@ export class AccountRotator {
           // Never spill onto a second account while the shared one only waits briefly.
           return null;
         }
-        if (sharedIdx !== excludeIdx) {
+        if (this.defaultIndex !== excludeIdx) {
           return shared;
         }
         // Caller explicitly excluded this available shared account (e.g. upstream 500):
@@ -2156,6 +2261,13 @@ export class AccountRotator {
       }
     }
 
+    let weeklyBest: {
+      account: AccountRuntime;
+      modelConfirmed: boolean;
+      weeklyResetAt: number;
+      quota: number;
+      tierRank: number;
+    } | null = null;
     let sequentialFreeBest: { account: AccountRuntime; quota: number } | null = null;
     let sequentialFallback: { account: AccountRuntime; quota: number } | null = null;
     const isBetterStickyCandidate = (
@@ -2206,6 +2318,19 @@ export class AccountRotator {
         tokenSnapshot.tokens < 1
       )
         continue;
+      if (weeklyPriority) {
+        const entry = {
+          account,
+          modelConfirmed: this.isModelConfirmedActiveForAccount(account, modelKey, autoScope),
+          weeklyResetAt: this.getWeeklyResetAtMs(account, modelKey, now),
+          quota,
+          tierRank: tier,
+        };
+        if (this.isBetterWeeklyResetCandidate(entry, weeklyBest, policy)) {
+          weeklyBest = entry;
+        }
+        continue;
+      }
       if (sequentialOrder) {
         // Free accounts first; within each tier under sticky-quota, prefer
         // already-started accounts (0 < quota < 100, lowest remaining first)
@@ -2248,6 +2373,9 @@ export class AccountRotator {
       }
     }
 
+    if (weeklyPriority) {
+      return weeklyBest?.account ?? null;
+    }
     if (sequentialOrder) {
       return sequentialFreeBest?.account ?? sequentialFallback?.account ?? null;
     }
@@ -2765,8 +2893,17 @@ export class AccountRotator {
     now: number,
   ): RoutingModelDiagnostics {
     const policy = this.config.routingPolicy || "timer-first";
+    const weeklyPriority =
+      this.isQuotaAwarePolicy(policy) && this.isWeeklyResetPriorityPool(modelKey);
     let selectedEmail: string | null = null;
     let selectedScore = -Infinity;
+    let selectedWeekly: {
+      account: AccountRuntime;
+      modelConfirmed: boolean;
+      weeklyResetAt: number;
+      quota: number;
+      tierRank: number;
+    } | null = null;
     let selectedMetrics: {
       priority: number;
       quota: number;
@@ -2850,7 +2987,21 @@ export class AccountRotator {
         tokenRatio,
         hybridScore,
       };
-      if (
+      if (weeklyPriority) {
+        const candidateWeekly = {
+          account,
+          modelConfirmed: false,
+          weeklyResetAt: this.getWeeklyResetAtMs(account, modelKey, now),
+          quota,
+          tierRank,
+        };
+        if (this.isBetterWeeklyResetCandidate(candidateWeekly, selectedWeekly, policy)) {
+          selectedWeekly = candidateWeekly;
+          selectedMetrics = metrics;
+          selectedScore = hybridScore;
+          selectedEmail = account.config.email;
+        }
+      } else if (
         !selectedMetrics ||
         this.compareRoutingCandidate(metrics, selectedMetrics, policy)
       ) {
@@ -3188,12 +3339,33 @@ export class AccountRotator {
       return null;
     }
 
-    const defaultAcc =
-      this.accounts[
-        this.isSharedStickyPool(modelKey)
-          ? this.getSharedStickyIndex(providerId)
-          : this.defaultIndex
-      ];
+    if (this.isWeeklyResetPriorityPool(modelKey) && !this.isSharedStickyPool(modelKey)) {
+      let bestCandidate: {
+        account: AccountRuntime;
+        modelConfirmed: boolean;
+        weeklyResetAt: number;
+        quota: number;
+        tierRank: number;
+      } | null = null;
+      for (const account of this.accounts) {
+        if (!isEligibleIgnoringConcurrency(account)) continue;
+        const quota = this.getModelQuota(account, modelKey);
+        if (quota === 0 || !this.isFreshWindowAllowed(account, modelKey)) continue;
+        const candidate = {
+          account,
+          modelConfirmed: this.isModelConfirmedActiveForAccount(account, modelKey, autoScope),
+          weeklyResetAt: this.getWeeklyResetAtMs(account, modelKey, now),
+          quota,
+          tierRank: this.getTierRank(account),
+        };
+        if (this.isBetterWeeklyResetCandidate(candidate, bestCandidate, policy)) {
+          bestCandidate = candidate;
+        }
+      }
+      return bestCandidate?.account ?? null;
+    }
+
+    const defaultAcc = this.accounts[this.defaultIndex];
     if (isEligibleIgnoringConcurrency(defaultAcc)) {
       return defaultAcc;
     }
@@ -3293,72 +3465,11 @@ export class AccountRotator {
     return account;
   }
 
-  private getSharedStickyIndex(providerId: string): number {
-    if (providerId === DEFAULT_PROVIDER) return this.defaultIndex;
-
-    const cached = this.sharedStickyIndexByProvider.get(providerId);
-    if (cached !== undefined && cached >= 0 && cached < this.accounts.length) {
-      return cached;
-    }
-
-    const last = this.lastProviderActivity.get(providerId);
-    if (last) {
-      const activityIdx = this.accounts.findIndex(
-        (account) => getAccountIdentity(account) === last.accountId,
-      );
-      if (activityIdx >= 0) {
-        return activityIdx;
-      }
-    }
-
-    let bestIdx = -1;
-    let bestLastUsed = -1;
-    let bestNonZeroQuota = false;
-    for (const [key, mState] of this.modelState.entries()) {
-      if (getProviderIdForPoolKey(key) !== providerId) continue;
-      const idx = mState.activeAccountIndex;
-      if (idx < 0 || idx >= this.accounts.length) continue;
-      const account = this.accounts[idx];
-      if (!account || !hasCredential(account.config, providerId)) continue;
-      const nonZeroQuota = this.getModelQuota(account, key) !== 0;
-      if (
-        bestIdx < 0 ||
-        account.lastUsed > bestLastUsed ||
-        (account.lastUsed === bestLastUsed &&
-          ((nonZeroQuota && !bestNonZeroQuota) ||
-            (nonZeroQuota === bestNonZeroQuota && idx < bestIdx)))
-      ) {
-        bestIdx = idx;
-        bestLastUsed = account.lastUsed;
-        bestNonZeroQuota = nonZeroQuota;
-      }
-    }
-    if (bestIdx >= 0) {
-      return bestIdx;
-    }
-
-    const defaultAccount = this.accounts[this.defaultIndex];
-    if (defaultAccount && hasCredential(defaultAccount.config, providerId)) {
-      return this.defaultIndex;
-    }
-    const firstProviderIdx = this.accounts.findIndex((account) =>
-      hasCredential(account.config, providerId),
-    );
-    return firstProviderIdx >= 0 ? firstProviderIdx : this.defaultIndex;
-  }
-
-  private setSharedStickyIndex(providerId: string, idx: number): void {
-    if (providerId === DEFAULT_PROVIDER) {
-      this.defaultIndex = idx;
-    } else {
-      this.sharedStickyIndexByProvider.set(providerId, idx);
-    }
-  }
-
   private isSharedStickyPool(modelKey: string): boolean {
-    if ((this.config.routingPolicy || "timer-first") !== "sticky-quota") return false;
-    const providerId = getProviderIdForPoolKey(modelKey);
-    return providerId === DEFAULT_PROVIDER || providerId === ANTIGRAVITY_AGY_PROVIDER_ID;
+    return (
+      (this.config.routingPolicy || "timer-first") === "sticky-quota" &&
+      getProviderIdForPoolKey(modelKey) === DEFAULT_PROVIDER
+    );
   }
 
   private isShortStickyCooldownAccount(
@@ -3422,16 +3533,14 @@ export class AccountRotator {
     return cooldown - now > AccountRotator.SHARED_ACCOUNT_SHORT_COOLDOWN_MS;
   }
 
-  /** sticky-quota: every Antigravity model pool follows one shared account per provider. */
+  /** sticky-quota: every Antigravity model pool follows one shared account. */
   private pinSharedStickyAccount(
     modelKey: string,
     now: number,
     autoScope?: AutoAccountScope,
   ): void {
     if (!this.isSharedStickyPool(modelKey)) return;
-    const providerId = getProviderIdForPoolKey(modelKey);
-    const sharedIdx = this.getSharedStickyIndex(providerId);
-    const shared = this.accounts[sharedIdx];
+    const shared = this.accounts[this.defaultIndex];
     if (
       !shared ||
       this.isSharedAccountSpent(shared, modelKey, now) ||
@@ -3442,14 +3551,14 @@ export class AccountRotator {
     }
     const state = this.modelState.get(modelKey);
     if (
-      state?.activeAccountIndex === sharedIdx &&
-      state.stickyAccountIndex === sharedIdx
+      state?.activeAccountIndex === this.defaultIndex &&
+      state.stickyAccountIndex === this.defaultIndex
     ) {
       return;
     }
     this.modelState.set(modelKey, {
-      activeAccountIndex: sharedIdx,
-      stickyAccountIndex: sharedIdx,
+      activeAccountIndex: this.defaultIndex,
+      stickyAccountIndex: this.defaultIndex,
       quotaAtRotationStart: this.getModelQuota(shared, modelKey),
       requestsOnActiveAccount: 0,
     });
@@ -3465,12 +3574,17 @@ export class AccountRotator {
   ): Promise<AccountRuntime | null> {
     if (modelKey) this.pinSharedStickyAccount(modelKey, now, autoScope);
     const state = modelKey ? this.modelState.get(modelKey) : null;
+    const useDefaultFallback = !(
+      modelKey &&
+      !state &&
+      this.isQuotaAwarePolicy() &&
+      this.isWeeklyResetPriorityPool(modelKey) &&
+      !this.isSharedStickyPool(modelKey)
+    );
     const idx =
       state?.activeAccountIndex ??
-      (modelKey && this.isSharedStickyPool(modelKey)
-        ? this.getSharedStickyIndex(getProviderIdForPoolKey(modelKey))
-        : this.defaultIndex);
-    const current = this.accounts[idx];
+      (useDefaultFallback ? this.defaultIndex : -1);
+    const current = idx >= 0 ? this.accounts[idx] : undefined;
 
     if (
       modelKey &&
@@ -3879,42 +3993,19 @@ export class AccountRotator {
     forRequest = false,
   ): Promise<AccountRuntime> {
     const providerId = getProviderIdForPoolKey(modelKey);
-    const sharedIdxBeforeStart =
-      forRequest && this.isSharedStickyPool(modelKey)
-        ? this.getSharedStickyIndex(providerId)
-        : undefined;
     if (forRequest) {
       this.startRequest(account, modelKey, providerId);
     }
     const previousActiveIndex = this.modelState.get(modelKey)?.activeAccountIndex;
     const newIdx = this.accounts.indexOf(account);
-    if (sharedIdxBeforeStart !== undefined) {
-      if (newIdx !== sharedIdxBeforeStart) {
-        // The shared account can no longer serve: the replacement takes over all models.
-        this.log(
-          `[sticky-quota] Shared account (${providerId}) moves to ${account.config.label || account.config.email}`,
-          "warn",
-        );
-        this.setSharedStickyIndex(providerId, newIdx);
-        stickyAccountIndex = newIdx;
-        const now = Date.now();
-        for (const [siblingKey] of this.modelState.entries()) {
-          if (siblingKey === modelKey || getProviderIdForPoolKey(siblingKey) !== providerId) {
-            continue;
-          }
-          if (
-            !this.isSharedAccountSpent(account, siblingKey, now) &&
-            this.isProviderEligibleForKey(account, siblingKey)
-          ) {
-            this.modelState.set(siblingKey, {
-              activeAccountIndex: newIdx,
-              stickyAccountIndex: newIdx,
-              quotaAtRotationStart: this.getModelQuota(account, siblingKey),
-              requestsOnActiveAccount: 0,
-            });
-          }
-        }
-      }
+    if (forRequest && this.isSharedStickyPool(modelKey) && newIdx !== this.defaultIndex) {
+      // The shared account can no longer serve: the replacement takes over all models.
+      this.log(
+        `[sticky-quota] Shared account moves to ${account.config.label || account.config.email}`,
+        "warn",
+      );
+      this.defaultIndex = newIdx;
+      stickyAccountIndex = newIdx;
     }
     const quota = this.getModelQuota(account, modelKey);
     const state: ModelRotationState = {
@@ -6432,14 +6523,6 @@ export class AccountRotator {
         : mergedAccounts.length > 0
           ? Math.min(Math.max(0, this.defaultIndex), mergedAccounts.length - 1)
           : 0;
-    for (const [providerId, oldIdx] of [...this.sharedStickyIndexByProvider.entries()]) {
-      const mapped = remapIndex(oldIdx);
-      if (mapped >= 0) {
-        this.sharedStickyIndexByProvider.set(providerId, mapped);
-      } else {
-        this.sharedStickyIndexByProvider.delete(providerId);
-      }
-    }
     const mappedCursor = remapIndex(this.requestCursorIndex);
     this.requestCursorIndex = mappedCursor >= 0 ? mappedCursor : 0;
 
@@ -6700,13 +6783,6 @@ export class AccountRotator {
       this.accounts.length > 0
     ) {
       this.defaultIndex = this.accounts.length - 1;
-    }
-    for (const [providerId, oldIdx] of [...this.sharedStickyIndexByProvider.entries()]) {
-      if (oldIdx === idx) {
-        this.sharedStickyIndexByProvider.delete(providerId);
-      } else if (oldIdx > idx) {
-        this.sharedStickyIndexByProvider.set(providerId, oldIdx - 1);
-      }
     }
 
     await removeAccountFromConfig(email);
