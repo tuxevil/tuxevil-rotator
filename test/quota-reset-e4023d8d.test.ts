@@ -137,4 +137,60 @@ describe("reconcileQuotaRowReset dominant window tie-break", () => {
 		assert.equal(quota.percentRemaining, 100);
 		assert.equal(quota.timerType, "7d");
 	});
+
+	it("uses the blocking weekly reset when weekly is 0% and 5h still has remaining quota", () => {
+		const H = 3_600_000;
+		const D = 24 * H;
+		const now = Date.parse("2026-12-12T11:25:00Z");
+		const reset5h = "2026-12-12T15:41:48Z";
+		const resetWeekly = "2026-12-13T21:33:27Z";
+
+		// Heals stale parent resetTime that mistakenly pointed at the 5h window
+		const healed = reconcileQuotaRowReset(
+			{
+				modelKey: "agy:gemini",
+				displayName: "Gemini Models",
+				providerId: "antigravity-agy",
+				percentRemaining: 0,
+				resetTime: reset5h,
+				timerType: "7d",
+				windows: [
+					{ id: "gemini-weekly", window: "weekly", label: "Weekly", percentRemaining: 0, resetTime: resetWeekly, durationMs: 7 * D, active: true },
+					{ id: "gemini-5h", window: "5h", label: "5h", percentRemaining: 95, resetTime: reset5h, durationMs: 5 * H, active: true },
+				],
+			},
+			now,
+		);
+		assert.equal(healed.changed, true);
+		assert.equal(healed.quota.percentRemaining, 0);
+		assert.equal(healed.quota.resetTime, resetWeekly);
+		assert.equal(healed.quota.timerType, "7d");
+
+		// Even after 5h expires, weekly 0% still governs the pool resetTime
+		const after5h = reconcileQuotaRowReset(healed.quota, Date.parse("2026-12-12T16:00:00Z"));
+		assert.equal(after5h.changed, true);
+		assert.equal(after5h.quota.percentRemaining, 0);
+		assert.equal(after5h.quota.resetTime, resetWeekly);
+		assert.equal(after5h.quota.timerType, "7d");
+
+		// When 5h is 0% and weekly still has quota, 5h governs the resetTime
+		const blocked5h = reconcileQuotaRowReset(
+			{
+				modelKey: "agy:claude",
+				displayName: "Claude",
+				providerId: "antigravity-agy",
+				percentRemaining: 0,
+				resetTime: resetWeekly,
+				timerType: "5h",
+				windows: [
+					{ id: "3p-weekly", window: "weekly", label: "Weekly", percentRemaining: 50, resetTime: resetWeekly, durationMs: 7 * D, active: true },
+					{ id: "3p-5h", window: "5h", label: "5h", percentRemaining: 0, resetTime: reset5h, durationMs: 5 * H, active: true },
+				],
+			},
+			now,
+		);
+		assert.equal(blocked5h.changed, true);
+		assert.equal(blocked5h.quota.resetTime, reset5h);
+		assert.equal(blocked5h.quota.timerType, "5h");
+	});
 });

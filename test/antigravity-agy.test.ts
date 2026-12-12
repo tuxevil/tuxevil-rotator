@@ -3700,5 +3700,123 @@ describe("antigravity-agy provider", () => {
         server.close();
       }
     });
+
+    it("uses weekly resetTime (not 5h) for summary and cooldown when weekly limit is 0% and 5h has remaining quota", async () => {
+      const now = Date.parse("2026-12-12T11:25:00Z");
+      const reset5h = "2026-12-12T15:41:48Z";
+      const resetWeekly = "2026-12-13T21:33:27Z";
+
+      // 1. parseRetrieveUserQuotaSummary selects weekly reset when weekly=0% and 5h=95%
+      const rows = parseRetrieveUserQuotaSummary(
+        {
+          response: {
+            groups: [
+              {
+                displayName: "Gemini Models",
+                buckets: [
+                  { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0, resetTime: resetWeekly },
+                  { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.95, resetTime: reset5h },
+                ],
+              },
+            ],
+          },
+        },
+        now,
+      );
+      assert.equal(rows[0]?.percentRemaining, 0);
+      assert.equal(rows[0]?.timerType, "7d");
+      assert.equal(rows[0]?.resetTime, resetWeekly);
+
+      // 2. When BOTH weekly=0% and 5h=0%, latest blocking window (weekly) still wins
+      const bothZero = parseRetrieveUserQuotaSummary(
+        {
+          response: {
+            groups: [
+              {
+                displayName: "Gemini Models",
+                buckets: [
+                  { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0, resetTime: resetWeekly },
+                  { bucketId: "gemini-5h", window: "5h", remainingFraction: 0, resetTime: reset5h },
+                ],
+              },
+            ],
+          },
+        },
+        now,
+      );
+      assert.equal(bothZero[0]?.resetTime, resetWeekly);
+      assert.equal(bothZero[0]?.timerType, "7d");
+
+      // 3. markExhausted and reconcileExpiredQuotaWindows keep/heal cooldown to the weekly reset
+      let rotator: any;
+      try {
+        rotator = new AccountRotator({
+          proxyPort: 51200,
+          bindHost: "127.0.0.1",
+          routingPolicy: "sticky-quota",
+          requestsPerRotation: 0,
+          rotateOnQuotaDrop: 0,
+          quotaPollIntervalMs: 900_000,
+          accounts: [
+            {
+              email: "weekly-zero@agy.test",
+              refreshToken: "",
+              projectId: "",
+              provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+              credentials: [
+                {
+                  provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+                  providerAccountId: "sub-weekly-zero",
+                  refreshToken: "rt-weekly-zero",
+                },
+              ],
+            },
+          ],
+        } as unknown as Config);
+        rotator.stopQuotaPolling();
+        const futureNow = Date.now();
+        const future5h = new Date(futureNow + 4 * 3600_000).toISOString();
+        const futureWeeklyMs = futureNow + 34 * 3600_000;
+        const futureWeekly = new Date(futureWeeklyMs).toISOString();
+        rotator.accounts[0].quota = [
+          {
+            modelKey: AGY_QUOTA_POOL_GEMINI,
+            displayName: "Gemini Models",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            percentRemaining: 0,
+            resetTime: future5h,
+            timerType: "7d",
+            windows: [
+              { id: "gemini-weekly", window: "weekly", label: "Weekly", percentRemaining: 0, resetTime: futureWeekly, durationMs: 7 * 24 * 3600_000, active: true },
+              { id: "gemini-5h", window: "5h", label: "5h", percentRemaining: 95, resetTime: future5h, durationMs: 5 * 3600_000, active: true },
+            ],
+          },
+        ];
+        rotator.accounts[0].cooldownsByModel[AGY_QUOTA_POOL_GEMINI] = Date.parse(future5h);
+
+        // getStatus() runs reconcileExpiredQuotaWindows -> heals both resetTime and cooldownsByModel to weekly
+        const status = rotator.getStatus();
+        const accStatus = status.accounts.find((a: any) => a.email === "weekly-zero@agy.test");
+        assert.equal(accStatus?.quota[0]?.resetTime, futureWeekly);
+        assert.equal(accStatus?.cooldownsByModel[AGY_QUOTA_POOL_GEMINI], futureWeeklyMs);
+
+        // markExhausted with 34h cooldown does not let an active 5h window overwrite quota.resetTime back to 4h
+        rotator.markExhausted(rotator.accounts[0], AGY_QUOTA_POOL_GEMINI, 34 * 3600_000, "RESOURCE_EXHAUSTED", {
+          providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+          zeroQuotaDisplay: true,
+        });
+        assert.ok(
+          Date.parse(rotator.accounts[0].quota[0].resetTime) >= futureNow + 33 * 3600_000,
+          `expected weekly resetTime, got ${rotator.accounts[0].quota[0].resetTime}`,
+        );
+      } finally {
+        rotator?.stopQuotaPolling();
+        if (rotator?.stateSaveTimer) {
+          clearTimeout(rotator.stateSaveTimer);
+          rotator.stateSaveTimer = null;
+        }
+        await setCachedState({ modelAccounts: {}, accounts: {} });
+      }
+    });
   });
 });

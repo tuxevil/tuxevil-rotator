@@ -34,7 +34,7 @@ import {
   resolveDisplayModelKey,
 } from "./types.js";
 import { dynamicCatalog } from "./providers/google-antigravity/dynamic-catalog.js";
-import { reconcileQuotaRowReset } from "./quota-reset.js";
+import { reconcileQuotaRowReset, resolveQuotaSummaryResetTime } from "./quota-reset.js";
 import { isDeprecatedAntigravityModel } from "./providers/google-antigravity/deprecated-models.js";
 import {
   reportFlagEvent,
@@ -4971,7 +4971,11 @@ export class AccountRotator {
     account.consecutiveErrors = 0;
     if (!account.flagged) account.lastError = null;
     const exhaustedProviderId = options?.providerId ?? getProviderIdForPoolKey(modelKey);
-    this.recordProviderAccountActivity(account, exhaustedProviderId, now);
+    this.recordProviderAccountActivity(
+      account,
+      this.resolveSwitchCooldownScopeKey(modelKey, exhaustedProviderId),
+      now,
+    );
 
     // A transient rate limit still cools the account down, but it must not
     // overwrite the real quota reading: the pool is not exhausted, the request
@@ -5028,12 +5032,9 @@ export class AccountRotator {
             targetWin.resetTime = resetIso;
             targetWin.active = true;
           }
-          const earliest = quota.windows
-            .filter((w) => w.active && Boolean(w.resetTime))
-            .map((w) => w.resetTime as string)
-            .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
-          if (earliest) {
-            quota.resetTime = earliest;
+          const summaryReset = resolveQuotaSummaryResetTime(quota.windows);
+          if (summaryReset) {
+            quota.resetTime = summaryReset;
           }
         }
       }
@@ -6236,9 +6237,21 @@ export class AccountRotator {
     for (const row of account.quota) {
       const reconciled = reconcileQuotaRowReset(row, now);
       nextQuota.push(reconciled.quota);
-      if (reconciled.changed) {
+      const cooldown = account.cooldownsByModel[row.modelKey];
+      const blockingResetAt =
+        reconciled.quota.percentRemaining === 0 && reconciled.quota.resetTime
+          ? Date.parse(reconciled.quota.resetTime)
+          : NaN;
+      if (
+        cooldown !== undefined &&
+        Number.isFinite(blockingResetAt) &&
+        blockingResetAt > now &&
+        cooldown < blockingResetAt
+      ) {
+        account.cooldownsByModel[row.modelKey] = blockingResetAt;
         anyChanged = true;
-        const cooldown = account.cooldownsByModel[row.modelKey];
+      } else if (reconciled.changed) {
+        anyChanged = true;
         if (cooldown !== undefined && cooldown <= now) {
           delete account.cooldownsByModel[row.modelKey];
         }

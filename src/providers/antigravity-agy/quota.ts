@@ -5,6 +5,7 @@
 
 import { getAccountIdentity } from "../../account-identity.js";
 import { observeQuota } from "../../quota-observation.js";
+import { resolveQuotaSummaryResetTime } from "../../quota-reset.js";
 import type { AccountRuntime, AntigravitySanction, ModelQuota, QuotaWindow } from "../../types.js";
 import type { QuotaFetchContext } from "../adapter.js";
 import { formatQuotaResetRemaining, sortQuotaPools } from "../credential-helpers.js";
@@ -188,14 +189,19 @@ function buildRowsFromGroups(groups: RawGroup[], now = Date.now()): ModelQuota[]
     const dominant = windows.reduce((best, w) => {
       if (w.percentRemaining < best.percentRemaining) return w;
       if (w.percentRemaining > best.percentRemaining) return best;
+      if (w.percentRemaining === 0 && best.percentRemaining === 0) {
+        const wReset = w.resetTime ? Date.parse(w.resetTime) : -Infinity;
+        const bestReset = best.resetTime ? Date.parse(best.resetTime) : -Infinity;
+        if (Number.isFinite(wReset) && Number.isFinite(bestReset) && wReset !== bestReset) {
+          return wReset > bestReset ? w : best;
+        }
+        return (w.durationMs ?? -Infinity) > (best.durationMs ?? -Infinity) ? w : best;
+      }
       if (w.active !== best.active) return w.active ? w : best;
       return (w.durationMs ?? Infinity) < (best.durationMs ?? Infinity) ? w : best;
     }, windows[0]);
 
-    const earliestReset = windows
-      .map((w) => w.resetTime)
-      .filter((r): r is string => Boolean(r))
-      .sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
+    const summaryReset = resolveQuotaSummaryResetTime(windows);
 
     const timerType = classifyTimerType(
       dominant.window,
@@ -210,7 +216,7 @@ function buildRowsFromGroups(groups: RawGroup[], now = Date.now()): ModelQuota[]
       windows,
       ...(info.description ? { groupDescription: info.description } : {}),
       percentRemaining: dominant.percentRemaining,
-      resetTime: earliestReset,
+      resetTime: summaryReset,
       timerType,
     };
     row.observation = observeQuota(row, now, "derived", "reported");
