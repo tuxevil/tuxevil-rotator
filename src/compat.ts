@@ -1658,6 +1658,7 @@ export async function streamCompatSse(
     rawResponse,
     streamError,
     finishReason: upstreamFinishReason,
+    ...(reqClosed ? { aborted: true } : {}),
   };
 }
 
@@ -2346,6 +2347,7 @@ export async function streamResponsesSse(
     toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
     streamError,
     finishReason: upstreamFinishReason,
+    ...(reqClosed ? { aborted: true } : {}),
     rawResponse: {
       id: responseId,
       object: "response",
@@ -2484,7 +2486,7 @@ async function completeResponsesViaRotator(
         rotator,
         body,
         context,
-        completion.streamError ? 502 : response.status,
+        completion.aborted ? 499 : completion.streamError ? 502 : response.status,
         completion,
         undefined,
         options,
@@ -2522,7 +2524,7 @@ async function completeResponsesViaRotator(
   }
   return {
     completion: outcome.result,
-    status: 200,
+    status: outcome.result.aborted ? 499 : outcome.result.streamError ? 502 : 200,
     streamed: true,
     context: outcome.context,
     compressionStats: options?.compressionStats,
@@ -2612,7 +2614,7 @@ async function completeViaRotator(
             rotator,
             body,
             context,
-            completion.streamError ? 502 : response.status,
+            completion.aborted ? 499 : completion.streamError ? 502 : response.status,
             completion,
             undefined,
             options,
@@ -2657,7 +2659,7 @@ async function completeViaRotator(
             rotator,
             body,
             context,
-            completion.streamError ? 502 : response.status,
+            completion.aborted ? 499 : completion.streamError ? 502 : response.status,
             completion,
             undefined,
             options,
@@ -2737,10 +2739,11 @@ async function completeViaRotator(
       compressionStats: options?.compressionStats,
     };
   }
+  if (outcome.result.aborted && !res.headersSent) return { completion: outcome.result, status: 499, errorText: "Request aborted by client", streamed: false, context: outcome.context };
   if (outcome.result.streamError && !res.headersSent) return { completion: outcome.result, status: 502, errorText: outcome.result.streamError, streamed: false, context: outcome.context };
   return {
     completion: outcome.result,
-    status: 200,
+    status: outcome.result.aborted ? 499 : outcome.result.streamError ? 502 : 200,
     streamed: streamMode !== "none",
     context: outcome.context,
     isDeduplicated,

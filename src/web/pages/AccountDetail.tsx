@@ -313,6 +313,13 @@ function ProviderProblems({ account }: { account: DashboardAccount }): JSX.Eleme
         {invalid.map(([provider, reason]) => (
           <div key={`i-${provider}`}>
             <strong>{providerLabel(provider)}</strong> credential rejected: {masker.value.text(reason)}
+            {!/TOS_VIOLATION|Terms of Service/i.test(reason) && (
+              <div style={{ marginTop: "6px" }}>
+                <Button size="sm" variant="primary" onClick={() => openAddAccount(provider)}>
+                  Re-authenticate
+                </Button>
+              </div>
+            )}
           </div>
         ))}
         {turnedOff.map((provider) => (

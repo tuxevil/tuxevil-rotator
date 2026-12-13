@@ -29,6 +29,24 @@ export class AgyRpcError extends Error {
   }
 }
 
+const AGY_AUTH_EXPIRED_RE =
+  /you are not logged into antigravity|error getting token source|not logged in|invalid_grant|token has been expired or revoked|oauth2:\s*cannot fetch token|failed to refresh (?:oauth )?token|re-?authenticate|re-?login required|\bunauthenticated\b/i;
+
+/**
+ * Antigravity's `language_server` often wraps revoked/expired Google OAuth
+ * credentials (e.g., after a password change) inside a Connect `internal`
+ * (HTTP 500) error such as `"error getting token source: You are not logged
+ * into Antigravity."` rather than `unauthenticated` (401).
+ */
+export function isAgyAuthExpiredError(
+  message: string | undefined | null,
+  connectCode?: string,
+): boolean {
+  if (connectCode?.trim().toLowerCase() === "unauthenticated") return true;
+  if (!message) return false;
+  return AGY_AUTH_EXPIRED_RE.test(message);
+}
+
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.toLowerCase();
   return (
@@ -135,7 +153,7 @@ export async function callUnaryRpc<TReq, TRes>(
   },
 ): Promise<TRes> {
   const { url, isHttps } = validateRpcUrl(handle.baseUrl, method);
-  const payload = JSON.stringify(body ?? {});
+  const payload = stringifyWellFormed(body ?? {});
   const timeoutMs = options?.timeoutMs ?? 60_000;
 
   return new Promise<TRes>((resolve, reject) => {
@@ -218,13 +236,37 @@ export async function callUnaryRpc<TReq, TRes>(
   });
 }
 
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+export function toWellFormedString(value: string): string {
+  return value.replace(LONE_SURROGATE, "\ufffd");
+}
+
+/** JSON.stringify that replaces lone surrogates (which the LS proto parser rejects) with U+FFFD. */
+export function stringifyWellFormed(value: unknown): string {
+  return JSON.stringify(value, (_key, v) => (typeof v === "string" ? toWellFormedString(v) : v));
+}
+
 export function encodeConnectEnvelope(payload: unknown): Buffer {
-  const bodyBytes = Buffer.from(JSON.stringify(payload ?? {}), "utf8");
+  const bodyBytes = Buffer.from(stringifyWellFormed(payload ?? {}), "utf8");
   const frame = Buffer.allocUnsafe(5 + bodyBytes.length);
   frame.writeUInt8(0x00, 0);
   frame.writeUInt32BE(bodyBytes.length, 1);
   bodyBytes.copy(frame, 5);
   return frame;
+}
+
+const DEFAULT_AGY_INFERENCE_TIMEOUT_MS = 240_000;
+
+export function getAgyInferenceTimeoutMs(): number {
+  const raw = process.env.TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 1_000) {
+      return Math.floor(parsed);
+    }
+  }
+  return DEFAULT_AGY_INFERENCE_TIMEOUT_MS;
 }
 
 export async function* callServerStreamRpc<TReq, TFrame>(
@@ -238,7 +280,7 @@ export async function* callServerStreamRpc<TReq, TFrame>(
 ): AsyncGenerator<TFrame, void, void> {
   const { url, isHttps } = validateRpcUrl(handle.baseUrl, method);
   const envelope = encodeConnectEnvelope(body);
-  const timeoutMs = options?.timeoutMs ?? 180_000;
+  const timeoutMs = options?.timeoutMs ?? getAgyInferenceTimeoutMs();
 
   const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
     if (options?.signal?.aborted) {
@@ -390,6 +432,9 @@ export interface LsGetUserStatusResponse {
         teamsTier?: string;
         planName?: string;
       };
+    };
+    cascadeModelConfigData?: {
+      errorMessage?: string;
     };
   };
 }
@@ -611,7 +656,7 @@ export function getModelResponse(
 ): Promise<LsGetModelResponseResponse> {
   return callUnaryRpc(handle, "GetModelResponse", request, {
     signal,
-    timeoutMs: 180_000,
+    timeoutMs: getAgyInferenceTimeoutMs(),
   });
 }
 
@@ -622,6 +667,6 @@ export function streamModelResponse(
 ): AsyncGenerator<LsStreamModelResponseFrame, void, void> {
   return callServerStreamRpc(handle, "StreamModelResponse", request, {
     signal,
-    timeoutMs: 180_000,
+    timeoutMs: getAgyInferenceTimeoutMs(),
   });
 }

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- **Independent AGY pool rotation by confirmed model & soonest weekly reset**: Keeps `agy:claude` and `agy:gemini` independent under `sticky-quota` / `sequential-quota`, yields untouched `100%` `fresh` pins to eligible accounts with active weekly windows, prioritizes model-confirmed candidates and soonest finite weekly resets, persists per-account AGY model ownership (`agyModelOwnership`), and bounds on-demand model probing of unverified AGY candidates (max 3 probes per rotation, 60s retry cooldown).
+- **`accountSwitchCooldownMs` guard & discovered tier persistence**: Adds configurable minimum wait before switching to another account within the same provider/pool (`config.accountSwitchCooldownMs`, `TUXEVIL_ROTATOR_ACCOUNT_SWITCH_COOLDOWN_MS`, and Dashboard Settings UI) with bounded FIFO queuing up to `120s`, immediate `AbortSignal` cancellation, and persisted account tiers when polling discovers a tier update.
+- **Revoked AGY OAuth detection & Re-authenticate UX**: Detects revoked/expired AGY sessions masked by proto3 defaults (`authResult.hasValidAuth !== true` / `headlessAuthRequired`), `cascadeModelConfigData.errorMessage`, or Connect `internal` 500s (mapping them to `401 UNAUTHENTICATED`), recycles/invalidates cached `language_server` workers on auth rejection or re-authentication, and adds a **Re-authenticate** button on Account Detail.
+
+### Fixed
+
+- **Blocking weekly exhaustion resets & cooldown self-healing**: `resolveQuotaSummaryResetTime()`, `selectDominantWindow()`, `markExhausted()`, and `reconcileExpiredQuotaWindows()` now use the latest `0%` blocking reset so shorter non-exhausted windows (e.g., `5h`) do not mask or overwrite multi-day weekly exhaustion.
+- **AGY RPC, payload & streaming resilience**: Strips `thinking_signature` payloads over `64 KiB`, replaces lone surrogates before proto JSON serialization, filters non-chat image-generation models (`isUnsupportedAgyChatModel`), rotates cleanly around AGY `model not found` 500s without incrementing `consecutiveErrors`, handles deferred `AgyRpcError` responses arriving after the 1.5s pre-header grace window, recycles timed-out workers (`TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS`, default `240s`), prunes expired cooldowns and stale unowned `modelState` entries, and records post-keepalive client aborts as HTTP `499`.
+
 ## [4.8.3] - 2026-12-09
 
 ### Fixed

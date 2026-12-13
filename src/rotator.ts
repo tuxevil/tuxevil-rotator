@@ -34,7 +34,7 @@ import {
   resolveDisplayModelKey,
 } from "./types.js";
 import { dynamicCatalog } from "./providers/google-antigravity/dynamic-catalog.js";
-import { reconcileQuotaRowReset } from "./quota-reset.js";
+import { reconcileQuotaRowReset, resolveQuotaSummaryResetTime } from "./quota-reset.js";
 import { isDeprecatedAntigravityModel } from "./providers/google-antigravity/deprecated-models.js";
 import {
   reportFlagEvent,
@@ -59,6 +59,7 @@ import {
   resolveAgyQuotaPool,
 } from "./providers/antigravity-agy/catalog.js";
 import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
+import { getAgyLanguageServerManager } from "./providers/antigravity-agy/ls-manager.js";
 import { getAgyAccountVault } from "./providers/antigravity-agy/vault.js";
 import { buildAccountAuthWarning } from "./providers/google-antigravity/aicode-eligibility.js";
 import {
@@ -305,11 +306,15 @@ export class AccountRotator {
   private modelState = new Map<string, ModelRotationState>();
   // Fallback for requests where model can't be resolved
   private defaultIndex = 0;
+  private static readonly MAX_SWITCH_COOLDOWN_QUEUE_WAIT_MS = 120_000;
+  private static readonly MAX_ON_DEMAND_AGY_OWNERSHIP_PROBES = 3;
+  private static readonly AGY_OWNERSHIP_PROBE_RETRY_COOLDOWN_MS = 60_000;
   private startTime = Date.now();
   private quotaPollTimer: ReturnType<typeof setTimeout> | null = null;
   private quotaInitialPollTimer: ReturnType<typeof setTimeout> | null = null;
   private quotaPollingStopped = false;
   private quotaPolls = new WeakMap<AccountRuntime, Promise<boolean>>();
+  private agyOwnershipProbeAttemptedAt = new WeakMap<AccountRuntime, number>();
   private quotaRepollRequested = new WeakSet<AccountRuntime>();
   private quotaRepollIncludeAgy = new WeakSet<AccountRuntime>();
   private quotaRepollForceCooldownSync = new WeakSet<AccountRuntime>();
@@ -318,6 +323,20 @@ export class AccountRotator {
   private quotaPollCycle: Promise<void> | null = null;
   private lastServeQuotaRefreshAt = new WeakMap<AccountRuntime, number>();
   private static readonly SERVE_QUOTA_REFRESH_DEBOUNCE_MS = 60_000;
+  private lastProviderActivity = new Map<string, { accountId: string; email: string; at: number }>();
+  private providerSwitchCooldownUntil = new Map<string, number>();
+  private modelScopedFallbackState = new Map<
+    string,
+    {
+      poolKey: string;
+      activeAccountId: string;
+      stickyAccountId?: string;
+      quotaAtRotationStart: number;
+      requestsOnActiveAccount: number;
+    }
+  >();
+  private activeSwitchScopesByLease = new Map<string, string[]>();
+  private lastSwitchScopeByAccountPool = new Map<string, string>();
   private inFlightRefreshes = new WeakMap<AccountRuntime, Map<string, Promise<void>>>();
   private requestCursorIndex = -1;
   private requestWaiters: AccountRequestWaiter[] = [];
@@ -453,7 +472,7 @@ export class AccountRotator {
       const quotaScore = quota < 0 ? 0.5 : Math.max(0, Math.min(1, quota / 100));
       const capacity = Math.max(1, this.config.maxConcurrentRequestsPerAccount ?? 5);
       const loadScore = Math.max(0, Math.min(1, 1 - account.inFlightRequests / capacity));
-      const healthScore = this.getHealthScoreBreakdown(account).score;
+      const healthScore = this.getHealthScoreBreakdown(account, now).score;
       bestScore = Math.max(bestScore, 0.55 * healthScore + 0.3 * quotaScore + 0.15 * loadScore);
     }
     return {
@@ -507,6 +526,18 @@ export class AccountRotator {
 
     const targets = new Set<AccountRuntime>();
     for (const poolKey of [AGY_QUOTA_POOL_GEMINI, AGY_QUOTA_POOL_CLAUDE]) {
+      for (const fallbackState of this.modelScopedFallbackState.values()) {
+        if (fallbackState.poolKey !== poolKey) continue;
+        const fallbackAcc = this.accounts[this.resolveAccountIndexByIdentity(fallbackState.activeAccountId)];
+        if (
+          fallbackAcc &&
+          this.isAgyAccountEligible(fallbackAcc) &&
+          this.getModelQuota(fallbackAcc, poolKey) !== 0
+        ) {
+          targets.add(fallbackAcc);
+        }
+      }
+
       const mState = this.modelState.get(poolKey);
       const active =
         mState !== undefined ? this.accounts[mState.activeAccountIndex] : undefined;
@@ -930,19 +961,25 @@ export class AccountRotator {
           credentialGenerationFingerprint: getCredentialGenerationFingerprint(account, DEFAULT_PROVIDER),
         })),
       );
-      if (
-        Array.isArray(state.agyModelCatalog) &&
-        state.agyModelCatalog.length > 0 &&
-        this.accounts.some(
+      const agyAccountIds = this.accounts
+        .filter(
           (account) =>
             !account.disabled &&
             !account.flagged &&
             !account.invalidProviders?.[ANTIGRAVITY_AGY_PROVIDER_ID] &&
             hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID),
         )
+        .map((account) => getAccountIdentity(account));
+      if (
+        Array.isArray(state.agyModelCatalog) &&
+        state.agyModelCatalog.length > 0 &&
+        agyAccountIds.length > 0
       ) {
         agyModelCatalog.updateModels(state.agyModelCatalog);
+        agyModelCatalog.restorePersistedAccountOwnership(state.agyModelOwnership, agyAccountIds);
         this.setAgyModels(agyModelCatalog.getModelIds());
+      } else if (state.agyModelOwnership && agyAccountIds.length > 0) {
+        agyModelCatalog.restorePersistedAccountOwnership(state.agyModelOwnership, agyAccountIds);
       }
       // Load per-model account assignments
       if (state.modelAccounts) {
@@ -1057,7 +1094,11 @@ export class AccountRotator {
       // may be a dynamic Google model, so preserve it until catalog hydration.
       const maxCooldown = 30 * 60 * 1000;
       const now = Date.now();
+      let prunedExpiredCooldowns = false;
       for (const account of this.accounts) {
+        if (this.pruneExpiredCooldowns(account, now)) {
+          prunedExpiredCooldowns = true;
+        }
         for (const [model, cooldown] of Object.entries(
           account.cooldownsByModel,
         )) {
@@ -1074,6 +1115,8 @@ export class AccountRotator {
       this.log("Loaded persisted state");
       if (prunedDeprecatedModels) {
         this.log("Pruned persisted state for deprecated Antigravity models");
+      }
+      if (prunedDeprecatedModels || prunedExpiredCooldowns) {
         this.scheduleStateSave();
       }
     } catch {
@@ -1218,6 +1261,20 @@ export class AccountRotator {
             }),
           }
         : {}),
+      ...(() => {
+        const agyOwnership = agyModelCatalog.getPersistedAccountOwnership(
+          this.accounts
+            .filter(
+              (account) =>
+                !account.disabled &&
+                !account.flagged &&
+                !account.invalidProviders?.[ANTIGRAVITY_AGY_PROVIDER_ID] &&
+                hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID),
+            )
+            .map((account) => getAccountIdentity(account)),
+        );
+        return Object.keys(agyOwnership).length > 0 ? { agyModelOwnership: agyOwnership } : {};
+      })(),
       modelAccounts,
       modelRequestCounts,
       modelStickyAccounts,
@@ -1238,7 +1295,9 @@ export class AccountRotator {
       disabledProvidersByAccount,
       accounts: {},
     };
+    const now = Date.now();
     for (const account of this.accounts) {
+      this.pruneExpiredCooldowns(account, now);
       disabledProvidersByAccount[getAccountIdentity(account)] = [...(account.disabledProviders ?? [])];
       state.accounts[account.config.email] = {
         totalRequests: account.totalRequests,
@@ -1580,6 +1639,9 @@ export class AccountRotator {
           const prevLastQuotaPoll = account.lastQuotaPoll;
           const prevQuotaJson = JSON.stringify(account.quota);
           const prevTier = account.config.tier;
+          const hadAgyOwnership =
+            pid === ANTIGRAVITY_AGY_PROVIDER_ID &&
+            agyModelCatalog.hasAccountOwnership(getAccountIdentity(account));
           await getProviderAdapter(pid).fetchQuota(account, providerQuotaCtx);
           if (account.flagged) break;
           if (pid === DEFAULT_PROVIDER) {
@@ -1594,6 +1656,20 @@ export class AccountRotator {
               this.setAgyModels(ids);
               if (changed) this.scheduleStateSave();
             }
+            if (
+              !hadAgyOwnership &&
+              agyModelCatalog.hasAccountOwnership(getAccountIdentity(account))
+            ) {
+              this.scheduleStateSave();
+            }
+          }
+          if (account.config.tier !== prevTier) {
+            const cfgAcc = this.config.accounts.find((a) => a.email === account.config.email);
+            if (cfgAcc) {
+              cfgAcc.tier = account.config.tier;
+              cfgAcc.type = account.config.type;
+            }
+            void saveAccountsConfig(this.config).catch(() => undefined);
           }
           const providerUpdatedQuota =
             account.lastQuotaPoll !== prevLastQuotaPoll ||
@@ -1874,7 +1950,16 @@ export class AccountRotator {
       const windows = account.quota.filter((quota) => quota.modelKey === "session" || quota.modelKey === "weekly");
       if (windows.length > 0) return Math.min(...windows.map((quota) => quota.percentRemaining));
     }
-    if (!q) return -1;
+    if (!q) {
+      if (
+        getProviderIdForPoolKey(quotaKey) === ANTIGRAVITY_AGY_PROVIDER_ID &&
+        account.lastQuotaPoll > 0 &&
+        account.quota.some((row) => row.providerId === ANTIGRAVITY_AGY_PROVIDER_ID)
+      ) {
+        return 0;
+      }
+      return -1;
+    }
     // Legacy Ollama state used a session pool gated by a weekly pool. Keep
     // that compatibility rule only for old in-memory state; current Ollama
     // accounts expose one monthly pool and need no secondary gate.
@@ -2051,11 +2136,275 @@ export class AccountRotator {
     return policy === "sequential-quota" || policy === "sticky-quota";
   }
 
+  private isWeeklyResetPriorityPool(modelKey: string): boolean {
+    const lower = modelKey.trim().toLowerCase();
+    return (
+      lower === AGY_QUOTA_POOL_CLAUDE ||
+      lower === AGY_QUOTA_POOL_GEMINI ||
+      lower === "claude" ||
+      lower === "gemini"
+    );
+  }
+
+  private getWeeklyResetAtMs(
+    account: AccountRuntime,
+    modelKey: string,
+    now: number,
+  ): number {
+    const quotaKey = this.resolveQuotaLookupKey(account, modelKey);
+    const q = this.findAccountQuotaRow(account, quotaKey);
+    if (!q) return Infinity;
+    if (Array.isArray(q.windows) && q.windows.length > 0) {
+      let earliestWeekly = Infinity;
+      for (const w of q.windows) {
+        const winKey = w.window?.trim().toLowerCase() ?? "";
+        const isWeekly =
+          winKey === "weekly" ||
+          winKey === "7d" ||
+          (w.durationMs !== undefined &&
+            w.durationMs >= 6 * 24 * 3600_000 &&
+            w.durationMs <= 8 * 24 * 3600_000);
+        if (!isWeekly || !w.resetTime) continue;
+        const resetMs = Date.parse(w.resetTime);
+        if (Number.isFinite(resetMs) && resetMs > now && resetMs < earliestWeekly) {
+          earliestWeekly = resetMs;
+        }
+      }
+      return earliestWeekly;
+    }
+    if (q.resetTime) {
+      const resetMs = Date.parse(q.resetTime);
+      if (
+        Number.isFinite(resetMs) &&
+        resetMs > now &&
+        (q.timerType === "7d" || resetMs - now > 6 * 3600_000)
+      ) {
+        return resetMs;
+      }
+    }
+    return Infinity;
+  }
+
+  private isModelConfirmedActiveForAccount(
+    account: AccountRuntime,
+    modelKey: string,
+    autoScope?: AutoAccountScope,
+  ): boolean {
+    const modelId = autoScope?.modelId;
+    if (!modelId) return false;
+    const providerId = autoScope?.providerId ?? getProviderIdForPoolKey(modelKey);
+    if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      return agyModelCatalog.accountHasModel(getAccountIdentity(account), modelId) === true;
+    }
+    if (providerId === DEFAULT_PROVIDER) {
+      return dynamicCatalog.hasModelForAccount(getAccountIdentity(account), modelId);
+    }
+    return false;
+  }
+
+  private isBetterWeeklyResetCandidate(
+    candidate: {
+      account: AccountRuntime;
+      modelConfirmed: boolean;
+      weeklyResetAt: number;
+      quota: number;
+      tierRank: number;
+    },
+    current: {
+      account: AccountRuntime;
+      modelConfirmed: boolean;
+      weeklyResetAt: number;
+      quota: number;
+      tierRank: number;
+    } | null,
+    policy: Config["routingPolicy"],
+  ): boolean {
+    if (!current) return true;
+    if (candidate.modelConfirmed !== current.modelConfirmed) {
+      return candidate.modelConfirmed;
+    }
+    const candTimed = Number.isFinite(candidate.weeklyResetAt);
+    const currTimed = Number.isFinite(current.weeklyResetAt);
+    if (candTimed !== currTimed) {
+      return candTimed;
+    }
+    if (candTimed && currTimed && candidate.weeklyResetAt !== current.weeklyResetAt) {
+      return candidate.weeklyResetAt < current.weeklyResetAt;
+    }
+    const candFree = candidate.tierRank === FREE_TIER_RANK;
+    const currFree = current.tierRank === FREE_TIER_RANK;
+    if (candFree !== currFree) {
+      return candFree;
+    }
+    if (policy === "sticky-quota") {
+      const partialNew = candidate.quota > 0 && candidate.quota < 100;
+      const partialCur = current.quota > 0 && current.quota < 100;
+      if (partialNew !== partialCur) return partialNew;
+      if (partialNew && partialCur && candidate.quota !== current.quota) {
+        return candidate.quota < current.quota;
+      }
+    }
+    return false;
+  }
+
+  private async hydrateBetterUnprobedAgyCandidates(
+    modelKey: string,
+    now: number,
+    excludeIdx: number,
+    autoScope?: AutoAccountScope,
+    fallbackTarget?: { fallbackKey: string; switchKey: string } | null,
+  ): Promise<boolean> {
+    if (this.quotaPollingStopped) return false;
+    if (
+      !autoScope ||
+      autoScope.providerId !== ANTIGRAVITY_AGY_PROVIDER_ID ||
+      !autoScope.modelId
+    ) {
+      return false;
+    }
+    const policy = this.config.routingPolicy || "timer-first";
+    if (!this.isQuotaAwarePolicy(policy) || !this.isWeeklyResetPriorityPool(modelKey)) {
+      return false;
+    }
+    if (policy === "sticky-quota" && !this.isSharedStickyPool(modelKey)) {
+      const effectiveFallback =
+        fallbackTarget !== undefined
+          ? fallbackTarget
+          : this.resolveFallbackTarget(modelKey, now, autoScope);
+      const state = effectiveFallback
+        ? this.toFallbackModelStateView(effectiveFallback.fallbackKey)
+        : this.modelState.get(modelKey);
+      const pinned =
+        state ? this.accounts[state.activeAccountIndex] : undefined;
+      if (this.isShortStickyCooldownAccount(pinned, modelKey, now, autoScope)) {
+        return false;
+      }
+    }
+
+    type WeeklyCandidate = {
+      account: AccountRuntime;
+      modelConfirmed: boolean;
+      weeklyResetAt: number;
+      quota: number;
+      tierRank: number;
+    };
+
+    const buildEntry = (
+      account: AccountRuntime,
+      modelConfirmed: boolean,
+      atNow: number,
+    ): WeeklyCandidate | null => {
+      if (!this.isProviderEligibleForKey(account, modelKey)) return null;
+      if (!this.isAvailableForModel(account, modelKey, atNow, autoScope)) return null;
+      const quota = this.getModelQuota(account, modelKey);
+      if (quota === 0 || !this.isFreshWindowAllowed(account, modelKey)) return null;
+      return {
+        account,
+        modelConfirmed,
+        weeklyResetAt: this.getWeeklyResetAtMs(account, modelKey, atNow),
+        quota,
+        tierRank: this.getTierRank(account),
+      };
+    };
+
+    const candidateIndices = Array.from({ length: this.accounts.length }, (_, offset) =>
+      excludeIdx >= 0 ? (excludeIdx + 1 + offset) % this.accounts.length : offset,
+    );
+
+    let bestConfirmed: WeeklyCandidate | null = null;
+    const unprobed: WeeklyCandidate[] = [];
+
+    for (const i of candidateIndices) {
+      if (i === excludeIdx) continue;
+      const account = this.accounts[i];
+      const accountId = getAccountIdentity(account);
+      const hasModel = agyModelCatalog.accountHasModel(accountId, autoScope.modelId, now);
+      if (hasModel === false) continue;
+      const entry = buildEntry(account, hasModel === true, now);
+      if (!entry) continue;
+      if (hasModel === true) {
+        if (this.isBetterWeeklyResetCandidate(entry, bestConfirmed, policy)) {
+          bestConfirmed = entry;
+        }
+      } else {
+        unprobed.push(entry);
+      }
+    }
+
+    if (unprobed.length === 0) return false;
+
+    const rankedUnprobed = [...unprobed].sort((a, b) => {
+      const aConfirmed = { ...a, modelConfirmed: true };
+      const bConfirmed = { ...b, modelConfirmed: true };
+      if (this.isBetterWeeklyResetCandidate(aConfirmed, bConfirmed, policy)) return -1;
+      if (this.isBetterWeeklyResetCandidate(bConfirmed, aConfirmed, policy)) return 1;
+      return 0;
+    });
+
+    let probesRun = 0;
+    for (const candidate of rankedUnprobed) {
+      if (probesRun >= AccountRotator.MAX_ON_DEMAND_AGY_OWNERSHIP_PROBES) break;
+      const checkNow = probesRun > 0 ? Math.max(now, Date.now()) : now;
+      const asConfirmed = { ...candidate, modelConfirmed: true };
+      if (bestConfirmed && !this.isBetterWeeklyResetCandidate(asConfirmed, bestConfirmed, policy)) {
+        break;
+      }
+      const accountId = getAccountIdentity(candidate.account);
+      const currentHasModel = agyModelCatalog.accountHasModel(
+        accountId,
+        autoScope.modelId,
+        checkNow,
+      );
+      if (currentHasModel !== null) {
+        if (currentHasModel === true) {
+          const refreshedEntry = buildEntry(candidate.account, true, checkNow);
+          if (
+            refreshedEntry &&
+            this.isBetterWeeklyResetCandidate(refreshedEntry, bestConfirmed, policy)
+          ) {
+            bestConfirmed = refreshedEntry;
+          }
+        }
+        continue;
+      }
+      const lastAttempt = this.agyOwnershipProbeAttemptedAt.get(candidate.account) ?? 0;
+      if (checkNow - lastAttempt < AccountRotator.AGY_OWNERSHIP_PROBE_RETRY_COOLDOWN_MS) {
+        continue;
+      }
+      this.agyOwnershipProbeAttemptedAt.set(candidate.account, checkNow);
+      probesRun++;
+      this.log(
+        `[${modelKey}] Probing unverified AGY candidate ${candidate.account.config.label || candidate.account.config.email} for model '${autoScope.modelId}' before rotation`,
+      );
+      try {
+        await this.pollAccountQuota(candidate.account, {
+          agyRefreshMode: "full",
+          forceRefresh: true,
+        });
+        this.lastServeQuotaRefreshAt.set(candidate.account, Date.now());
+      } catch {
+        // Non-fatal: candidate remains unconfirmed and confirmed accounts stay preferred.
+      }
+      const afterNow = Math.max(checkNow, Date.now());
+      if (agyModelCatalog.accountHasModel(accountId, autoScope.modelId, afterNow) === true) {
+        const refreshedEntry = buildEntry(candidate.account, true, afterNow);
+        if (
+          refreshedEntry &&
+          this.isBetterWeeklyResetCandidate(refreshedEntry, bestConfirmed, policy)
+        ) {
+          bestConfirmed = refreshedEntry;
+        }
+      }
+    }
+    return probesRun > 0;
+  }
+
   private pickBestModelAccount(
     modelKey: string,
     now: number,
     excludeIdx: number = -1,
     autoScope?: AutoAccountScope,
+    fallbackTarget?: { fallbackKey: string; switchKey: string } | null,
   ): AccountRuntime | null {
     let best: AccountRuntime | null = null;
     let bestMetrics: {
@@ -2069,6 +2418,7 @@ export class AccountRotator {
     } | null = null;
     const policy = this.config.routingPolicy || "timer-first";
     const sequentialOrder = this.isQuotaAwarePolicy(policy);
+    const weeklyPriority = sequentialOrder && this.isWeeklyResetPriorityPool(modelKey);
 
     if (this.isSharedStickyPool(modelKey)) {
       const shared = this.accounts[this.defaultIndex];
@@ -2078,13 +2428,26 @@ export class AccountRotator {
         this.isProviderEligibleForKey(shared, modelKey) &&
         (!autoScope || this.evaluateModelAccess(shared.config, autoScope.providerId, autoScope.modelId).eligible)
       ) {
-        // Never spill onto a second account while the shared one only waits briefly.
-        return this.isAvailableForModel(shared, modelKey, now, autoScope) ? shared : null;
+        if (!this.isAvailableForModel(shared, modelKey, now, autoScope)) {
+          // Never spill onto a second account while the shared one only waits briefly.
+          return null;
+        }
+        if (this.defaultIndex !== excludeIdx) {
+          return shared;
+        }
+        // Caller explicitly excluded this available shared account (e.g. upstream 500):
+        // fall through so we rotate to a different account instead of self-rotating.
       }
     } else if (policy === "sticky-quota") {
-      const state = this.modelState.get(modelKey);
+      const effectiveFallback =
+        fallbackTarget !== undefined
+          ? fallbackTarget
+          : this.resolveFallbackTarget(modelKey, now, autoScope);
+      const state = effectiveFallback
+        ? this.toFallbackModelStateView(effectiveFallback.fallbackKey)
+        : this.modelState.get(modelKey);
       const pinned =
-        state !== undefined
+        state
           ? this.accounts[state.activeAccountIndex]
           : undefined;
       if (this.isShortStickyCooldownAccount(pinned, modelKey, now, autoScope)) {
@@ -2094,7 +2457,27 @@ export class AccountRotator {
       }
     }
 
-    let sequentialFallback: AccountRuntime | null = null;
+    let weeklyBest: {
+      account: AccountRuntime;
+      modelConfirmed: boolean;
+      weeklyResetAt: number;
+      quota: number;
+      tierRank: number;
+    } | null = null;
+    let sequentialFreeBest: { account: AccountRuntime; quota: number } | null = null;
+    let sequentialFallback: { account: AccountRuntime; quota: number } | null = null;
+    const isBetterStickyCandidate = (
+      quota: number,
+      current: { account: AccountRuntime; quota: number } | null,
+    ): boolean => {
+      if (!current) return true;
+      if (policy !== "sticky-quota") return false;
+      const partialNew = quota > 0 && quota < 100;
+      const partialCur = current.quota > 0 && current.quota < 100;
+      if (partialNew !== partialCur) return partialNew;
+      if (partialNew && partialCur) return quota < current.quota;
+      return false;
+    };
     const candidateIndices = sequentialOrder
       ? Array.from({ length: this.accounts.length }, (_, offset) =>
           excludeIdx >= 0
@@ -2131,11 +2514,34 @@ export class AccountRotator {
         tokenSnapshot.tokens < 1
       )
         continue;
+      if (weeklyPriority) {
+        const entry = {
+          account,
+          modelConfirmed: this.isModelConfirmedActiveForAccount(account, modelKey, autoScope),
+          weeklyResetAt: this.getWeeklyResetAtMs(account, modelKey, now),
+          quota,
+          tierRank: tier,
+        };
+        if (this.isBetterWeeklyResetCandidate(entry, weeklyBest, policy)) {
+          weeklyBest = entry;
+        }
+        continue;
+      }
       if (sequentialOrder) {
-        // Free accounts first: the first available Free account wins; Pro/Plus
-        // are used only when no Free account can serve the pool.
-        if (this.getTierRank(account) === FREE_TIER_RANK) return account;
-        if (!sequentialFallback) sequentialFallback = account;
+        // Free accounts first; within each tier under sticky-quota, prefer
+        // already-started accounts (0 < quota < 100, lowest remaining first)
+        // so partially-drained weekly windows finish to 0% before opening fresh
+        // 100% accounts. Ties and untouched 100% accounts keep circular order.
+        if (this.getTierRank(account) === FREE_TIER_RANK) {
+          if (isBetterStickyCandidate(quota, sequentialFreeBest)) {
+            sequentialFreeBest = { account, quota };
+          }
+          if (policy !== "sticky-quota") return account;
+          continue;
+        }
+        if (isBetterStickyCandidate(quota, sequentialFallback)) {
+          sequentialFallback = { account, quota };
+        }
         continue;
       }
       const metrics = {
@@ -2163,7 +2569,12 @@ export class AccountRotator {
       }
     }
 
-    if (sequentialOrder) return sequentialFallback;
+    if (weeklyPriority) {
+      return weeklyBest?.account ?? null;
+    }
+    if (sequentialOrder) {
+      return sequentialFreeBest?.account ?? sequentialFallback?.account ?? null;
+    }
     return best;
   }
 
@@ -2231,8 +2642,10 @@ export class AccountRotator {
     now: number = Date.now(),
     excludeIdx?: number,
     autoScope?: AutoAccountScope,
+    attemptContext?: { switchCooldownUntil?: number },
+    fallbackTarget?: { fallbackKey: string; switchKey: string } | null,
   ): Promise<AccountRuntime | null> {
-    return this.rotateModel(modelKey, now, excludeIdx, true, autoScope);
+    return this.rotateModel(modelKey, now, excludeIdx, true, autoScope, attemptContext, fallbackTarget);
   }
 
   private rollDailySafetyIfNeeded(now: number): void {
@@ -2677,8 +3090,17 @@ export class AccountRotator {
     now: number,
   ): RoutingModelDiagnostics {
     const policy = this.config.routingPolicy || "timer-first";
+    const weeklyPriority =
+      this.isQuotaAwarePolicy(policy) && this.isWeeklyResetPriorityPool(modelKey);
     let selectedEmail: string | null = null;
     let selectedScore = -Infinity;
+    let selectedWeekly: {
+      account: AccountRuntime;
+      modelConfirmed: boolean;
+      weeklyResetAt: number;
+      quota: number;
+      tierRank: number;
+    } | null = null;
     let selectedMetrics: {
       priority: number;
       quota: number;
@@ -2714,7 +3136,7 @@ export class AccountRotator {
       const quota = rejection ? null : this.getModelQuota(account, modelKey);
       const tierRank = this.getTierRank(account);
       const distance = i + 1;
-      const healthBreakdown = this.getHealthScoreBreakdown(account);
+      const healthBreakdown = this.getHealthScoreBreakdown(account, now);
       const tokenRatio =
         snapshot.capacity > 0 ? snapshot.tokens / snapshot.capacity : 0;
       const hybridScore =
@@ -2762,7 +3184,21 @@ export class AccountRotator {
         tokenRatio,
         hybridScore,
       };
-      if (
+      if (weeklyPriority) {
+        const candidateWeekly = {
+          account,
+          modelConfirmed: false,
+          weeklyResetAt: this.getWeeklyResetAtMs(account, modelKey, now),
+          quota,
+          tierRank,
+        };
+        if (this.isBetterWeeklyResetCandidate(candidateWeekly, selectedWeekly, policy)) {
+          selectedWeekly = candidateWeekly;
+          selectedMetrics = metrics;
+          selectedScore = hybridScore;
+          selectedEmail = account.config.email;
+        }
+      } else if (
         !selectedMetrics ||
         this.compareRoutingCandidate(metrics, selectedMetrics, policy)
       ) {
@@ -2810,7 +3246,7 @@ export class AccountRotator {
   ): Promise<AccountRuntime | null> {
     if (signal?.aborted) return null;
     autoScope ??= this.getExplicitAccessScope(model, providerId);
-    const queueKey = this.getRequestQueueKey(model, providerId);
+    const queueKey = this.getRequestQueueKey(model, providerId, autoScope);
     if (
       this.hasQueuedRequest(queueKey) ||
       this.isConcurrencySaturated(model, providerId, autoScope)
@@ -2818,15 +3254,41 @@ export class AccountRotator {
       return this.enqueueAccountRequest(model, signal, queueKey, providerId, autoScope, onLease);
     }
 
-    const account = await this.tryGetActiveAccount(model, providerId, autoScope, onLease);
-    if (account || !this.isConcurrencySaturated(model, providerId, autoScope)) return account;
-    return this.enqueueAccountRequest(model, signal, queueKey, providerId, autoScope, onLease);
+    const attemptContext: { switchCooldownUntil?: number } = {};
+    const account = await this.tryGetActiveAccount(model, providerId, autoScope, onLease, attemptContext);
+    if (account) return account;
+    const switchWaitMs = attemptContext.switchCooldownUntil
+      ? attemptContext.switchCooldownUntil - Date.now()
+      : 0;
+    if (
+      this.isConcurrencySaturated(model, providerId, autoScope) ||
+      (switchWaitMs > 0 && switchWaitMs <= AccountRotator.MAX_SWITCH_COOLDOWN_QUEUE_WAIT_MS)
+    ) {
+      return this.enqueueAccountRequest(model, signal, queueKey, providerId, autoScope, onLease);
+    }
+    return null;
   }
 
   /** Keep fairness within a provider pool without making unrelated providers wait. */
-  private getRequestQueueKey(model?: string, providerId?: string): string {
+  private getRequestQueueKey(
+    model?: string,
+    providerId?: string,
+    autoScope?: AutoAccountScope,
+  ): string {
     if (!model) return DEFAULT_PROVIDER;
-    return providerId ?? getProviderIdForPoolKey(this.resolveRequestPoolKey(model, providerId));
+    const modelKey = this.resolveRequestPoolKey(model, providerId);
+    const resolvedProviderId = providerId ?? getProviderIdForPoolKey(modelKey);
+    const fallbackTarget = this.resolveFallbackTarget(
+      modelKey,
+      Date.now(),
+      autoScope ?? this.getExplicitAccessScope(model, resolvedProviderId),
+      resolvedProviderId,
+    );
+    if (fallbackTarget) return fallbackTarget.fallbackKey;
+    if (resolvedProviderId === ANTIGRAVITY_AGY_PROVIDER_ID && modelKey) {
+      return modelKey;
+    }
+    return resolvedProviderId;
   }
 
   private hasQueuedRequest(queueKey: string): boolean {
@@ -2836,7 +3298,7 @@ export class AccountRotator {
   private enqueueAccountRequest(
     model?: string,
     signal?: AbortSignal,
-    queueKey = this.getRequestQueueKey(model),
+    queueKey = this.getRequestQueueKey(model, undefined, undefined),
     providerId?: string,
     autoScope?: AutoAccountScope,
     onLease?: (modelKey: string) => void,
@@ -2904,6 +3366,7 @@ export class AccountRotator {
   }
 
   private scheduleRequestWaiterWake(wakeAt: number): void {
+    if (this.requestWaiters.length === 0) return;
     if (
       this.requestWaiterWakeTimer &&
       this.requestWaiterWakeAt > 0 &&
@@ -2930,6 +3393,7 @@ export class AccountRotator {
       this.requestWaiterWakeAt = 0;
       this.requestWaiterDrain();
     }, delayMs);
+    this.requestWaiterWakeTimer.unref?.();
   }
 
   private requestWaiterDrain(): void {
@@ -2964,6 +3428,7 @@ export class AccountRotator {
 
             let leasedModelKey: string | undefined;
             let account: AccountRuntime | null;
+            const attemptContext: { switchCooldownUntil?: number } = {};
             try {
               account = await this.tryGetActiveAccount(
                 waiter.model,
@@ -2972,6 +3437,7 @@ export class AccountRotator {
                 (key) => {
                   leasedModelKey = key;
                 },
+                attemptContext,
               );
             } catch (error) {
               this.rejectAccountRequestWaiter(waiter, error);
@@ -3003,14 +3469,31 @@ export class AccountRotator {
               progressed = true;
               break;
             }
-            const wakeAt = this.getNextRequestAvailabilityAt(waiter.model, waiter.providerId, waiter.autoScope);
-            if (wakeAt !== null) this.scheduleRequestWaiterWake(wakeAt);
+            const now = Date.now();
+            const switchCooldownUntil = attemptContext.switchCooldownUntil;
+            const hasBoundedSwitchWait =
+              switchCooldownUntil !== undefined &&
+              switchCooldownUntil > now &&
+              switchCooldownUntil - now <= AccountRotator.MAX_SWITCH_COOLDOWN_QUEUE_WAIT_MS;
+            const hasUnboundedSwitchWait =
+              switchCooldownUntil !== undefined &&
+              switchCooldownUntil - now > AccountRotator.MAX_SWITCH_COOLDOWN_QUEUE_WAIT_MS;
+            let wakeAt = this.getNextRequestAvailabilityAt(waiter.model, waiter.providerId, waiter.autoScope);
+            if (hasUnboundedSwitchWait) {
+              if (wakeAt === switchCooldownUntil) {
+                wakeAt = null;
+              }
+            } else if (hasBoundedSwitchWait) {
+              const switchWakeAt = switchCooldownUntil;
+              wakeAt = wakeAt === null ? switchWakeAt : Math.min(wakeAt, switchWakeAt);
+            }
             const saturated = this.isConcurrencySaturated(waiter.model, waiter.providerId, waiter.autoScope);
-            if (!saturated && wakeAt === null) {
+            if (!saturated && (hasUnboundedSwitchWait || wakeAt === null)) {
               this.settleAccountRequestWaiter(waiter, null);
               progressed = true;
               continue;
             }
+            if (wakeAt !== null) this.scheduleRequestWaiterWake(wakeAt);
             // Block tail waiters behind a concurrency-saturated head (FIFO fairness),
             // but let other pools proceed when the head is only parked on a pool cooldown.
             if (saturated) break;
@@ -3027,11 +3510,18 @@ export class AccountRotator {
     modelKey: string,
     now: number,
     autoScope?: AutoAccountScope,
+    fallbackTarget?: { fallbackKey: string; switchKey: string } | null,
   ): AccountRuntime | null {
     const policy = this.config.routingPolicy || "timer-first";
     if (policy !== "sticky-quota") return null;
 
-    const state = this.modelState.get(modelKey);
+    const effectiveFallback =
+      fallbackTarget !== undefined
+        ? fallbackTarget
+        : this.resolveFallbackTarget(modelKey, now, autoScope);
+    const state = effectiveFallback
+      ? this.toFallbackModelStateView(effectiveFallback.fallbackKey)
+      : this.modelState.get(modelKey);
     const providerId = getProviderIdForPoolKey(modelKey);
     const isPermanentlyGone = (account: AccountRuntime | undefined): boolean =>
       !account ||
@@ -3067,6 +3557,32 @@ export class AccountRotator {
         return current;
       }
       return null;
+    }
+
+    if (this.isWeeklyResetPriorityPool(modelKey) && !this.isSharedStickyPool(modelKey)) {
+      let bestCandidate: {
+        account: AccountRuntime;
+        modelConfirmed: boolean;
+        weeklyResetAt: number;
+        quota: number;
+        tierRank: number;
+      } | null = null;
+      for (const account of this.accounts) {
+        if (!isEligibleIgnoringConcurrency(account)) continue;
+        const quota = this.getModelQuota(account, modelKey);
+        if (quota === 0 || !this.isFreshWindowAllowed(account, modelKey)) continue;
+        const candidate = {
+          account,
+          modelConfirmed: this.isModelConfirmedActiveForAccount(account, modelKey, autoScope),
+          weeklyResetAt: this.getWeeklyResetAtMs(account, modelKey, now),
+          quota,
+          tierRank: this.getTierRank(account),
+        };
+        if (this.isBetterWeeklyResetCandidate(candidate, bestCandidate, policy)) {
+          bestCandidate = candidate;
+        }
+      }
+      return bestCandidate?.account ?? null;
     }
 
     const defaultAcc = this.accounts[this.defaultIndex];
@@ -3149,6 +3665,7 @@ export class AccountRotator {
     providerId?: string,
     autoScope?: AutoAccountScope,
     onLease?: (modelKey: string) => void,
+    attemptContext?: { switchCooldownUntil?: number },
   ): Promise<AccountRuntime | null> {
     const now = Date.now();
     if (this.accounts.length === 0) return null;
@@ -3160,6 +3677,7 @@ export class AccountRotator {
       now,
       providerId,
       autoScope,
+      attemptContext,
     );
     if (account) {
       onLease?.(modelKey ?? "__default__");
@@ -3215,12 +3733,22 @@ export class AccountRotator {
 
   /** True once the shared account cannot serve this pool until a reset. */
   private isSharedAccountSpent(account: AccountRuntime | undefined, modelKey: string, now: number): boolean {
-    if (!account || account.disabled || account.flagged || account.invalidProviders?.[DEFAULT_PROVIDER]) return true;
+    const providerId = getProviderIdForPoolKey(modelKey);
+    if (
+      !account ||
+      account.disabled ||
+      account.flagged ||
+      account.invalidProviders?.[providerId] ||
+      this.isProviderOffForAccount(account, providerId)
+    ) {
+      return true;
+    }
     if (this.isDailySafetyStopped(account, now)) return true;
     if (this.getModelQuota(account, modelKey) === 0) return true;
     const cooldown = Math.max(
       account.cooldownsByModel["__default__"] ?? 0,
       this.getAccountModelCooldown(account, modelKey),
+      account.providerCooldowns?.[providerId] ?? 0,
     );
     return cooldown - now > AccountRotator.SHARED_ACCOUNT_SHORT_COOLDOWN_MS;
   }
@@ -3262,14 +3790,39 @@ export class AccountRotator {
     now: number,
     providerId?: string,
     autoScope?: AutoAccountScope,
+    attemptContext?: { switchCooldownUntil?: number },
   ): Promise<AccountRuntime | null> {
     if (modelKey) this.pinSharedStickyAccount(modelKey, now, autoScope);
-    const state = modelKey ? this.modelState.get(modelKey) : null;
-    const idx = state?.activeAccountIndex ?? this.defaultIndex;
-    const current = this.accounts[idx];
+    const resolvedProviderId =
+      providerId ?? (modelKey ? getProviderIdForPoolKey(modelKey) : undefined);
+    const fallbackTarget = modelKey
+      ? this.resolveFallbackTarget(modelKey, now, autoScope, resolvedProviderId)
+      : null;
+    const rawFallbackState = fallbackTarget
+      ? this.modelScopedFallbackState.get(fallbackTarget.fallbackKey) ?? null
+      : null;
+    const state = modelKey
+      ? fallbackTarget
+        ? this.toFallbackModelStateView(fallbackTarget.fallbackKey)
+        : this.modelState.get(modelKey) ?? null
+      : null;
+    const useDefaultFallback =
+      !fallbackTarget &&
+      !(
+        modelKey &&
+        !state &&
+        this.isQuotaAwarePolicy() &&
+        this.isWeeklyResetPriorityPool(modelKey) &&
+        !this.isSharedStickyPool(modelKey)
+      );
+    const idx =
+      state?.activeAccountIndex ??
+      (useDefaultFallback ? this.defaultIndex : -1);
+    const current = idx >= 0 ? this.accounts[idx] : undefined;
 
     if (
       modelKey &&
+      !fallbackTarget &&
       !state &&
       current &&
       this.isQuotaAwarePolicy() &&
@@ -3292,18 +3845,54 @@ export class AccountRotator {
     );
     const policy = this.config.routingPolicy || "timer-first";
     if (modelKey && policy === "tier-first" && !hasActiveRequests) {
-      const preferred = this.pickBestModelAccount(modelKey, now, -1, autoScope);
+      const preferred = this.pickBestModelAccount(modelKey, now, -1, autoScope, fallbackTarget);
       if (preferred && preferred !== current) {
         // A persisted assignment may have been selected under a previous
         // policy or before account tiers were corrected. Re-evaluate it while
         // idle so tier-first does not keep serving a lower-tier account.
-        return this.rotateModelForRequest(modelKey, now, idx, autoScope);
+        return this.rotateModelForRequest(modelKey, now, idx, autoScope, attemptContext, fallbackTarget);
+      }
+    }
+    if (
+      modelKey &&
+      state &&
+      current &&
+      this.isQuotaAwarePolicy(policy) &&
+      this.isWeeklyResetPriorityPool(modelKey) &&
+      !this.isSharedStickyPool(modelKey) &&
+      (current.inFlightByModel[modelKey] ?? 0) === 0 &&
+      this.getModelQuota(current, modelKey) === 100 &&
+      !Number.isFinite(this.getWeeklyResetAtMs(current, modelKey, now))
+    ) {
+      // A persisted assignment on an untouched fresh bucket (no running weekly
+      // timer yet) yields to an eligible account with a running weekly timer
+      // instead of burning a fresh 7d window while expiring quota goes unused.
+      const probed = await this.hydrateBetterUnprobedAgyCandidates(
+        modelKey,
+        now,
+        -1,
+        autoScope,
+        fallbackTarget,
+      );
+      const evalNow = probed ? Math.max(now, Date.now()) : now;
+      const preferred = this.pickBestModelAccount(modelKey, evalNow, -1, autoScope, fallbackTarget);
+      if (
+        preferred &&
+        preferred !== current &&
+        Number.isFinite(this.getWeeklyResetAtMs(preferred, modelKey, evalNow))
+      ) {
+        if (rawFallbackState) {
+          rawFallbackState.stickyAccountId = undefined;
+        } else {
+          state.stickyAccountIndex = undefined;
+        }
+        return this.rotateModelForRequest(modelKey, evalNow, idx, autoScope, attemptContext, fallbackTarget);
       }
     }
     if (modelKey && hasActiveRequests && policy !== "sticky-quota") {
       const leastLoaded = this.pickLeastLoadedModelAccount(modelKey, now, autoScope);
       if (leastLoaded && leastLoaded !== current) {
-        return this.rotateModelForRequest(modelKey, now, idx, autoScope);
+        return this.rotateModelForRequest(modelKey, now, idx, autoScope, attemptContext, fallbackTarget);
       }
     }
 
@@ -3315,16 +3904,17 @@ export class AccountRotator {
           state,
           idx,
           autoScope,
+          fallbackTarget,
         );
         if (restored) return restored;
       } catch (error) {
         if (!this.isCodexPoolKey(modelKey)) throw error;
-        return this.rotateModelForRequest(modelKey, now, idx, autoScope);
+        return this.rotateModelForRequest(modelKey, now, idx, autoScope, attemptContext, fallbackTarget);
       }
     }
 
     if (modelKey && policy === "sticky-quota") {
-      const stickyTarget = this.getStickyConcurrencyTarget(modelKey, now, autoScope);
+      const stickyTarget = this.getStickyConcurrencyTarget(modelKey, now, autoScope, fallbackTarget);
       if (stickyTarget) {
         const stickyRejection = this.getRoutingRejectionForModel(
           stickyTarget,
@@ -3371,7 +3961,7 @@ export class AccountRotator {
             );
           }
         }
-        return this.rotateModelForRequest(modelKey, now, idx, autoScope);
+        return this.rotateModelForRequest(modelKey, now, idx, autoScope, attemptContext, fallbackTarget);
       }
     }
     if (
@@ -3386,7 +3976,7 @@ export class AccountRotator {
           this.log(
             `${current.config.label || current.config.email} [${modelKey}]: hit rotation threshold (${this.config.requestsPerRotation})`,
           );
-          const rotated = await this.rotateModelForRequest(modelKey, now, idx, autoScope);
+          const rotated = await this.rotateModelForRequest(modelKey, now, idx, autoScope, attemptContext, fallbackTarget);
           if (rotated) {
             current.requestsSinceRotation = 0;
             return rotated;
@@ -3401,7 +3991,7 @@ export class AccountRotator {
           this.log(
             `${current.config.label || current.config.email} [${modelKey}]: 0% quota, skipping`,
           );
-          return this.rotateModelForRequest(modelKey, now, undefined, autoScope);
+          return this.rotateModelForRequest(modelKey, now, undefined, autoScope, attemptContext, fallbackTarget);
         }
         if (!this.isFreshWindowAllowed(current, modelKey)) {
           const label = current.config.label || current.config.email;
@@ -3411,7 +4001,7 @@ export class AccountRotator {
               : `${label} [${modelKey}]: fresh window blocked by operator toggle`,
             "warn",
           );
-          return this.rotateModelForRequest(modelKey, now, undefined, autoScope);
+          return this.rotateModelForRequest(modelKey, now, undefined, autoScope, attemptContext, fallbackTarget);
         }
         if ((this.config.routingPolicy || "timer-first") === "hybrid") {
           const tokenSnapshot = this.getTokenBucketSnapshot(current, now);
@@ -3420,14 +4010,42 @@ export class AccountRotator {
               `${current.config.label || current.config.email} [${modelKey}]: local token bucket is empty, rotating to another candidate`,
               "warn",
             );
-            return this.rotateModelForRequest(modelKey, now, idx, autoScope);
+            return this.rotateModelForRequest(modelKey, now, idx, autoScope, attemptContext, fallbackTarget);
           }
         }
       }
-      this.startRequest(current, modelKey ?? undefined, providerId);
+      const effectiveProviderId =
+        providerId ?? (modelKey ? getProviderIdForPoolKey(modelKey) : primaryProviderId(current.config));
+      const switchKey =
+        fallbackTarget?.switchKey ??
+        this.resolveSwitchCooldownScopeKey(modelKey, effectiveProviderId);
+      const switchWaitMs = this.getAccountSwitchCooldownRemainingMs(switchKey, current, now, autoScope);
+      if (switchWaitMs > 0) {
+        const until = now + switchWaitMs;
+        if (attemptContext) attemptContext.switchCooldownUntil = until;
+        this.providerSwitchCooldownUntil.set(switchKey, until);
+        if (this.requestWaiters.length > 0) this.scheduleRequestWaiterWake(until);
+        const warningKey = `${modelKey ?? effectiveProviderId}:switch-cooldown`;
+        const lastLoggedAt = this.routingWarningLastLoggedAt.get(warningKey);
+        if (lastLoggedAt === undefined || now - lastLoggedAt >= 15_000) {
+          this.routingWarningLastLoggedAt.set(warningKey, now);
+          const prev = this.lastProviderActivity.get(switchKey)?.email ?? "previous account";
+          this.log(
+            `[${modelKey ?? effectiveProviderId}] Account switch cooldown active (${Math.ceil(switchWaitMs / 1000)}s remaining before switching from ${prev} to ${current.config.label || current.config.email})`,
+            "warn",
+          );
+        }
+        return null;
+      }
+      this.providerSwitchCooldownUntil.delete(switchKey);
+      this.startRequest(current, modelKey ?? undefined, providerId, fallbackTarget?.switchKey);
       if (modelKey && state) {
-        state.requestsOnActiveAccount++;
-        this.scheduleStateSave();
+        if (rawFallbackState) {
+          rawFallbackState.requestsOnActiveAccount++;
+        } else {
+          state.requestsOnActiveAccount++;
+          this.scheduleStateSave();
+        }
       }
       try {
         await this.ensureValidTokenForModel(current, modelKey);
@@ -3435,13 +4053,20 @@ export class AccountRotator {
         return current;
       } catch (err) {
         if (modelKey && state) {
-          state.requestsOnActiveAccount = Math.max(0, state.requestsOnActiveAccount - 1);
-          this.scheduleStateSave();
+          if (rawFallbackState) {
+            rawFallbackState.requestsOnActiveAccount = Math.max(
+              0,
+              rawFallbackState.requestsOnActiveAccount - 1,
+            );
+          } else {
+            state.requestsOnActiveAccount = Math.max(0, state.requestsOnActiveAccount - 1);
+            this.scheduleStateSave();
+          }
         }
         this.refundTokenBucket(current, Date.now());
         this.finishRequest(current, modelKey ?? undefined, providerId);
         if (modelKey && this.isCodexPoolKey(modelKey)) {
-          return this.rotateModelForRequest(modelKey, now, idx, autoScope);
+          return this.rotateModelForRequest(modelKey, now, idx, autoScope, attemptContext, fallbackTarget);
         }
         throw err;
       }
@@ -3449,7 +4074,14 @@ export class AccountRotator {
 
     // Current unavailable, or no per-model assignment yet
     if (modelKey) {
-      return this.rotateModelForRequest(modelKey, now, state ? idx : -1, autoScope);
+      return this.rotateModelForRequest(
+        modelKey,
+        now,
+        fallbackTarget ? (state ? idx : this.modelState.get(modelKey)?.activeAccountIndex ?? -1) : state ? idx : -1,
+        autoScope,
+        attemptContext,
+        fallbackTarget,
+      );
     }
     const defaultAcc = await this.rotateDefault(now, true);
     return defaultAcc;
@@ -3461,6 +4093,7 @@ export class AccountRotator {
     state: ModelRotationState,
     activeIndex: number,
     autoScope?: AutoAccountScope,
+    fallbackTarget?: { fallbackKey: string; switchKey: string } | null,
   ): Promise<AccountRuntime | null> {
     if (!this.isQuotaAwarePolicy()) return null;
     const preferredIndex = state.stickyAccountIndex;
@@ -3484,11 +4117,22 @@ export class AccountRotator {
     ) {
       // A zero quota or permanent account unavailability is a hand-off for this
       // rotation cycle. The next selected account becomes the new preference.
-      state.stickyAccountIndex = undefined;
-      this.scheduleStateSave();
+      if (fallbackTarget) {
+        const raw = this.modelScopedFallbackState.get(fallbackTarget.fallbackKey);
+        if (raw) raw.stickyAccountId = undefined;
+      } else {
+        state.stickyAccountIndex = undefined;
+        this.scheduleStateSave();
+      }
       return null;
     }
     if (!this.isRoutableForModel(preferred, modelKey, now, autoScope)) return null;
+    const switchKey =
+      fallbackTarget?.switchKey ??
+      this.resolveSwitchCooldownScopeKey(modelKey, providerId);
+    if (this.getAccountSwitchCooldownRemainingMs(switchKey, preferred, now, autoScope) > 0) {
+      return null;
+    }
 
     this.log(
       `[${modelKey}] Restoring preferred account ${preferred.config.label || preferred.config.email} after temporary fallback`,
@@ -3498,6 +4142,7 @@ export class AccountRotator {
       preferred,
       preferredIndex,
       true,
+      fallbackTarget,
     );
     return restored;
   }
@@ -3510,15 +4155,64 @@ export class AccountRotator {
       -1,
     forRequest = false,
     autoScope?: AutoAccountScope,
+    attemptContext?: { switchCooldownUntil?: number },
+    fallbackTarget?: { fallbackKey: string; switchKey: string } | null,
   ): Promise<AccountRuntime | null> {
     const policy = this.config.routingPolicy || "timer-first";
+    let effectiveNow = now;
+    const effectiveFallback =
+      fallbackTarget !== undefined
+        ? fallbackTarget
+        : this.resolveFallbackTarget(modelKey, effectiveNow, autoScope);
+    if (this.isQuotaAwarePolicy(policy) && this.isWeeklyResetPriorityPool(modelKey)) {
+      const probed = await this.hydrateBetterUnprobedAgyCandidates(
+        modelKey,
+        effectiveNow,
+        excludeIdx,
+        autoScope,
+        effectiveFallback,
+      );
+      if (probed) {
+        effectiveNow = Math.max(effectiveNow, Date.now());
+      }
+    }
     const best =
       forRequest && !this.isQuotaAwarePolicy(policy)
-        ? this.pickLeastLoadedModelAccount(modelKey, now, autoScope)
-        : this.pickBestModelAccount(modelKey, now, excludeIdx, autoScope);
+        ? this.pickLeastLoadedModelAccount(modelKey, effectiveNow, autoScope)
+        : this.pickBestModelAccount(modelKey, effectiveNow, excludeIdx, autoScope, effectiveFallback);
 
     if (best) {
-      const previous = this.modelState.get(modelKey);
+      const targetProviderId = getProviderIdForPoolKey(modelKey);
+      const switchKey =
+        effectiveFallback?.switchKey ??
+        this.resolveSwitchCooldownScopeKey(modelKey, targetProviderId);
+      const switchWaitMs = this.getAccountSwitchCooldownRemainingMs(
+        switchKey,
+        best,
+        effectiveNow,
+        autoScope,
+      );
+      if (switchWaitMs > 0) {
+        const until = effectiveNow + switchWaitMs;
+        if (attemptContext) attemptContext.switchCooldownUntil = until;
+        this.providerSwitchCooldownUntil.set(switchKey, until);
+        if (this.requestWaiters.length > 0) this.scheduleRequestWaiterWake(until);
+        const warningKey = `${modelKey}:switch-cooldown`;
+        const lastLoggedAt = this.routingWarningLastLoggedAt.get(warningKey);
+        if (lastLoggedAt === undefined || effectiveNow - lastLoggedAt >= 15_000) {
+          this.routingWarningLastLoggedAt.set(warningKey, effectiveNow);
+          const prev = this.lastProviderActivity.get(switchKey)?.email ?? "previous account";
+          this.log(
+            `[${modelKey}] Account switch cooldown active (${Math.ceil(switchWaitMs / 1000)}s remaining before switching from ${prev} to ${best.config.label || best.config.email})`,
+            "warn",
+          );
+        }
+        return null;
+      }
+      this.providerSwitchCooldownUntil.delete(switchKey);
+      const previous = effectiveFallback
+        ? this.toFallbackModelStateView(effectiveFallback.fallbackKey)
+        : this.modelState.get(modelKey);
       let stickyAccountIndex: number | undefined;
       if (this.isQuotaAwarePolicy() && previous) {
         const preferredIndex = previous.stickyAccountIndex;
@@ -3537,7 +4231,7 @@ export class AccountRotator {
           preferredIndex !== undefined &&
           !preferredPermanentlyGone &&
           (preferredIndex !== previous.activeAccountIndex ||
-            !this.isAvailableForModel(preferred, modelKey, now, autoScope))
+            !this.isAvailableForModel(preferred, modelKey, effectiveNow, autoScope))
         ) {
           // Keep the original account as the preference while a cooldown,
           // breaker, or concurrency limit forces a temporary fallback.
@@ -3546,8 +4240,9 @@ export class AccountRotator {
       }
       const quota = this.getModelQuota(best, modelKey);
       const timerType = this.getModelTimerType(best, modelKey);
+      const scopeNote = effectiveFallback && autoScope ? ` [fallback:${autoScope.modelId}]` : "";
       this.log(
-        `[${modelKey}] Rotated to ${best.config.label || best.config.email} [${timerType}] (quota: ${quota >= 0 ? quota + "%" : "unknown"})`,
+        `[${modelKey}]${scopeNote} Rotated to ${best.config.label || best.config.email} [${timerType}] (quota: ${quota >= 0 ? quota + "%" : "unknown"})`,
       );
       try {
         return await this.activateModelAccount(
@@ -3555,6 +4250,7 @@ export class AccountRotator {
           best,
           stickyAccountIndex,
           forRequest,
+          effectiveFallback,
         );
       } catch (error) {
         if (!this.isCodexPoolKey(modelKey)) throw error;
@@ -3567,6 +4263,8 @@ export class AccountRotator {
           this.accounts.indexOf(best),
           forRequest,
           autoScope,
+          attemptContext,
+          effectiveFallback,
         );
       }
     }
@@ -3575,7 +4273,7 @@ export class AccountRotator {
       !this.allowFreshWindowStarts &&
       this.accounts.some((account, idx) => {
         if (idx === excludeIdx) return false;
-        if (!this.isAvailableForModel(account, modelKey, now)) return false;
+        if (!this.isAvailableForModel(account, modelKey, effectiveNow)) return false;
         if (this.getModelQuota(account, modelKey) === 0) return false;
         return this.getModelTimerType(account, modelKey) === "fresh";
       })
@@ -3591,8 +4289,8 @@ export class AccountRotator {
       (bestRemaining, account) => {
         if (account.disabled || account.flagged) return bestRemaining;
         const defaultCooldown = account.cooldownsByModel["__default__"] ?? 0;
-        if (defaultCooldown <= now) return bestRemaining;
-        const remaining = defaultCooldown - now;
+        if (defaultCooldown <= effectiveNow) return bestRemaining;
+        const remaining = defaultCooldown - effectiveNow;
         if (bestRemaining === null || remaining < bestRemaining)
           return remaining;
         return bestRemaining;
@@ -3605,14 +4303,14 @@ export class AccountRotator {
         `[${modelKey}] All accounts exhausted. Waiting ${Math.ceil(shortestCooldown / 1000)}s for cooldown`,
       );
     } else {
-      const diagnostics = this.buildRoutingDiagnostics(modelKey, now);
+      const diagnostics = this.buildRoutingDiagnostics(modelKey, effectiveNow);
       this.routingDiagnostics[modelKey] = diagnostics;
       const lastLoggedAt = this.routingWarningLastLoggedAt.get(modelKey);
       if (
         lastLoggedAt === undefined ||
-        now - lastLoggedAt >= AccountRotator.ROUTING_WARNING_DEDUP_MS
+        effectiveNow - lastLoggedAt >= AccountRotator.ROUTING_WARNING_DEDUP_MS
       ) {
-        this.routingWarningLastLoggedAt.set(modelKey, now);
+        this.routingWarningLastLoggedAt.set(modelKey, effectiveNow);
         this.log(
           `[${modelKey}] All accounts disabled or unavailable: ${diagnostics.reason}`,
           "warn",
@@ -3627,50 +4325,95 @@ export class AccountRotator {
     account: AccountRuntime,
     stickyAccountIndex?: number,
     forRequest = false,
+    fallbackTarget?: { fallbackKey: string; switchKey: string } | null,
   ): Promise<AccountRuntime> {
+    const providerId = getProviderIdForPoolKey(modelKey);
     if (forRequest) {
-      this.startRequest(account, modelKey, getProviderIdForPoolKey(modelKey));
+      this.startRequest(account, modelKey, providerId, fallbackTarget?.switchKey);
     }
-    const previousActiveIndex = this.modelState.get(modelKey)?.activeAccountIndex;
     const newIdx = this.accounts.indexOf(account);
-    if (forRequest && this.isSharedStickyPool(modelKey) && newIdx !== this.defaultIndex) {
-      // The shared account can no longer serve: the replacement takes over all models.
-      this.log(
-        `[sticky-quota] Shared account moves to ${account.config.label || account.config.email}`,
-        "warn",
-      );
-      this.defaultIndex = newIdx;
-      stickyAccountIndex = newIdx;
-    }
     const quota = this.getModelQuota(account, modelKey);
-    const state: ModelRotationState = {
-      activeAccountIndex: newIdx,
-      stickyAccountIndex: this.isQuotaAwarePolicy()
+
+    let previousActiveIndex: number | undefined;
+    let rollbackState: { requestsOnActiveAccount: number } | undefined;
+    let isCurrentRollbackState: () => boolean;
+
+    if (fallbackTarget) {
+      const previous = this.modelScopedFallbackState.get(fallbackTarget.fallbackKey);
+      previousActiveIndex = previous
+        ? this.resolveAccountIndexByIdentity(previous.activeAccountId)
+        : -1;
+      const effectiveStickyIdx = this.isQuotaAwarePolicy()
         ? stickyAccountIndex ?? newIdx
-        : undefined,
-      quotaAtRotationStart: quota,
-      requestsOnActiveAccount: forRequest ? 1 : 0,
-    };
-    this.modelState.set(modelKey, state);
+        : undefined;
+      const stickyAcc =
+        effectiveStickyIdx !== undefined && effectiveStickyIdx >= 0
+          ? this.accounts[effectiveStickyIdx]
+          : undefined;
+      const fallbackState = {
+        poolKey: modelKey,
+        activeAccountId: getAccountIdentity(account),
+        stickyAccountId: stickyAcc ? getAccountIdentity(stickyAcc) : undefined,
+        quotaAtRotationStart: quota,
+        requestsOnActiveAccount: forRequest ? 1 : 0,
+      };
+      this.modelScopedFallbackState.set(fallbackTarget.fallbackKey, fallbackState);
+      rollbackState = fallbackState;
+      isCurrentRollbackState = () =>
+        this.modelScopedFallbackState.get(fallbackTarget.fallbackKey) === fallbackState;
+    } else {
+      previousActiveIndex = this.modelState.get(modelKey)?.activeAccountIndex;
+      if (forRequest && this.isSharedStickyPool(modelKey) && newIdx !== this.defaultIndex) {
+        // The shared account can no longer serve: the replacement takes over all models.
+        this.log(
+          `[sticky-quota] Shared account moves to ${account.config.label || account.config.email}`,
+          "warn",
+        );
+        this.defaultIndex = newIdx;
+        stickyAccountIndex = newIdx;
+      }
+      const state: ModelRotationState = {
+        activeAccountIndex: newIdx,
+        stickyAccountIndex: this.isQuotaAwarePolicy()
+          ? stickyAccountIndex ?? newIdx
+          : undefined,
+        quotaAtRotationStart: quota,
+        requestsOnActiveAccount: forRequest ? 1 : 0,
+      };
+      this.modelState.set(modelKey, state);
+      rollbackState = state;
+      isCurrentRollbackState = () => this.modelState.get(modelKey) === state;
+    }
+
     try {
-      await this.saveState();
+      if (!fallbackTarget) {
+        await this.saveState();
+      }
       await this.ensureValidTokenForModel(account, modelKey);
       if (forRequest) {
-        const switchedOrCold = previousActiveIndex !== newIdx || account.lastQuotaPoll === 0;
-        this.scheduleServeQuotaRefresh(account, {
-          force: switchedOrCold,
-          mode: switchedOrCold ? "full" : "quota-only",
-          forceRefresh: true,
-        });
+        const recentlyProbed =
+          account.lastQuotaPoll > 0 &&
+          Date.now() - (this.lastServeQuotaRefreshAt.get(account) ?? 0) < 10_000;
+        if (!recentlyProbed) {
+          const switchedOrCold = previousActiveIndex !== newIdx || account.lastQuotaPoll === 0;
+          this.scheduleServeQuotaRefresh(account, {
+            force: switchedOrCold,
+            mode: switchedOrCold ? "full" : "quota-only",
+            forceRefresh: true,
+          });
+        }
       }
       return account;
     } catch (err) {
       if (forRequest) {
-        if (this.modelState.get(modelKey) === state) {
-          state.requestsOnActiveAccount = Math.max(0, state.requestsOnActiveAccount - 1);
+        if (rollbackState && isCurrentRollbackState()) {
+          rollbackState.requestsOnActiveAccount = Math.max(
+            0,
+            rollbackState.requestsOnActiveAccount - 1,
+          );
         }
         this.refundTokenBucket(account, Date.now());
-        this.finishRequest(account, modelKey, getProviderIdForPoolKey(modelKey));
+        this.finishRequest(account, modelKey, providerId);
       }
       throw err;
     }
@@ -3750,6 +4493,9 @@ export class AccountRotator {
     if (this.isProtectivePauseActive(Date.now())) return null;
     autoScope ??= this.getExplicitAccessScope(model, providerId);
     const modelKey = model ? this.resolveRequestPoolKey(model, providerId) : null;
+    const fallbackTarget = modelKey
+      ? this.resolveFallbackTarget(modelKey, Date.now(), autoScope, providerId)
+      : null;
     let excludeIdx: number;
     if (typeof failedAccount === "number") {
       excludeIdx = failedAccount;
@@ -3761,23 +4507,45 @@ export class AccountRotator {
       );
     } else if (failedAccount && typeof failedAccount === "object") {
       excludeIdx = this.accounts.indexOf(failedAccount);
+    } else if (modelKey && fallbackTarget) {
+      excludeIdx =
+        this.toFallbackModelStateView(fallbackTarget.fallbackKey)?.activeAccountIndex ??
+        this.modelState.get(modelKey)?.activeAccountIndex ??
+        -1;
     } else {
       excludeIdx = modelKey
         ? this.modelState.get(modelKey)?.activeAccountIndex ?? -1
         : this.defaultIndex;
     }
     return modelKey
-      ? this.rotateModel(modelKey, Date.now(), excludeIdx, false, autoScope)
+      ? this.rotateModel(modelKey, Date.now(), excludeIdx, false, autoScope, undefined, fallbackTarget)
       : this.rotateDefault(Date.now(), false, excludeIdx);
   }
 
   private evaluateModelAccess(account: AccountConfig, providerId: string, model: string) {
+    if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      const accountId = getAccountIdentity(account);
+      if (agyModelCatalog.accountHasModel(accountId, model) === false) {
+        return {
+          eligible: false,
+          plan: "unknown",
+          planSource: "unknown" as const,
+          reason: `model '${model}' is not available on this Antigravity AGY account`,
+        };
+      }
+    }
     return evaluateAutoModelAccess(account, providerId, model, undefined, undefined, this.config.quotaPollIntervalMs);
   }
 
   private getExplicitAccessScope(model?: string, providerId?: string): AutoAccountScope | undefined {
     if (!model) return undefined;
     const provider = providerId ?? getProviderIdForPoolKey(this.resolveRequestPoolKey(model, providerId));
+    if (provider === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      const trimmed = model.trim();
+      return trimmed && !trimmed.toLowerCase().startsWith("agy:")
+        ? { providerId: provider, modelId: trimmed }
+        : undefined;
+    }
     return provider === "openai-codex" || (provider === DEFAULT_PROVIDER && requiresAntigravityAccessPolicy(model))
       ? { providerId: provider, modelId: model } : undefined;
   }
@@ -4119,14 +4887,42 @@ export class AccountRotator {
     return 4;
   }
 
-  private refreshHealthScores(): void {
+  private pruneExpiredCooldowns(
+    account: AccountRuntime,
+    now = Date.now(),
+  ): boolean {
+    let pruned = false;
+    for (const [model, until] of Object.entries(account.cooldownsByModel)) {
+      if (!Number.isFinite(until) || until <= now) {
+        delete account.cooldownsByModel[model];
+        pruned = true;
+      }
+    }
+    if (account.providerCooldowns) {
+      for (const [providerId, until] of Object.entries(
+        account.providerCooldowns,
+      )) {
+        if (!Number.isFinite(until) || until <= now) {
+          delete account.providerCooldowns[providerId];
+          pruned = true;
+        }
+      }
+      if (Object.keys(account.providerCooldowns).length === 0) {
+        delete account.providerCooldowns;
+      }
+    }
+    return pruned;
+  }
+
+  private refreshHealthScores(now = Date.now()): void {
     for (const account of this.accounts) {
-      account.healthScore = this.getHealthScoreBreakdown(account).score;
+      account.healthScore = this.getHealthScoreBreakdown(account, now).score;
     }
   }
 
   private getHealthScoreBreakdown(
     account: AccountRuntime,
+    now = Date.now(),
   ): HealthScoreBreakdown {
     const quotaAverage =
       account.quota.length > 0
@@ -4136,8 +4932,10 @@ export class AccountRotator {
           ) / account.quota.length
         : 50;
     const errorPenalty = Math.min(0.5, account.consecutiveErrors * 0.1);
-    const cooldownPenalty =
-      Object.keys(account.cooldownsByModel).length > 0 ? 0.1 : 0;
+    const hasActiveCooldown = Object.values(account.cooldownsByModel).some(
+      (until) => until > now,
+    );
+    const cooldownPenalty = hasActiveCooldown ? 0.1 : 0;
     const availabilityPenalty = account.flagged
       ? 1
       : account.disabled
@@ -4347,6 +5145,18 @@ export class AccountRotator {
     }
     account.cooldownsByModel[modelKey] = now + cooldownMs;
     account.quotaExhaustedAt = now;
+    account.consecutiveErrors = 0;
+    if (!account.flagged) account.lastError = null;
+    const exhaustedProviderId = options?.providerId ?? getProviderIdForPoolKey(modelKey);
+    const exhaustedSwitchScope = this.resolveAccountSwitchScopeKey(
+      account,
+      modelKey,
+      exhaustedProviderId,
+      this.resolveSwitchCooldownScopeKey(modelKey, exhaustedProviderId),
+      model,
+      now,
+    );
+    this.recordProviderAccountActivity(account, exhaustedSwitchScope, now);
 
     // A transient rate limit still cools the account down, but it must not
     // overwrite the real quota reading: the pool is not exhausted, the request
@@ -4403,12 +5213,9 @@ export class AccountRotator {
             targetWin.resetTime = resetIso;
             targetWin.active = true;
           }
-          const earliest = quota.windows
-            .filter((w) => w.active && Boolean(w.resetTime))
-            .map((w) => w.resetTime as string)
-            .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
-          if (earliest) {
-            quota.resetTime = earliest;
+          const summaryReset = resolveQuotaSummaryResetTime(quota.windows);
+          if (summaryReset) {
+            quota.resetTime = summaryReset;
           }
         }
       }
@@ -4537,6 +5344,236 @@ export class AccountRotator {
     return this.config.globalRequestDelayMs ?? 0;
   }
 
+  getAccountSwitchCooldownMs(): number {
+    if (this.config.accountSwitchCooldownMs !== undefined) {
+      return Math.max(0, Math.floor(this.config.accountSwitchCooldownMs));
+    }
+    const envRaw =
+      process.env.TUXEVIL_ROTATOR_ACCOUNT_SWITCH_COOLDOWN_MS ??
+      process.env.ACCOUNT_SWITCH_COOLDOWN_MS;
+    if (envRaw !== undefined && envRaw.trim() !== "") {
+      const parsed = Number(envRaw);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return Math.floor(parsed);
+      }
+    }
+    return 0;
+  }
+
+  private resolveAccountIndexByIdentity(accountId?: string): number {
+    if (!accountId) return -1;
+    return this.accounts.findIndex((acc) => getAccountIdentity(acc) === accountId);
+  }
+
+  private resolveModelFallbackStateKey(
+    modelKey: string,
+    autoScope?: AutoAccountScope,
+  ): string | null {
+    if (!modelKey || !autoScope?.modelId) return null;
+    return `${modelKey}::${autoScope.providerId}::${autoScope.modelId}`;
+  }
+
+  private resolveModelFallbackSwitchKey(
+    modelKey: string,
+    providerId: string,
+    autoScope: AutoAccountScope,
+  ): string {
+    return `${this.resolveSwitchCooldownScopeKey(modelKey, providerId)}::model:${autoScope.modelId}`;
+  }
+
+  private toFallbackModelStateView(fallbackKey: string): ModelRotationState | null {
+    const raw = this.modelScopedFallbackState.get(fallbackKey);
+    if (!raw) return null;
+    const activeIdx = this.resolveAccountIndexByIdentity(raw.activeAccountId);
+    if (activeIdx < 0) {
+      this.modelScopedFallbackState.delete(fallbackKey);
+      return null;
+    }
+    const stickyIdx = raw.stickyAccountId
+      ? this.resolveAccountIndexByIdentity(raw.stickyAccountId)
+      : -1;
+    return {
+      activeAccountIndex: activeIdx,
+      stickyAccountIndex: stickyIdx >= 0 ? stickyIdx : undefined,
+      quotaAtRotationStart: raw.quotaAtRotationStart,
+      requestsOnActiveAccount: raw.requestsOnActiveAccount,
+    };
+  }
+
+  private resolveFallbackTarget(
+    modelKey: string | null | undefined,
+    now: number,
+    autoScope?: AutoAccountScope,
+    providerId?: string,
+  ): { fallbackKey: string; switchKey: string } | null {
+    if (!modelKey || !autoScope || this.isSharedStickyPool(modelKey)) return null;
+    const fallbackKey = this.resolveModelFallbackStateKey(modelKey, autoScope);
+    if (!fallbackKey) return null;
+    const state = this.modelState.get(modelKey);
+    if (!state) {
+      this.modelScopedFallbackState.delete(fallbackKey);
+      return null;
+    }
+    const primary = this.accounts[state.activeAccountIndex];
+    if (!primary) {
+      this.modelScopedFallbackState.delete(fallbackKey);
+      return null;
+    }
+    if (
+      this.evaluateModelAccess(primary.config, autoScope.providerId, autoScope.modelId).eligible
+    ) {
+      // Primary account supports this model: clear stale fallback so routing unifies cleanly.
+      this.modelScopedFallbackState.delete(fallbackKey);
+      return null;
+    }
+    const targetProviderId = providerId ?? getProviderIdForPoolKey(modelKey);
+    const switchKey = this.resolveModelFallbackSwitchKey(modelKey, targetProviderId, autoScope);
+    const primaryPermanentlyGone =
+      primary.disabled ||
+      primary.flagged ||
+      Boolean(primary.invalidProviders?.[targetProviderId]) ||
+      this.isProviderOffForAccount(primary, targetProviderId) ||
+      this.getModelQuota(primary, modelKey) === 0;
+    if (primaryPermanentlyGone) {
+      const cooldownMs = this.getAccountSwitchCooldownMs();
+      const baseSwitchKey = this.resolveSwitchCooldownScopeKey(modelKey, targetProviderId);
+      const lastBase = this.lastProviderActivity.get(baseSwitchKey);
+      const hasPendingBaseCooldown =
+        cooldownMs > 0 &&
+        lastBase !== undefined &&
+        lastBase.accountId === getAccountIdentity(primary) &&
+        lastBase.at + cooldownMs > now;
+      const lastFallback = this.lastProviderActivity.get(switchKey);
+      const hasPendingFallbackCooldown =
+        cooldownMs > 0 &&
+        this.modelScopedFallbackState.has(fallbackKey) &&
+        lastFallback !== undefined &&
+        lastFallback.at + cooldownMs > now;
+      if (!hasPendingBaseCooldown && !hasPendingFallbackCooldown) {
+        this.modelScopedFallbackState.delete(fallbackKey);
+        return null;
+      }
+    }
+    return { fallbackKey, switchKey };
+  }
+
+  private resolveAccountSwitchScopeKey(
+    account: AccountRuntime,
+    modelKey: string,
+    providerId: string,
+    defaultSwitchKey: string,
+    rawModel?: string,
+    now = Date.now(),
+  ): string {
+    if (rawModel && rawModel !== modelKey) {
+      const explicitScope = this.getExplicitAccessScope(rawModel, providerId);
+      const fallbackTarget = this.resolveFallbackTarget(modelKey, now, explicitScope, providerId);
+      if (fallbackTarget) {
+        return fallbackTarget.switchKey;
+      }
+    }
+    const primaryIdx = this.modelState.get(modelKey)?.activeAccountIndex;
+    if (primaryIdx !== undefined && this.accounts[primaryIdx] !== account) {
+      const leaseKey = `${getAccountIdentity(account)}::${modelKey}::${providerId}`;
+      const activeScopes = this.activeSwitchScopesByLease.get(leaseKey);
+      if (activeScopes && activeScopes.length > 0) {
+        return activeScopes[activeScopes.length - 1];
+      }
+      const recentScope = this.lastSwitchScopeByAccountPool.get(`${getAccountIdentity(account)}::${modelKey}`);
+      if (recentScope) {
+        return recentScope;
+      }
+    }
+    return defaultSwitchKey;
+  }
+
+  private resolveSwitchCooldownScopeKey(
+    modelKey: string | null | undefined,
+    providerId: string,
+  ): string {
+    if (
+      modelKey &&
+      modelKey !== "__default__" &&
+      this.isWeeklyResetPriorityPool(modelKey) &&
+      !this.isSharedStickyPool(modelKey)
+    ) {
+      return modelKey;
+    }
+    return providerId;
+  }
+
+  private recordProviderAccountActivity(
+    account: AccountRuntime,
+    scopeKey: string,
+    now = Date.now(),
+  ): void {
+    if (!scopeKey) return;
+    this.lastProviderActivity.set(scopeKey, {
+      accountId: getAccountIdentity(account),
+      email: account.config.email,
+      at: now,
+    });
+  }
+
+  private getAccountSwitchCooldownRemainingMs(
+    scopeKey: string,
+    candidate: AccountRuntime,
+    now = Date.now(),
+    autoScope?: AutoAccountScope,
+  ): number {
+    const cooldownMs = this.getAccountSwitchCooldownMs();
+    if (cooldownMs <= 0) return 0;
+    const last = this.lastProviderActivity.get(scopeKey);
+    if (!last || last.accountId === getAccountIdentity(candidate)) return 0;
+    if (autoScope) {
+      const lastAccount = this.accounts[this.resolveAccountIndexByIdentity(last.accountId)];
+      if (
+        lastAccount &&
+        !this.evaluateModelAccess(lastAccount.config, autoScope.providerId, autoScope.modelId).eligible
+      ) {
+        return 0;
+      }
+    }
+    return Math.max(0, last.at + cooldownMs - now);
+  }
+
+  markAccountModelUnavailable(
+    account: AccountRuntime,
+    providerId: string,
+    model: string,
+  ): void {
+    if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      agyModelCatalog.markAccountModelMissing(getAccountIdentity(account), model);
+    }
+    this.log(
+      `[${account.config.label || account.config.email}] Model '${model}' not available on this ${providerId} account; excluding from routing for this model`,
+      "warn",
+    );
+    this.scheduleStateSave();
+    this.requestWaiterDrain();
+  }
+
+  hasPendingSwitchCooldown(
+    model?: string,
+    providerId?: string,
+    now = Date.now(),
+    autoScope?: AutoAccountScope,
+  ): boolean {
+    const modelKey = model ? this.resolveRequestPoolKey(model, providerId) : null;
+    const targetProviderId =
+      providerId ?? (modelKey ? getProviderIdForPoolKey(modelKey) : DEFAULT_PROVIDER);
+    const effectiveScope = autoScope ?? this.getExplicitAccessScope(model, targetProviderId);
+    const fallbackTarget = modelKey
+      ? this.resolveFallbackTarget(modelKey, now, effectiveScope, targetProviderId)
+      : null;
+    const switchKey =
+      fallbackTarget?.switchKey ??
+      this.resolveSwitchCooldownScopeKey(modelKey, targetProviderId);
+    const until = this.providerSwitchCooldownUntil.get(switchKey) ?? 0;
+    const remaining = until - now;
+    return remaining > 0 && remaining <= AccountRotator.MAX_SWITCH_COOLDOWN_QUEUE_WAIT_MS;
+  }
+
   markError(account: AccountRuntime, error: string): void {
     if (account.flagged) return;
     account.lastError = error;
@@ -4611,6 +5648,11 @@ export class AccountRotator {
     if (!account.flaggedAt) account.flaggedAt = Date.now();
     account.antigravitySanction = sanction;
     account.lastError = antigravityQuarantineReason(sanction.operation);
+    this.recordProviderAccountActivity(account, primaryProviderId(account.config));
+    if (hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID)) {
+      this.recordProviderAccountActivity(account, AGY_QUOTA_POOL_CLAUDE);
+      this.recordProviderAccountActivity(account, AGY_QUOTA_POOL_GEMINI);
+    }
     this.reconcileDynamicCatalog();
     this.requestWaiterDrain();
     const { httpStatus, operation, googleStatus, googleReason } = sanction;
@@ -4660,11 +5702,17 @@ export class AccountRotator {
     await this.saveState();
     this.requestWaiterDrain();
     if (!refreshed) {
+      const invalidReason = Object.values(account.invalidProviders ?? {}).find(
+        (reason) => Boolean(reason?.trim()),
+      );
+      const error = account.flagged
+        ? account.lastError || "Account was quarantined by provider"
+        : invalidReason || account.lastError || "Could not refresh quota from provider";
       return {
         ok: false,
         email: account.config.email,
         quota: account.quota,
-        error: "Could not refresh quota from provider",
+        error,
       };
     }
     return {
@@ -5111,6 +6159,9 @@ export class AccountRotator {
     account.providerTokens[providerId] = { accessToken: null, tokenExpires: 0 };
     if (!account.flagged) account.lastError = reason;
     if (providerId === DEFAULT_PROVIDER) this.reconcileDynamicCatalog();
+    if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      getAgyLanguageServerManager().invalidateAccountWorker(account, reason);
+    }
     this.log(`${account.config.email}: ${providerId} credential requires re-authentication`, "warn");
     this.scheduleStateSave();
   }
@@ -5199,9 +6250,26 @@ export class AccountRotator {
     this.scheduleStateSave();
   }
 
-  startRequest(account: AccountRuntime, modelKey?: string, providerId?: string): void {
+  startRequest(
+    account: AccountRuntime,
+    modelKey?: string,
+    providerId?: string,
+    switchScopeOverride?: string,
+  ): void {
     const key = modelKey ?? "__default__";
     const requestProviderId = providerId ?? getProviderIdForPoolKey(key);
+    const switchScope =
+      switchScopeOverride ?? this.resolveSwitchCooldownScopeKey(modelKey, requestProviderId);
+    this.recordProviderAccountActivity(account, switchScope);
+    const accountId = getAccountIdentity(account);
+    const leaseKey = `${accountId}::${key}::${requestProviderId}`;
+    const queue = this.activeSwitchScopesByLease.get(leaseKey);
+    if (queue) {
+      queue.push(switchScope);
+    } else {
+      this.activeSwitchScopesByLease.set(leaseKey, [switchScope]);
+    }
+    this.lastSwitchScopeByAccountPool.set(`${accountId}::${key}`, switchScope);
     // Ollama Cloud imposes no per-account concurrency limit, so its
     // requests must not activate in-flight tracking at all (the monthly
     // pool and raw ollama model names from benchmark probes).
@@ -5218,6 +6286,17 @@ export class AccountRotator {
   finishRequest(account: AccountRuntime, modelKey?: string, providerId?: string): void {
     const key = modelKey ?? "__default__";
     const requestProviderId = providerId ?? getProviderIdForPoolKey(key);
+    const accountId = getAccountIdentity(account);
+    const leaseKey = `${accountId}::${key}::${requestProviderId}`;
+    const queue = this.activeSwitchScopesByLease.get(leaseKey);
+    const switchScope =
+      queue && queue.length > 0
+        ? queue.shift()!
+        : this.resolveSwitchCooldownScopeKey(modelKey, requestProviderId);
+    if (queue && queue.length === 0) {
+      this.activeSwitchScopesByLease.delete(leaseKey);
+    }
+    this.recordProviderAccountActivity(account, switchScope);
     if (isOllamaQuotaPoolKey(key) || requestProviderId === "ollama") return;
     account.inFlightByModel[key] = Math.max(
       0,
@@ -5507,9 +6586,21 @@ export class AccountRotator {
     for (const row of account.quota) {
       const reconciled = reconcileQuotaRowReset(row, now);
       nextQuota.push(reconciled.quota);
-      if (reconciled.changed) {
+      const cooldown = account.cooldownsByModel[row.modelKey];
+      const blockingResetAt =
+        reconciled.quota.percentRemaining === 0 && reconciled.quota.resetTime
+          ? Date.parse(reconciled.quota.resetTime)
+          : NaN;
+      if (
+        cooldown !== undefined &&
+        Number.isFinite(blockingResetAt) &&
+        blockingResetAt > now &&
+        cooldown < blockingResetAt
+      ) {
+        account.cooldownsByModel[row.modelKey] = blockingResetAt;
         anyChanged = true;
-        const cooldown = account.cooldownsByModel[row.modelKey];
+      } else if (reconciled.changed) {
+        anyChanged = true;
         if (cooldown !== undefined && cooldown <= now) {
           delete account.cooldownsByModel[row.modelKey];
         }
@@ -5558,6 +6649,16 @@ export class AccountRotator {
     const dailyResetAt = nextUtcDayStartMs(now);
     const modelBreaker = this.modelBreakers[quotaStateKey] ?? 0;
     if (modelBreaker > now) retryTimes.push(modelBreaker);
+    const targetProviderId = providerId ?? getProviderIdForPoolKey(modelKey);
+    const fallbackTarget =
+      modelKey !== "__default__"
+        ? this.resolveFallbackTarget(modelKey, now, autoScope, targetProviderId)
+        : null;
+    const switchKey =
+      fallbackTarget?.switchKey ??
+      this.resolveSwitchCooldownScopeKey(modelKey, targetProviderId);
+    const switchCooldownUntil = this.providerSwitchCooldownUntil.get(switchKey) ?? 0;
+    if (switchCooldownUntil > now) retryTimes.push(switchCooldownUntil);
     for (const account of this.accounts) {
       if (account.disabled || account.flagged) continue;
       const candidateProviderId = providerId ?? getProviderIdForPoolKey(modelKey);
@@ -5652,12 +6753,60 @@ export class AccountRotator {
     return true;
   }
 
+  private isInactiveStaleModelState(modelKey: string, now: number): boolean {
+    if (modelKey === "__default__") {
+      return !this.accounts.some(
+        (account) => (account.inFlightByModel["__default__"] ?? 0) > 0,
+      );
+    }
+    if (this.accounts.length === 0) return false;
+    if ((this.modelBreakers[modelKey] ?? 0) > now) return false;
+    for (const [key, until] of Object.entries(this.projectModelBreakers)) {
+      const separator = key.lastIndexOf("::");
+      if (until > now && separator >= 0 && key.slice(separator + 2) === modelKey) {
+        return false;
+      }
+    }
+    for (const account of this.accounts) {
+      if ((account.cooldownsByModel[modelKey] ?? 0) > now) return false;
+      if ((account.inFlightByModel[modelKey] ?? 0) > 0) return false;
+      if (
+        account.quota.some(
+          (quota) =>
+            quota.modelKey === modelKey &&
+            hasCredential(
+              account.config,
+              quota.providerId ?? getProviderIdForPoolKey(quota.modelKey),
+            ),
+        )
+      ) {
+        return false;
+      }
+    }
+    const providerId = getProviderIdForPoolKey(modelKey);
+    return this.accounts.every(
+      (account) =>
+        !hasCredential(account.config, providerId) ||
+        account.disabled ||
+        account.flagged ||
+        Boolean(account.invalidProviders?.[providerId]) ||
+        this.isProviderOffForAccount(account, providerId),
+    );
+  }
+
   getStatus(): StatusResponse {
     const now = Date.now();
+    let prunedExpiredCooldowns = false;
     for (const account of this.accounts) {
       this.reconcileExpiredQuotaWindows(account, now);
+      if (this.pruneExpiredCooldowns(account, now)) {
+        prunedExpiredCooldowns = true;
+      }
     }
-    this.refreshHealthScores();
+    if (prunedExpiredCooldowns) {
+      this.scheduleStateSave();
+    }
+    this.refreshHealthScores(now);
 
     // Build per-model active account map from accounts that can actually serve now.
     const activeAccounts: Record<string, string> = {};
@@ -5730,7 +6879,10 @@ export class AccountRotator {
     const knownModels = new Set<string>();
     let prunedStaleModelState = false;
     for (const model of [...this.modelState.keys()]) {
-      if (this.isRetiredUnownedModel(model, now)) {
+      if (
+        this.isRetiredUnownedModel(model, now) ||
+        this.isInactiveStaleModelState(model, now)
+      ) {
         this.modelState.delete(model);
         prunedStaleModelState = true;
         continue;
@@ -5749,7 +6901,16 @@ export class AccountRotator {
       if (model) knownModels.add(model);
     }
     for (const account of this.accounts) {
-      for (const quota of account.quota) knownModels.add(quota.modelKey);
+      for (const quota of account.quota) {
+        if (
+          hasCredential(
+            account.config,
+            quota.providerId ?? getProviderIdForPoolKey(quota.modelKey),
+          )
+        ) {
+          knownModels.add(quota.modelKey);
+        }
+      }
       for (const [cooldownModel, until] of Object.entries(account.cooldownsByModel)) {
         if (cooldownModel !== "__default__" && until > now) {
           knownModels.add(cooldownModel);
@@ -5758,7 +6919,9 @@ export class AccountRotator {
     }
     const routingDiagnostics: Record<string, RoutingModelDiagnostics> = {};
     for (const modelKey of knownModels) {
-      if (isDeprecatedAntigravityModel(modelKey)) continue;
+      if (modelKey === "__default__" || isDeprecatedAntigravityModel(modelKey)) {
+        continue;
+      }
       routingDiagnostics[modelKey] = this.buildRoutingDiagnostics(
         modelKey,
         now,
@@ -6082,6 +7245,9 @@ export class AccountRotator {
           }
         }
       }
+      if (updatedProviders.has(ANTIGRAVITY_AGY_PROVIDER_ID)) {
+        getAgyLanguageServerManager().invalidateAccountWorker(existing, "re-authenticated");
+      }
       this.config.accounts[existingIndex] = existing.config;
       this.log(`${normalizedConfig.email}: account updated via hosted login`);
     } else {
@@ -6196,6 +7362,22 @@ export class AccountRotator {
         this.log(`${email}: removed provider ${providerId}`);
         return true;
       }
+    }
+
+    const removedAccountId = getAccountIdentity(account);
+    for (const [fallbackKey, fallbackState] of this.modelScopedFallbackState.entries()) {
+      if (fallbackState.activeAccountId === removedAccountId) {
+        this.modelScopedFallbackState.delete(fallbackKey);
+      } else if (fallbackState.stickyAccountId === removedAccountId) {
+        fallbackState.stickyAccountId = undefined;
+      }
+    }
+    const leasePrefix = `${removedAccountId}::`;
+    for (const key of this.activeSwitchScopesByLease.keys()) {
+      if (key.startsWith(leasePrefix)) this.activeSwitchScopesByLease.delete(key);
+    }
+    for (const key of this.lastSwitchScopeByAccountPool.keys()) {
+      if (key.startsWith(leasePrefix)) this.lastSwitchScopeByAccountPool.delete(key);
     }
 
     const hadAgy =

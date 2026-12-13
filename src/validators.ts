@@ -170,6 +170,7 @@ export function validateConfig(value: unknown): ValidationResult<Config> {
 	if (value.dailyProjectStopRequests !== undefined && !isPositiveNumber(value.dailyProjectStopRequests)) errors.push("config.dailyProjectStopRequests must be a positive number");
 	if (value.slowModeJitterMinMs !== undefined && !isNonNegativeNumber(value.slowModeJitterMinMs)) errors.push("config.slowModeJitterMinMs must be a non-negative number");
 	if (value.slowModeJitterMaxMs !== undefined && !isNonNegativeNumber(value.slowModeJitterMaxMs)) errors.push("config.slowModeJitterMaxMs must be a non-negative number");
+	if (value.accountSwitchCooldownMs !== undefined && !isNonNegativeNumber(value.accountSwitchCooldownMs)) errors.push("config.accountSwitchCooldownMs must be a non-negative number");
 	if (value.protectivePauseMs !== undefined && !isNonNegativeNumber(value.protectivePauseMs)) errors.push("config.protectivePauseMs must be a non-negative number");
 	if (value.useRequestCountRotationWhenQuotaUnknownOnly !== undefined && typeof value.useRequestCountRotationWhenQuotaUnknownOnly !== "boolean") {
 		errors.push("config.useRequestCountRotationWhenQuotaUnknownOnly must be a boolean");

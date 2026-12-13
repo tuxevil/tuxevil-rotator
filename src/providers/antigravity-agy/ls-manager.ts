@@ -139,6 +139,8 @@ export interface ManagedLsHandle extends LsConnectionHandle {
   mode: AgyAuthMode;
   lastUsedAt: number;
   inFlight: number;
+  consecutiveTimeouts?: number;
+  retired?: boolean;
   exited: boolean;
   exitPromise: Promise<void>;
   kill(): Promise<void>;
@@ -337,6 +339,8 @@ export async function spawnLanguageServerProcess(opts: {
     mode: opts.forceFileStorage ? "file" : "keychain",
     lastUsedAt: Date.now(),
     inFlight: 0,
+    consecutiveTimeouts: 0,
+    retired: false,
     get exited() {
       return exited;
     },
@@ -352,6 +356,65 @@ export class AgyLanguageServerManager {
   private keychainLock: Promise<void> = Promise.resolve();
   private keychainHandle: ManagedLsHandle | null = null;
   private reapTimer: ReturnType<typeof setInterval> | null = null;
+
+  /**
+   * Retire a wedged or timed-out worker handle so new requests spawn a fresh language_server.
+   * Kills immediately once only this call (or none) is in flight or after repeated timeouts.
+   */
+  recycleWorkerHandle(accountId: string, handle: ManagedLsHandle, reason?: string): void {
+    if (handle.exited) {
+      return;
+    }
+    handle.consecutiveTimeouts = (handle.consecutiveTimeouts ?? 0) + 1;
+    handle.retired = true;
+    if (this.workers.get(accountId) === handle) {
+      this.workers.delete(accountId);
+    }
+    if (this.keychainHandle === handle) {
+      this.keychainHandle = null;
+    }
+    console.warn(
+      `[agy-ls] Recycling wedged language_server pid=${handle.pid ?? "unknown"} account=${accountId} inFlight=${handle.inFlight} timeouts=${handle.consecutiveTimeouts}${reason ? ` reason=${reason}` : ""}`,
+    );
+    if (handle.inFlight <= 1 || handle.consecutiveTimeouts >= 2) {
+      void handle.kill().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Retire and kill any cached language_server worker for an account (e.g. after
+   * auth expiration or re-authentication so the next call loads fresh credentials).
+   */
+  invalidateAccountWorker(
+    account: AccountConfig | AccountRuntime,
+    reason?: string,
+  ): void {
+    const cfg = "config" in account ? account.config : account;
+    const keys = new Set<string>();
+    const resolved = this.vault.resolveAccountSync(cfg);
+    if (resolved?.sub) keys.add(resolved.sub);
+    for (const cred of cfg.credentials ?? []) {
+      if (cred.provider === "antigravity-agy" && cred.providerAccountId) {
+        keys.add(cred.providerAccountId);
+      }
+    }
+    if (cfg.email) {
+      keys.add(`email:${cfg.email.trim().toLowerCase()}`);
+    }
+    for (const key of keys) {
+      const handle = this.workers.get(key);
+      if (handle) {
+        this.recycleWorkerHandle(key, handle, reason ?? "credential invalidated");
+      }
+    }
+    if (this.keychainHandle && keys.has(this.keychainHandle.accountId)) {
+      this.recycleWorkerHandle(
+        this.keychainHandle.accountId,
+        this.keychainHandle,
+        reason ?? "credential invalidated",
+      );
+    }
+  }
 
   constructor(vault?: AgyAccountVault) {
     this.vault = vault ?? getAgyAccountVault();
@@ -476,6 +539,9 @@ export class AgyLanguageServerManager {
           }
         }
         if (handle.inFlight === 0) {
+          if (handle.retired) {
+            await handle.kill().catch(() => undefined);
+          }
           await this.evictExcessIdleWorkers().catch(() => undefined);
         }
       }

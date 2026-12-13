@@ -3,6 +3,7 @@
 // (`StreamModelResponse` for pure text/thinking streams, `GetModelResponse` when
 // tools or tool messages are present), returning Gemini-native SSE Responses.
 
+import { getAccountIdentity } from "../../account-identity.js";
 import { isRequestPayloadLimitError } from "../../rate-limit-parser.js";
 import type { ForwardedResponse, RequestBody } from "../../proxy.js";
 import type { AccountRuntime } from "../../types.js";
@@ -14,6 +15,7 @@ import {
   AgyRpcError,
   getAvailableModels,
   getModelResponse,
+  isAgyAuthExpiredError,
   streamModelResponse,
 } from "./ls-client.js";
 import { getAgyLanguageServerManager } from "./ls-manager.js";
@@ -86,13 +88,17 @@ function extractRpcErrorDetails(rawBody: string): Record<string, unknown>[] {
 }
 
 export function mapRpcErrorToResponse(err: AgyRpcError): Response {
+  const authExpired = isAgyAuthExpiredError(err.message, err.connectCode);
   const payloadLimit =
+    !authExpired &&
     err.connectCode === "resource_exhausted" &&
     isRequestPayloadLimitError(err.message);
-  const httpStatus = payloadLimit ? 400 : err.httpStatus;
-  const statusLabel = payloadLimit
-    ? "INVALID_ARGUMENT"
-    : err.connectCode.toUpperCase();
+  const httpStatus = authExpired ? 401 : payloadLimit ? 400 : err.httpStatus;
+  const statusLabel = authExpired
+    ? "UNAUTHENTICATED"
+    : payloadLimit
+      ? "INVALID_ARGUMENT"
+      : err.connectCode.toUpperCase();
   const details = extractRpcErrorDetails(err.rawBody);
   const body = JSON.stringify({
     error: {
@@ -137,8 +143,9 @@ export async function forwardUnaryWithPreheaderGrace(params: {
   graceMs?: number;
   onCancel?: () => void;
   onSettled?: () => void;
+  onRpcError?: (err: unknown) => void;
 }): Promise<{ result: ForwardedResponse; completed: Promise<void> }> {
-  const { rpcPromise, endpoint, model, onCancel, onSettled } = params;
+  const { rpcPromise, endpoint, model, onCancel, onSettled, onRpcError } = params;
   const graceMs = Math.max(0, params.graceMs ?? AGY_UNARY_PREHEADER_GRACE_MS);
 
   type RaceOutcome =
@@ -146,8 +153,16 @@ export async function forwardUnaryWithPreheaderGrace(params: {
     | { kind: "err"; err: unknown }
     | { kind: "pending" };
 
-  // Prevent unhandled rejections if the RPC settles after the grace timer wins.
-  void rpcPromise.catch(() => undefined);
+  // Prevent unhandled rejections if the RPC settles after the grace timer wins,
+  // and capture mapped HTTP errors so proxy.ts can still markExhausted / quarantine
+  // accounts when a 429 or 403 arrives after the 1.5s pre-header grace window.
+  let deferredErrorResponse: Response | null = null;
+  void rpcPromise.catch((err) => {
+    onRpcError?.(err);
+    if (err instanceof AgyRpcError) {
+      deferredErrorResponse = mapRpcErrorToResponse(err);
+    }
+  });
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   const outcome = await Promise.race<RaceOutcome>([
@@ -201,6 +216,7 @@ export async function forwardUnaryWithPreheaderGrace(params: {
         },
         onCancel,
       ),
+      getDeferredErrorResponse: () => deferredErrorResponse,
     },
     completed,
   };
@@ -215,13 +231,15 @@ export async function forwardAgyRequest(
   const lsManager = getAgyLanguageServerManager();
 
   return lsManager.withStreamHandle(account, async (handle) => {
-    // Hydrate model enum mapping if not yet discovered.
-    if (!agyModelCatalog.hasModel(body.model)) {
+    const accountId = getAccountIdentity(account);
+    // Hydrate model enum mapping if not yet discovered, or if this account has no ownership list yet.
+    if (!agyModelCatalog.hasModel(body.model) || !agyModelCatalog.hasAccountOwnership(accountId)) {
       const modelsRes = await getAvailableModels(handle, false, signal).catch(() => null);
       if (modelsRes) {
         const entries = extractModelsFromGetAvailableModelsResponse(modelsRes);
         if (entries.length > 0) {
           agyModelCatalog.updateModels(entries);
+          agyModelCatalog.setAccountModels(accountId, entries);
         }
       }
     }
@@ -240,6 +258,7 @@ export async function forwardAgyRequest(
         iter = frames[Symbol.asyncIterator]();
         const first = await iter.next();
         const activeIter = iter;
+        let deferredStreamError: Response | null = null;
         const replay = async function* () {
           try {
             if (!first.done) yield first.value;
@@ -248,6 +267,17 @@ export async function forwardAgyRequest(
               if (next.done) break;
               yield next.value;
             }
+          } catch (err) {
+            if (err instanceof AgyRpcError) {
+              if (
+                err.connectCode === "deadline_exceeded" ||
+                isAgyAuthExpiredError(err.message, err.connectCode)
+              ) {
+                lsManager.recycleWorkerHandle(handle.accountId, handle, err.message);
+              }
+              deferredStreamError = mapRpcErrorToResponse(err);
+            }
+            throw err;
           } finally {
             await activeIter.return?.().catch?.(() => undefined);
           }
@@ -270,6 +300,7 @@ export async function forwardAgyRequest(
                 streamAbort.abort();
               },
             ),
+            getDeferredErrorResponse: () => deferredStreamError,
           },
           completed,
         };
@@ -278,6 +309,12 @@ export async function forwardAgyRequest(
         await iter?.return?.().catch?.(() => undefined);
         cleanupSignalLink();
         if (err instanceof AgyRpcError) {
+          if (
+            err.connectCode === "deadline_exceeded" ||
+            isAgyAuthExpiredError(err.message, err.connectCode)
+          ) {
+            lsManager.recycleWorkerHandle(handle.accountId, handle, err.message);
+          }
           return {
             result: {
               endpoint: handle.baseUrl,
@@ -299,6 +336,15 @@ export async function forwardAgyRequest(
       model: body.model,
       onCancel: () => unaryAbort.abort(),
       onSettled: cleanupUnarySignal,
+      onRpcError: (err) => {
+        if (
+          err instanceof AgyRpcError &&
+          (err.connectCode === "deadline_exceeded" ||
+            isAgyAuthExpiredError(err.message, err.connectCode))
+        ) {
+          lsManager.recycleWorkerHandle(handle.accountId, handle, err.message);
+        }
+      },
     });
   });
 }

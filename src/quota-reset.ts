@@ -20,11 +20,64 @@ function selectDominantWindow(windows: QuotaWindow[]): QuotaWindow {
   return windows.reduce((best, w) => {
     if (w.percentRemaining < best.percentRemaining) return w;
     if (w.percentRemaining > best.percentRemaining) return best;
+    // When multiple windows are simultaneously exhausted (0%), the longer
+    // blocking window (e.g. weekly over 5h) governs when the pool recovers.
+    if (w.percentRemaining === 0 && best.percentRemaining === 0) {
+      const wReset = w.resetTime ? Date.parse(w.resetTime) : -Infinity;
+      const bestReset = best.resetTime ? Date.parse(best.resetTime) : -Infinity;
+      if (Number.isFinite(wReset) && Number.isFinite(bestReset) && wReset !== bestReset) {
+        return wReset > bestReset ? w : best;
+      }
+      return (w.durationMs ?? -Infinity) > (best.durationMs ?? -Infinity) ? w : best;
+    }
     // Mirror the AGY quota parser: on percent ties, an active window wins
     // over a shorter inactive one so timerType reflects the live window.
     if (w.active !== best.active) return w.active ? w : best;
     return (w.durationMs ?? Infinity) < (best.durationMs ?? Infinity) ? w : best;
   }, windows[0]);
+}
+
+/**
+ * Resolves the parent pool's summary `resetTime` from its sub-windows.
+ * When any window is exhausted (`0%`), returns the LATEST reset among exhausted
+ * windows so a shorter non-exhausted window (e.g. 5h at 95%) never masks a
+ * blocking weekly exhaustion (0% in 34h). Otherwise returns the earliest active reset.
+ */
+export function resolveQuotaSummaryResetTime(
+  windows: readonly QuotaWindow[],
+  now?: number,
+): string | null {
+  if (windows.length === 0) return null;
+  const usable = windows.filter((w) => !w.disabled);
+  const poolWindows = usable.length > 0 ? usable : windows;
+  const isValidReset = (resetTime: string | null | undefined): resetTime is string => {
+    if (!resetTime) return false;
+    const ms = Date.parse(resetTime);
+    if (!Number.isFinite(ms)) return false;
+    return now === undefined ? true : ms > now;
+  };
+
+  const exhaustedResets = poolWindows
+    .filter((w) => w.percentRemaining === 0 && isValidReset(w.resetTime))
+    .map((w) => w.resetTime as string)
+    .sort((a, b) => Date.parse(b) - Date.parse(a));
+  if (exhaustedResets.length > 0) {
+    return exhaustedResets[0];
+  }
+
+  const activeResets = poolWindows
+    .filter((w) => w.active && isValidReset(w.resetTime))
+    .map((w) => w.resetTime as string)
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  if (activeResets.length > 0) {
+    return activeResets[0];
+  }
+
+  const anyResets = poolWindows
+    .filter((w) => isValidReset(w.resetTime))
+    .map((w) => w.resetTime as string)
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  return anyResets[0] ?? null;
 }
 
 /**
@@ -53,21 +106,8 @@ export function reconcileQuotaRowReset(
       return win;
     });
 
-    if (!anyWindowChanged) {
-      return { quota, changed: false };
-    }
-
     const dominant = selectDominantWindow(nextWindows);
-    const earliestReset =
-      nextWindows
-        .filter((w) => w.active && Boolean(w.resetTime))
-        .map((w) => w.resetTime as string)
-        .filter((r) => {
-          const ms = Date.parse(r);
-          return Number.isFinite(ms) && ms > now;
-        })
-        .sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
-
+    const summaryReset = resolveQuotaSummaryResetTime(nextWindows, now);
     const anyActive = nextWindows.some((w) => w.active);
     const timerType = resolveReconciledTimerType(
       dominant.window,
@@ -75,12 +115,21 @@ export function reconcileQuotaRowReset(
       anyActive,
     );
 
+    const exhaustedResetDrifted =
+      dominant.percentRemaining === 0 &&
+      summaryReset !== null &&
+      quota.resetTime !== summaryReset;
+
+    if (!anyWindowChanged && !exhaustedResetDrifted) {
+      return { quota, changed: false };
+    }
+
     return {
       quota: {
         ...quota,
         windows: nextWindows,
         percentRemaining: dominant.percentRemaining,
-        resetTime: earliestReset,
+        resetTime: summaryReset,
         timerType,
       },
       changed: true,
