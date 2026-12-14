@@ -2163,6 +2163,15 @@ describe("v2 routing and status", () => {
       const neon = await rotator.getActiveAccount("gemini-4-neon-xhigh", undefined, "antigravity-agy");
       assert.equal(neon?.config.email, "has-neon@agy.test");
       rotator.finishRequest(neon, "agy:gemini", "antigravity-agy");
+
+      // When every remaining account is exhausted, rotateToNext clears any stale pending switch cooldown.
+      rotator.markExhausted(rotator.accounts[1], "gemini-4-hydrogen-xhigh", 3 * 3600_000, "Quota reached", {
+        providerId: "antigravity-agy",
+        zeroQuotaDisplay: true,
+      });
+      const exhaustedAll = await rotator.rotateToNext("gemini-4-hydrogen-xhigh", rotator.accounts[0], "antigravity-agy");
+      assert.equal(exhaustedAll, null);
+      assert.equal(rotator.hasPendingSwitchCooldown("gemini-4-hydrogen-xhigh", "antigravity-agy"), false);
     } finally {
       agyModelCatalog.clearForTest();
       clearTimeout(rotator.stateSaveTimer);

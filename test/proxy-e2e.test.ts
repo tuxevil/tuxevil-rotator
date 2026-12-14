@@ -653,6 +653,63 @@ describe("proxy e2e: 429 rate-limited", () => {
 		}
 	});
 
+	it("retries RESOURCE_EXHAUSTED through getActiveAccount when rotateToNext defers for switch cooldown", async () => {
+		const attempts: string[] = [];
+		const upstream = await listen((req, res) => {
+			const authorization = String(req.headers.authorization ?? "");
+			attempts.push(authorization);
+			if (authorization.includes("token-quota-cd@example.com")) {
+				res.writeHead(429, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "Individual quota reached. Resets in 2h59m." } }));
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end("ok");
+		});
+		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+
+		const tracking = { markExhausted: 0, recordProvider429: 0, finishRequest: 0, rotations: 0, recordRequest: 0 };
+		const firstAcc = makeAccount("quota-cd@example.com");
+		const replacementAcc = makeAccount("healthy-cd@example.com");
+		let switchCooldownPending = false;
+		let activeAcc = firstAcc;
+		const rotator = makeRotator(firstAcc, tracking, { accounts: [replacementAcc] }) as any;
+		rotator.getActiveAccount = async () => {
+			if (switchCooldownPending) {
+				switchCooldownPending = false;
+				activeAcc = replacementAcc;
+			}
+			return activeAcc;
+		};
+		rotator.rotateToNext = async () => {
+			tracking.rotations += 1;
+			switchCooldownPending = true;
+			return null;
+		};
+		rotator.hasPendingSwitchCooldown = () => switchCooldownPending;
+
+		try {
+			const outcome = await withRotation(
+				rotator,
+				"gemini-3.1-pro",
+				{},
+				makeBody(),
+				async () => "switched-after-cooldown",
+			);
+
+			assert.equal(outcome.ok, true);
+			assert.equal(outcome.ok && outcome.result, "switched-after-cooldown");
+			assert.deepEqual(attempts, [
+				"Bearer token-quota-cd@example.com",
+				"Bearer token-healthy-cd@example.com",
+			]);
+			assert.equal(tracking.rotations, 1);
+			assert.equal(tracking.finishRequest, 2);
+		} finally {
+			await upstream.close();
+		}
+	});
+
 	it("does not rotate to another account for a generic 429", async () => {
 		const upstream = await listen((req, res) => {
 			res.writeHead(429, { "Content-Type": "application/json" });

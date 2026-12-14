@@ -1,5 +1,5 @@
 import { serveAccessProbe } from "./access-probe.js";
-import { requiresAntigravityAccessPolicy } from "./auto-model-access.js";
+import { requiresAntigravityAccessPolicy, type AutoAccountScope } from "./auto-model-access.js";
 import { classifyAccessObservation, observeAccessAttempt, logAccessPolicyShadow } from "./access-evidence.js";
 import { serveModelAccessApi, serveProviderPlanApi } from "./model-access-api.js";
 import { createUsageLimitsHandler, USAGE_LIMITS_PATH } from "./usage-limits.js";
@@ -702,6 +702,7 @@ type UpstreamActionHandlerOptions = {
   credentialGeneration: string;
   model: string;
   modelKey: string;
+  autoScope?: AutoAccountScope;
   label: string;
   context: RotationAttemptContext;
   logRequestEnd: (status: string | number, extra?: string) => void;
@@ -737,7 +738,11 @@ function buildNoReplacementDecision(
   options: UpstreamActionHandlerOptions,
   reason: string,
 ): UpstreamFailureDecision {
-  const retryAfterMs = options.rotator.getRetryAfterMs(options.model);
+  const retryAfterMs = options.rotator.getRetryAfterMs(
+    options.model,
+    options.provider.id,
+    options.autoScope,
+  );
   if (retryAfterMs > 0) {
     return buildFailureDecision(
       options,
@@ -767,11 +772,30 @@ export { isAntigravityAccountSanction };
  * sibling provider credentials on the same account stay eligible. Only an
  * Antigravity ToS sanction quarantines the whole account.
  */
+async function hasReplacementOrPendingSwitch(
+  options: Pick<
+    UpstreamActionHandlerOptions,
+    "rotator" | "provider" | "model" | "rotateAndRelease" | "autoScope"
+  >,
+): Promise<{ ready: boolean; waitingForSwitchCooldown: boolean }> {
+  const nextAccount = await options.rotateAndRelease();
+  if (nextAccount) return { ready: true, waitingForSwitchCooldown: false };
+  const waitingForSwitchCooldown = Boolean(
+    options.rotator.hasPendingSwitchCooldown?.(
+      options.model,
+      options.provider.id,
+      Date.now(),
+      options.autoScope,
+    ),
+  );
+  return { ready: waitingForSwitchCooldown, waitingForSwitchCooldown };
+}
+
 async function invalidateProviderAfterForbidden(
   options: UpstreamActionHandlerOptions,
   cause: "flagged" | "forbidden",
 ): Promise<UpstreamActionDecision> {
-  const { action, provider, rotator, account, label, rotateAndRelease, writeLog } = options;
+  const { action, provider, rotator, account, label, writeLog } = options;
   const errorText = "errorText" in action ? action.errorText : "";
   const accountSanction = parseAntigravityAccountSanction(provider.id, "generation", 403, errorText);
   if (accountSanction) {
@@ -806,8 +830,8 @@ async function invalidateProviderAfterForbidden(
   if (!options.canRetry) {
     return buildFailureDecision(options, 403, errorText);
   }
-  const nextAccount = await rotateAndRelease();
-  if (!nextAccount) {
+  const replacement = await hasReplacementOrPendingSwitch(options);
+  if (!replacement.ready) {
     return buildNoReplacementDecision(
       options,
       locationBlock !== null
@@ -837,7 +861,6 @@ async function handleUpstreamAccountAction(
     modelKey,
     label,
     logRequestEnd,
-    rotateAndRelease,
     writeLog,
     recordFailureAttempt,
   } = options;
@@ -854,8 +877,8 @@ async function handleUpstreamAccountAction(
     rotator.markProviderInvalid(account, "openai-codex", message);
     logRequestEnd(status, `endpoint=${action.endpoint}`);
     if (!options.canRetry) return buildFailureDecision(options, status, message);
-    const nextAccount = await rotateAndRelease();
-    if (nextAccount) return { kind: "retry" };
+    const replacement = await hasReplacementOrPendingSwitch(options);
+    if (replacement.ready) return { kind: "retry" };
     return buildNoReplacementDecision(options, `no replacement Codex account remained after ${label} was rejected`);
   }
 
@@ -912,10 +935,10 @@ async function handleUpstreamAccountAction(
       options.canRetry &&
       provider.shouldRetryOnQuotaExhaustion(account, model, action.errorText)
     ) {
-      const nextAccount = await rotateAndRelease();
-      if (nextAccount) {
+      const replacement = await hasReplacementOrPendingSwitch(options);
+      if (replacement.ready) {
         writeLog(
-          `[${label}] ${action.providerResourceExhausted ? "RESOURCE_EXHAUSTED" : "429 retries exhausted"} on ${label}; rotating to the next eligible account`,
+          `[${label}] ${action.providerResourceExhausted ? "RESOURCE_EXHAUSTED" : "429 retries exhausted"} on ${label}; rotating to the next eligible account${replacement.waitingForSwitchCooldown ? " (waiting for switch cooldown)" : ""}`,
           "warn",
         );
         return { kind: "retry" };
@@ -926,7 +949,8 @@ async function handleUpstreamAccountAction(
       );
     }
 
-    const poolRetryAfterMs = rotator.getRetryAfterMs?.(model, provider.id) ?? 0;
+    const poolRetryAfterMs =
+      rotator.getRetryAfterMs?.(model, provider.id, options.autoScope) ?? 0;
     const effectiveRetryAfterMs =
       poolRetryAfterMs > 0 ? Math.min(action.cooldownMs, poolRetryAfterMs) : action.cooldownMs;
     return buildFailureDecision(options, 429, action.errorText, {
@@ -972,8 +996,8 @@ async function handleUpstreamAccountAction(
     if (!options.canRetry) {
       return buildFailureDecision(options, 401, action.errorText);
     }
-    const nextAccount = await rotateAndRelease();
-    if (!nextAccount) {
+    const replacement = await hasReplacementOrPendingSwitch(options);
+    if (!replacement.ready) {
       return buildNoReplacementDecision(
         options,
         `no replacement account remained after ${label} provider was invalidated with 401`,
@@ -1070,8 +1094,8 @@ async function handleUpstreamAccountAction(
     if (!options.canRetry) {
       return buildFailureDecision(options, 503, action.errorText);
     }
-    const nextAccount = await rotateAndRelease();
-    if (!nextAccount) {
+    const replacement = await hasReplacementOrPendingSwitch(options);
+    if (!replacement.ready) {
       return buildNoReplacementDecision(
         options,
         `no replacement account remained after ${label} failed with 503`,
@@ -1092,11 +1116,8 @@ async function handleUpstreamAccountAction(
     if (!options.canRetry) {
       return buildFailureDecision(options, action.httpStatus, action.errorText);
     }
-    const nextAccount = await rotateAndRelease();
-    if (nextAccount) {
-      return { kind: "retry" };
-    }
-    if (rotator.hasPendingSwitchCooldown?.(model, provider.id)) {
+    const replacement = await hasReplacementOrPendingSwitch(options);
+    if (replacement.ready) {
       return { kind: "retry" };
     }
     return buildNoReplacementDecision(
@@ -1129,8 +1150,8 @@ async function handleUpstreamAccountAction(
   if (!options.canRetry) {
     return buildFailureDecision(options, action.httpStatus, action.errorText);
   }
-  const nextAccount = await rotateAndRelease();
-  if (!nextAccount) {
+  const replacement = await hasReplacementOrPendingSwitch(options);
+  if (!replacement.ready) {
     return buildNoReplacementDecision(
       options,
       `no replacement account remained after ${label} failed with ${action.httpStatus}`,
@@ -1161,6 +1182,7 @@ async function processDeferredUpstreamError(params: {
   credentialGeneration: string;
   model: string;
   modelKey: string;
+  autoScope?: AutoAccountScope;
   label: string;
   context: RotationAttemptContext;
   originalHeaders: Record<string, string>;
@@ -1198,6 +1220,7 @@ async function processDeferredUpstreamError(params: {
     credentialGeneration: params.credentialGeneration,
     model: params.model,
     modelKey: params.modelKey,
+    autoScope: params.autoScope,
     label: params.label,
     context: params.context,
     logRequestEnd: params.logRequestEnd,
@@ -2071,6 +2094,7 @@ export async function withRotation<T>(
           credentialGeneration,
           model,
           modelKey,
+          autoScope,
           label,
           context,
           logRequestEnd,
@@ -2121,6 +2145,7 @@ export async function withRotation<T>(
           credentialGeneration,
           model,
           modelKey,
+          autoScope,
           label,
           context,
           originalHeaders,
@@ -2205,6 +2230,7 @@ export async function withRotation<T>(
           credentialGeneration: activeCredGen || getCredentialGeneration(account, activeProvider.id),
           model,
           modelKey,
+          autoScope,
           label,
           context: fallbackContext,
           originalHeaders,
@@ -2272,6 +2298,9 @@ export async function withRotation<T>(
       const transportRetryKey = account.config.email || label;
       const nextAccount = await rotateAndRelease();
       if (!nextAccount) {
+        if (rotator.hasPendingSwitchCooldown?.(model, providerId, Date.now(), autoScope)) {
+          continue;
+        }
         if (apiRetriedAccounts.has(transportRetryKey)) {
           return {
             ok: false,
@@ -2803,6 +2832,7 @@ async function handleProxyRequest(
           credentialGeneration,
           model: body.model,
           modelKey,
+          autoScope: accessScope,
           label,
           context,
           logRequestEnd,
@@ -2943,6 +2973,7 @@ async function handleProxyRequest(
           credentialGeneration,
           model: body.model,
           modelKey,
+          autoScope: accessScope,
           label,
           context,
           originalHeaders: flattenHeaders(req.headers),
@@ -2989,6 +3020,7 @@ async function handleProxyRequest(
           credentialGeneration: activeCredGen || getCredentialGeneration(account, activeProvider.id),
           model: body.model,
           modelKey,
+          autoScope: accessScope,
           label,
           context: fallbackContext,
           originalHeaders: flattenHeaders(req.headers),
@@ -3035,6 +3067,9 @@ async function handleProxyRequest(
       const transportRetryKey = account.config.email || label;
       const nextAccount = await rotateAndRelease();
       if (!nextAccount) {
+        if (rotator.hasPendingSwitchCooldown?.(body.model, providerId, Date.now(), accessScope)) {
+          continue;
+        }
         if (apiRetriedAccounts.has(transportRetryKey)) {
           res.writeHead(502, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: GENERIC_UPSTREAM_ERROR }));

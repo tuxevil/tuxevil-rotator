@@ -4269,6 +4269,12 @@ export class AccountRotator {
       }
     }
 
+    const noCandidateProviderId = getProviderIdForPoolKey(modelKey);
+    const noCandidateSwitchKey =
+      effectiveFallback?.switchKey ??
+      this.resolveSwitchCooldownScopeKey(modelKey, noCandidateProviderId);
+    this.providerSwitchCooldownUntil.delete(noCandidateSwitchKey);
+
     if (
       !this.allowFreshWindowStarts &&
       this.accounts.some((account, idx) => {
