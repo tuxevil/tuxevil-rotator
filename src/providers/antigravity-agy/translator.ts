@@ -342,7 +342,13 @@ function translateContents(rawContents: unknown): LsGetModelResponseMessage[] {
       `Folded ${coalesced.length} -> ${fitted.length} messages (${foldedCount} older messages summarized) to fit ${AGY_MAX_MESSAGES}-item limit`,
     );
   }
-  return fitted;
+  const { messages: sanitized, downgradedCount } = sanitizeOrphanedToolMessages(fitted);
+  if (downgradedCount > 0) {
+    translatorLogger.warn(
+      `Downgraded ${downgradedCount} orphaned tool result message(s) without a matching earlier tool call`,
+    );
+  }
+  return sanitized;
 }
 
 function joinOptionalText(a?: string, b?: string): string | undefined {
@@ -423,6 +429,34 @@ function formatFoldedMessage(msg: LsGetModelResponseMessage): string {
 function groupTurnUnits(
   messages: LsGetModelResponseMessage[],
 ): LsGetModelResponseMessage[][] {
+  // Map each MODEL turn with toolCalls to the farthest ROLE_TOOL result whose
+  // nearest preceding declaration of that toolCallId is that MODEL turn.
+  // This keeps tool calls and their results atomic even when USER media/text
+  // messages or other turns appear between parallel tool results.
+  const latestDeclByCallId = new Map<string, number>();
+  const ownerEnd = new Map<number, number>();
+  for (let idx = 0; idx < messages.length; idx++) {
+    const msg = messages[idx];
+    if (
+      msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL" &&
+      msg.toolCalls &&
+      msg.toolCalls.length > 0
+    ) {
+      for (const tc of msg.toolCalls) {
+        if (tc.id) latestDeclByCallId.set(tc.id, idx);
+      }
+    } else if (
+      msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL" &&
+      msg.toolCallId
+    ) {
+      const ownerIdx = latestDeclByCallId.get(msg.toolCallId);
+      if (ownerIdx !== undefined) {
+        const prevEnd = ownerEnd.get(ownerIdx) ?? ownerIdx;
+        if (idx > prevEnd) ownerEnd.set(ownerIdx, idx);
+      }
+    }
+  }
+
   const units: LsGetModelResponseMessage[][] = [];
   let i = 0;
   while (i < messages.length) {
@@ -432,22 +466,71 @@ function groupTurnUnits(
       msg.toolCalls &&
       msg.toolCalls.length > 0
     ) {
-      const unit: LsGetModelResponseMessage[] = [msg];
-      i++;
-      while (
-        i < messages.length &&
-        messages[i].role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL"
-      ) {
-        unit.push(messages[i]);
-        i++;
+      let unitEnd = ownerEnd.get(i) ?? i;
+      for (let j = i + 1; j <= unitEnd; j++) {
+        const nestedEnd = ownerEnd.get(j);
+        if (nestedEnd !== undefined && nestedEnd > unitEnd) {
+          unitEnd = nestedEnd;
+        }
       }
-      units.push(unit);
+      while (
+        unitEnd + 1 < messages.length &&
+        messages[unitEnd + 1].role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL"
+      ) {
+        unitEnd++;
+      }
+      units.push(messages.slice(i, unitEnd + 1));
+      i = unitEnd + 1;
       continue;
     }
     units.push([msg]);
     i++;
   }
   return units;
+}
+
+/**
+ * Ensures every `ROLE_TOOL` message matches an earlier `ROLE_MODEL.toolCalls[].id`.
+ * Any orphaned tool result (e.g. from client-side compaction or malformed history)
+ * is downgraded to a `ROLE_USER` summary line and coalesced so the Language Server
+ * never rejects the payload with `INVALID_ARGUMENT: tool_call_id does not match`.
+ */
+function sanitizeOrphanedToolMessages(
+  messages: LsGetModelResponseMessage[],
+): { messages: LsGetModelResponseMessage[]; downgradedCount: number } {
+  const declaredToolCallIds = new Set<string>();
+  let downgradedCount = 0;
+  const normalized: LsGetModelResponseMessage[] = [];
+
+  for (const msg of messages) {
+    if (msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL" && msg.toolCalls) {
+      for (const tc of msg.toolCalls) {
+        if (tc.id) declaredToolCallIds.add(tc.id);
+      }
+      normalized.push(msg);
+      continue;
+    }
+    if (
+      msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL" &&
+      (!msg.toolCallId || !declaredToolCallIds.has(msg.toolCallId))
+    ) {
+      downgradedCount++;
+      normalized.push({
+        role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_USER",
+        text: formatFoldedMessage(msg),
+      });
+      continue;
+    }
+    normalized.push(msg);
+  }
+
+  if (downgradedCount === 0) {
+    return { messages, downgradedCount: 0 };
+  }
+  return {
+    messages: coalesceAdjacentMessages(normalized),
+    downgradedCount,
+  };
 }
 
 /**
