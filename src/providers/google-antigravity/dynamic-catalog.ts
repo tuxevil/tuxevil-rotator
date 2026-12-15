@@ -5,7 +5,9 @@ import {
   type ModelSpec,
 } from "../../compat/model-specs.js";
 import {
+  IMAGE_QUOTA_POOL_KEY,
   QUOTA_MODEL_KEYS,
+  isImageGenerationModel,
   type GoogleQuotaResponse,
   type PersistedDynamicModelOwnership,
   type PersistedDynamicModelSnapshots,
@@ -297,9 +299,17 @@ export class DynamicModelRegistry {
     }
     if (lower.includes("gemini")) {
       const match = lower.match(/(gemini-[0-9.]+-?[a-z]*)/);
-      return { family: match?.[1] ?? "gemini", quotaPool: "gemini" };
+      return {
+        family: match?.[1] ?? "gemini",
+        // Image models (Nano Banana, *-image) have their own quota pool so
+        // their weekly exhaustion cannot drain the Gemini text pool.
+        quotaPool: isImageGenerationModel(lower) ? IMAGE_QUOTA_POOL_KEY : "gemini",
+      };
     }
-    return { family: lower, quotaPool: "gemini" };
+    return {
+      family: lower,
+      quotaPool: isImageGenerationModel(lower) ? IMAGE_QUOTA_POOL_KEY : "gemini",
+    };
   }
 
   /** Replace one account's advertised models with its latest successful response. */

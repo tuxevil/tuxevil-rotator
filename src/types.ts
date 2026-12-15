@@ -462,8 +462,32 @@ export interface ModelQuota {
   timerType: "fresh" | "5h" | "7d" | "monthly" | (string & {});
 }
 
+/**
+ * Image-generation-only models (Nano Banana, Imagen, Gemini `*-image`).
+ * Their upstream quota/rate limits are separate from text models: a
+ * Nano Banana `429 RESOURCE_EXHAUSTED` carrying a multi-day weekly retry
+ * must not drain the shared Gemini text pool.
+ */
+export function isImageGenerationModel(model: string): boolean {
+  const tail =
+    model.trim().toLowerCase().replace(/^models\//i, "").split("/").pop() ?? "";
+  if (!tail) return false;
+  if (
+    /(?:^|[-_/])(?:nano-banana|imagen|imagine|image-gen|image-generation)(?:$|[-_/0-9])/.test(
+      tail,
+    )
+  ) {
+    return true;
+  }
+  return /(?:^|[-_])image(?:$|[-_])/.test(tail);
+}
+
+/** Quota pool key scoped to image-generation models (see above). */
+export const IMAGE_QUOTA_POOL_KEY = "gemini-image";
+
 // Model key mapping for the quota API. One entry per family: all Claude
-// variants (and gpt-oss) share one bucket, all Gemini variants share one.
+// variants (and gpt-oss) share one bucket, all Gemini text variants share
+// one, and image-generation models get their own bucket.
 export const QUOTA_MODEL_KEYS: Record<
   string,
   { key: string; display: string }
@@ -475,6 +499,10 @@ export const QUOTA_MODEL_KEYS: Record<
   gemini: {
     key: "gemini",
     display: "Gemini",
+  },
+  "gemini-image": {
+    key: IMAGE_QUOTA_POOL_KEY,
+    display: "Gemini Image",
   },
 };
 
@@ -494,7 +522,12 @@ export function resolveQuotaModelKey(requestModel: string): string | null {
   ) {
     return "claude";
   }
-  // Gemini family: every Gemini variant shares one bucket.
+  // Image-generation models get their own bucket so their (weekly) quota
+  // exhaustion cannot drain the Gemini text pool.
+  if (isImageGenerationModel(lower)) {
+    return IMAGE_QUOTA_POOL_KEY;
+  }
+  // Gemini family: every Gemini text variant shares one bucket.
   if (lower.includes("gemini")) {
     return "gemini";
   }

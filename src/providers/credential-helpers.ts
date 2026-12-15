@@ -134,7 +134,7 @@ export function getProviderIdForPoolKey(poolKey: string): string {
   if (poolKey.startsWith("codex:") || poolKey.startsWith("openai-codex")) return "openai-codex";
   if (poolKey.startsWith("opencode-zen:") || poolKey === "opencode-zen") return "opencode-zen";
   if (isOllamaQuotaPoolKey(poolKey)) return "ollama";
-  if (poolKey === "claude" || poolKey === "gemini") return "google-antigravity";
+  if (poolKey === "claude" || poolKey === "gemini" || poolKey === "gemini-image") return "google-antigravity";
   if (PROVIDER_ORDER_RANK[poolKey] !== undefined) return poolKey;
   return DEFAULT_PROVIDER;
 }

@@ -17,7 +17,9 @@ import {
   QUOTA_API_URL,
   QUOTA_SUMMARY_API_URL,
   QUOTA_USER_AGENT,
+  IMAGE_QUOTA_POOL_KEY,
   QUOTA_MODEL_KEYS,
+  isImageGenerationModel,
   resolveQuotaModelKey,
 } from "../../types.js";
 import { fetchWithRetry } from "../../fetch-with-retry.js";
@@ -364,6 +366,14 @@ export function buildSummaryModelPoolMap(
   for (const [rawId, info] of Object.entries(data.models)) {
     const lowerId = rawId.trim().toLowerCase();
     if (!lowerId) continue;
+
+    // Image models keep their own pool even when Google's summary groups
+    // them with Gemini text models, so their quota signature cannot drag
+    // the text pool or inherit its cooldowns.
+    if (isImageGenerationModel(lowerId)) {
+      result.set(lowerId, IMAGE_QUOTA_POOL_KEY);
+      continue;
+    }
 
     let matchedKey: string | undefined;
     for (const matcher of phraseMatchers) {

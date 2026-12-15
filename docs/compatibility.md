@@ -170,6 +170,13 @@ translators detect them (`isImageGenerationModel`), omit both fields, and send
 override the modalities via `response_modalities` / `responseModalities`
 (`"TEXT"` and/or `"IMAGE"`) on chat requests. Text models are unaffected.
 
+Image models also have their own quota pool (`gemini-image`, shown as
+“Gemini Image” in the dashboard): their upstream weekly quota exhaustion
+(multi-day `429` retry) cools down only that pool, never the Gemini text
+pool, and quota aggregation never lets an exhausted image model drag the
+text pool to 0%. Model-scoped summary groups from Google are likewise kept
+out of the text pool mapping.
+
 ### OpenAI Images endpoint
 
 `POST /v1/images/generations` follows the OpenAI Images API shape:

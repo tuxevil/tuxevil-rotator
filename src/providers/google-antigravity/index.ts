@@ -39,6 +39,7 @@ import {
   KICKSTART_PRO_MODELS_FOR_QUOTA_POOL,
   OAUTH_TOKEN_USER_AGENT,
   applyModelAlias,
+  isImageGenerationModel,
   resolveQuotaModelKey,
 } from "../../types.js";
 import type { AccountRuntime } from "../../types.js";
@@ -233,7 +234,10 @@ export const googleAntigravityAdapter: ProviderAdapter = {
     if (known) return known;
     const dynamicCandidates = dynamicCatalog
       .getModelsForQuotaPool(quotaModelKey)
-      .filter((entry) => !entry.id.toLowerCase().endsWith("-disabled"));
+      .filter((entry) => !entry.id.toLowerCase().endsWith("-disabled"))
+      // Image models cannot answer a text kickstart probe (they reject
+      // maxOutputTokens); their pool has no kickstart model.
+      .filter((entry) => !isImageGenerationModel(entry.id));
     if (dynamicCandidates.length > 0) {
       const preferred = dynamicCandidates.find((entry) =>
         /(?:^|-)(?:low|lite|flash|medium)$/i.test(entry.id),
@@ -253,7 +257,9 @@ export const googleAntigravityAdapter: ProviderAdapter = {
     if (!directPrimary) {
       const dynamicCandidates = dynamicCatalog
         .getModelsForQuotaPool(quotaModelKey, accountId)
-        .filter((entry) => !entry.id.toLowerCase().endsWith("-disabled"));
+        .filter((entry) => !entry.id.toLowerCase().endsWith("-disabled"))
+        // See getKickstartModelForPool: image models are not kickstart probes.
+        .filter((entry) => !isImageGenerationModel(entry.id));
       if (dynamicCandidates.length > 0) {
         const preferred = dynamicCandidates.filter((entry) =>
           /(?:^|-)(?:low|lite|flash|medium)$/i.test(entry.id),

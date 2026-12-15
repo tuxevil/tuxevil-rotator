@@ -2,7 +2,10 @@ import { logger, redactSensitive } from "../../logger.js";
 import {
   applyModelAlias,
   getEffortRoutingRule,
+  isImageGenerationModel,
 } from "../../types.js";
+
+export { isImageGenerationModel };
 import {
   applyAntigravityTwinPayload,
   composeAntigravitySystemInstruction,
@@ -239,27 +242,10 @@ export function usesGeminiToolSchema(model: string): boolean {
   return getModelFamily(model) === "gemini";
 }
 
-/**
- * Image-generation-only models (Nano Banana, Imagen, Gemini `*-image`) reject
- * `maxOutputTokens`/`thinkingConfig` upstream ("max_output_tokens is not
- * supported for this model") and only answer image parts. Compat translators
- * must omit the token/thinking defaults for them and ask for IMAGE modality.
- * Mirrors the AGY catalog filter plus the Gemini `*-image` naming.
- */
-export function isImageGenerationModel(model: string): boolean {
-  const tail =
-    model.trim().toLowerCase().replace(/^models\//i, "").split("/").pop() ?? "";
-  if (!tail) return false;
-  if (
-    /(?:^|[-_/])(?:nano-banana|imagen|imagine|image-gen|image-generation)(?:$|[-_/0-9])/.test(
-      tail,
-    )
-  ) {
-    return true;
-  }
-  return /(?:^|[-_])image(?:$|[-_])/.test(tail);
-}
-
+// Image-generation-only models (`isImageGenerationModel`, from types.ts)
+// reject `max_output_tokens` upstream and get their own quota pool
+// (`gemini-image`). Compat translators omit token/thinking defaults for
+// them and ask for IMAGE modality instead.
 function imageResponseModalities(input: OpenAIChatCompletionRequest): string[] {
   const candidates: unknown[] = [
     input.response_modalities,

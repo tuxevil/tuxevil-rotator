@@ -490,8 +490,8 @@ describe("model resolution", () => {
 		assert.equal(partiallyUsed.resetTime, fiveHoursFromNow);
 	});
 
-it("orders quota model keys: claude, gemini", () => {
+it("orders quota model keys: claude, gemini, gemini-image", () => {
 		const orderedKeys = Object.keys(QUOTA_MODEL_KEYS);
-		assert.deepEqual(orderedKeys, ["claude", "gemini"]);
+		assert.deepEqual(orderedKeys, ["claude", "gemini", "gemini-image"]);
 	});
 });

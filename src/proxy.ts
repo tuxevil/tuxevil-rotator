@@ -1779,7 +1779,7 @@ export async function withRotation<T>(
     resolveQuotaModelKey(applyModelAlias(model));
   if (
     (providerId === DEFAULT_PROVIDER ||
-      (!providerId && (modelQuotaFamily === "claude" || modelQuotaFamily === "gemini" ||
+      (!providerId && (modelQuotaFamily === "claude" || modelQuotaFamily === "gemini" || modelQuotaFamily === "gemini-image" ||
         dynamicCatalog.wasDiscovered(model) || dynamicCatalog.wasDiscovered(applyModelAlias(model))))) &&
     !isDynamicallyAvailableAntigravityModel(model)
   ) {
