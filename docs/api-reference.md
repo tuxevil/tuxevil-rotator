@@ -130,6 +130,7 @@ A refused effort route change returns `400` with `{ "ok": false, "error": "…",
 | `DELETE` | `/v1/responses/<id>` | Delete a stored Responses result |
 | `POST` | `/v1/responses/<id>/cancel` | Cancel an in-progress Responses result |
 | `GET` | `/v1/responses/<id>/input_items` | List stored input items for a Responses result |
+| `POST` | `/v1/images/generations` | OpenAI-compatible image generation (`b64_json` only; model defaults to `gemini-nano-banana-3`). See [compatibility.md](compatibility.md#generated-images) |
 
 ### Anthropic-Compatible
 

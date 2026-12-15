@@ -1390,6 +1390,147 @@ describe("effort-based routing endpoint e2e", () => {
 		}
 	});
 
+	it("POST /v1/images/generations returns upstream inlineData as b64_json without token limits", async () => {
+		setAntigravityModelsForTest([
+			"claude-sonnet-4-6",
+			"gemini-3-flash",
+			"gemini-3.1-pro",
+			"gemini-3.8-flash-high",
+			"gemini-nano-banana-3",
+		]);
+
+		const upstreamCaptures: Capture[] = [];
+		const upstream = await listenServer((req, res) => {
+			let body = "";
+			req.on("data", (chunk) => { body += chunk.toString(); });
+			req.on("end", () => {
+				upstreamCaptures.push({ url: req.url || "", headers: req.headers, body });
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.end([
+					'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/jpeg","data":"U2lnbmVkSW1n"},"thoughtSignature":"sig-img"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7}}}',
+					"",
+				].join("\n"));
+			});
+		});
+
+		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+
+		const tracking: Tracking = { requestLogs: [], latencies: [], tokenUsage: [] };
+		const rotator = createE2eRotator(createAccount(), tracking);
+		const proxy = startProxy(rotator, 0, "127.0.0.1");
+		await once(proxy, "listening");
+		const port = (proxy.address() as AddressInfo).port;
+
+		try {
+			const res = await fetch(`http://127.0.0.1:${port}/v1/images/generations`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					model: "gemini-nano-banana-3",
+					prompt: "draw a red circle",
+					n: 2,
+				}),
+			});
+			assert.equal(res.status, 200);
+			const payload = await res.json() as {
+				created: number;
+				data: Array<{ b64_json: string }>;
+				usage?: { total_tokens: number; input_tokens: number; output_tokens: number };
+			};
+			assert.equal(typeof payload.created, "number");
+			assert.deepEqual(payload.data, [
+				{ b64_json: "U2lnbmVkSW1n" },
+				{ b64_json: "U2lnbmVkSW1n" },
+			]);
+			assert.deepEqual(payload.usage, {
+				total_tokens: 36,
+				input_tokens: 22,
+				output_tokens: 14,
+				input_tokens_details: { text_tokens: 22, image_tokens: 0 },
+			});
+
+			assert.equal(upstreamCaptures.length, 2);
+			const upstreamBody = JSON.parse(upstreamCaptures[0].body);
+			assert.equal(upstreamBody.model, "gemini-nano-banana-3");
+			assert.deepEqual(upstreamBody.request.generationConfig.responseModalities, ["IMAGE"]);
+			assert.equal("maxOutputTokens" in upstreamBody.request.generationConfig, false);
+			assert.equal("thinkingConfig" in upstreamBody.request.generationConfig, false);
+			assert.match(upstreamBody.request.contents[0].parts[0].text, /draw a red circle/);
+		} finally {
+			proxy.closeAllConnections?.();
+			await closeServer(proxy);
+			await closeServer(upstream.server);
+		}
+	});
+
+	it("POST /v1/images/generations validates params before calling upstream", async () => {
+		setAntigravityModelsForTest([
+			"gemini-3.8-flash",
+			"gemini-nano-banana-3",
+		]);
+
+		const upstreamCaptures: Capture[] = [];
+		const upstream = await listenServer((req, res) => {
+			req.resume();
+			req.on("end", () => {
+				upstreamCaptures.push({ url: req.url || "", headers: req.headers, body: "" });
+				res.writeHead(500, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: "must not be called" }));
+			});
+		});
+
+		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+
+		const tracking: Tracking = { requestLogs: [], latencies: [], tokenUsage: [] };
+		const rotator = createE2eRotator(createAccount(), tracking);
+		const proxy = startProxy(rotator, 0, "127.0.0.1");
+		await once(proxy, "listening");
+		const port = (proxy.address() as AddressInfo).port;
+
+		const post = async (body: unknown) => {
+			const res = await fetch(`http://127.0.0.1:${port}/v1/images/generations`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+			return { status: res.status, payload: await res.json() as { error: { param?: string; code?: string } } };
+		};
+
+		try {
+			let result = await post({});
+			assert.equal(result.status, 400);
+			assert.equal(result.payload.error.param, "prompt");
+
+			result = await post({ prompt: "draw a circle", model: "gemini-3.8-flash" });
+			assert.equal(result.status, 400);
+			assert.equal(result.payload.error.param, "model");
+			assert.equal(result.payload.error.code, "model_not_found");
+
+			result = await post({ prompt: "draw a circle", model: "auto" });
+			assert.equal(result.status, 400);
+			assert.equal(result.payload.error.param, "model");
+
+			result = await post({ prompt: "draw a circle", response_format: "url" });
+			assert.equal(result.status, 400);
+			assert.equal(result.payload.error.param, "response_format");
+
+			// No model: defaults to gemini-nano-banana-3, so validation reaches `n`.
+			result = await post({ prompt: "draw a circle", n: 0 });
+			assert.equal(result.status, 400);
+			assert.equal(result.payload.error.param, "n");
+
+			result = await post({ prompt: "draw a circle", size: "999x999" });
+			assert.equal(result.status, 400);
+			assert.equal(result.payload.error.param, "size");
+
+			assert.equal(upstreamCaptures.length, 0);
+		} finally {
+			proxy.closeAllConnections?.();
+			await closeServer(proxy);
+			await closeServer(upstream.server);
+		}
+	});
+
 	it("native /v1internal/* does not resolve aliases", async () => {
 		setEffortRoutingOverride({
 			"gemini-3.8-flash": {

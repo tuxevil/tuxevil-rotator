@@ -239,6 +239,53 @@ export function usesGeminiToolSchema(model: string): boolean {
   return getModelFamily(model) === "gemini";
 }
 
+/**
+ * Image-generation-only models (Nano Banana, Imagen, Gemini `*-image`) reject
+ * `maxOutputTokens`/`thinkingConfig` upstream ("max_output_tokens is not
+ * supported for this model") and only answer image parts. Compat translators
+ * must omit the token/thinking defaults for them and ask for IMAGE modality.
+ * Mirrors the AGY catalog filter plus the Gemini `*-image` naming.
+ */
+export function isImageGenerationModel(model: string): boolean {
+  const tail =
+    model.trim().toLowerCase().replace(/^models\//i, "").split("/").pop() ?? "";
+  if (!tail) return false;
+  if (
+    /(?:^|[-_/])(?:nano-banana|imagen|imagine|image-gen|image-generation)(?:$|[-_/0-9])/.test(
+      tail,
+    )
+  ) {
+    return true;
+  }
+  return /(?:^|[-_])image(?:$|[-_])/.test(tail);
+}
+
+function imageResponseModalities(input: OpenAIChatCompletionRequest): string[] {
+  const candidates: unknown[] = [
+    input.response_modalities,
+    input.responseModalities,
+    isRecord(input.generationConfig)
+      ? input.generationConfig.responseModalities
+      : undefined,
+    isRecord(input.generation_config)
+      ? input.generation_config.responseModalities
+      : undefined,
+  ];
+  for (const candidate of candidates) {
+    if (!Array.isArray(candidate)) continue;
+    const modalities = [
+      ...new Set(
+        candidate
+          .filter((value): value is string => typeof value === "string")
+          .map((value) => value.trim().toUpperCase())
+          .filter((value) => value === "TEXT" || value === "IMAGE"),
+      ),
+    ];
+    if (modalities.length > 0) return modalities;
+  }
+  return ["IMAGE"];
+}
+
 function dedupeRequired(schema: unknown): unknown {
   if (Array.isArray(schema)) return schema.map(dedupeRequired);
   if (!isRecord(schema)) return schema;
@@ -1164,6 +1211,7 @@ export function openAIToAntigravityBody(
   });
 
   const isClaude = /^claude-/i.test(effortTarget);
+  const imageOnlyModel = isImageGenerationModel(effortTarget);
   const isThinking = isThinkingModel(effortTarget);
   const isGeminiThinking = !isClaude && isThinking;
 
@@ -1463,7 +1511,9 @@ export function openAIToAntigravityBody(
   const modelSpec = getModelSpec(effortTarget);
   const modelFamily = getModelFamily(effortTarget);
   let maxOutputTokens =
-    typeof input.max_tokens === "number" ? input.max_tokens : undefined;
+    !imageOnlyModel && typeof input.max_tokens === "number"
+      ? input.max_tokens
+      : undefined;
   if (maxOutputTokens && maxOutputTokens > modelSpec.maxOutputTokens) {
     compatLogger.debug(
       `Capping ${effortTarget} maxOutputTokens ${maxOutputTokens} → ${modelSpec.maxOutputTokens}`,
@@ -1472,7 +1522,7 @@ export function openAIToAntigravityBody(
   }
 
   let thinkingConfigObj: Record<string, unknown> | undefined;
-  if (isThinking) {
+  if (isThinking && !imageOnlyModel) {
     const tb = modelSpec.thinkingBudget;
     // Only the exact tiered model selects its thinking level from an
     // OpenAI-style reasoning_effort, and only while its spec stays adaptive
@@ -1522,6 +1572,9 @@ export function openAIToAntigravityBody(
   const generationConfig: Record<string, unknown> = {
     ...(typeof input.temperature === "number"
       ? { temperature: input.temperature }
+      : {}),
+    ...(imageOnlyModel
+      ? { responseModalities: imageResponseModalities(input) }
       : {}),
     ...(maxOutputTokens ? { maxOutputTokens } : {}),
     ...(thinkingConfigObj ? { thinkingConfig: thinkingConfigObj } : {}),

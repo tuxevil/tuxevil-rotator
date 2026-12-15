@@ -163,6 +163,34 @@ image is replaced with an `[image]` placeholder.
 The native `generateContent` routes return the image as an `inlineData` part
 and preserve literal Markdown in text parts.
 
+Image-generation-only models (`gemini-nano-banana-3`, `imagen-*`, Gemini
+`*-image`) reject `maxOutputTokens`/`thinkingConfig` upstream, so the compat
+translators detect them (`isImageGenerationModel`), omit both fields, and send
+`generationConfig.responseModalities: ["IMAGE"]` by default. A client may
+override the modalities via `response_modalities` / `responseModalities`
+(`"TEXT"` and/or `"IMAGE"`) on chat requests. Text models are unaffected.
+
+### OpenAI Images endpoint
+
+`POST /v1/images/generations` follows the OpenAI Images API shape:
+
+- Body: `{prompt, model?, n?, size?, response_format?, output_format?}` —
+  `prompt` is required; `model` defaults to `gemini-nano-banana-3` and must be
+  an image-generation model (`auto` is rejected); `n` is 1–10 (one upstream
+  generation per image); only `response_format: "b64_json"` is supported
+  (the rotator does not host files, so `"url"` is a `400`); `output_format`
+  (`png`/`jpeg`/`jpg`/`webp`) is accepted and validated, but the returned
+  bytes are whatever the upstream model emits (JPEG for Nano Banana today).
+- Supported `size` values: `auto`, `256x256`, `512x512`, `1024x1024`,
+  `1536x1024`, `1024x1536`, `1792x1024`, `1024x1792`. Non-square sizes are
+  forwarded as Gemini `imageConfig.aspectRatio` (`3:2`, `2:3`, `16:9`, `9:16`);
+  square and `auto` sizes send no `imageConfig`, so the upstream chooses the
+  pixel size (1024×1024 for Nano Banana 3 in live tests).
+- Response: `{created, data: [{b64_json}], usage}` with token usage summed
+  across the `n` generations (plus `size` echoed when a concrete size was
+  requested). Errors use the OpenAI shape
+  `{error: {message, type, param, code}}`.
+
 The Responses API retains up to 32 MiB of serialized response and conversation
 entries. Older entries are evicted as needed. If one entry exceeds the budget,
 its response is still returned, but its ID cannot be used to continue the

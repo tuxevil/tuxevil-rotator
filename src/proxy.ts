@@ -256,6 +256,7 @@ import {
   handleOpenAIResponsesDelete,
   handleOpenAIResponsesInputItems,
   handleOpenAIResponsesRetrieve,
+  handleOpenAIImagesGenerations,
   serveGeminiModels,
   serveOpenAIModels,
 } from "./compat.js";
@@ -3958,6 +3959,23 @@ export function startProxy(
           JSON.stringify({
             error: {
               message: "Internal OpenAI compat error",
+              type: "server_error",
+            },
+          }),
+        );
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/images/generations") {
+      handleOpenAIImagesGenerations(req, res, rotator).catch((err) => {
+        log(`OpenAI images error: ${err}`, rotator, "error");
+        if (!res.headersSent)
+          res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: "Internal OpenAI images error",
               type: "server_error",
             },
           }),

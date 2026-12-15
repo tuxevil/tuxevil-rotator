@@ -93,6 +93,7 @@ import {
   toolArgumentsToObject,
   geminiResponsePartToCompat,
   isTieredEffortModel,
+  isImageGenerationModel,
 } from "./providers/google-antigravity/translators.js";
 import {
   openAIToOllamaBody,
@@ -377,6 +378,7 @@ export {
   validateOpenAIResponsesRequest,
   validateAnthropicMessagesRequest,
   isCodexModelForRotator,
+  isImageGenerationModel,
 };
 export type {
   ModelSpec,
@@ -3305,6 +3307,286 @@ export async function handleGeminiGenerateContent(
         : {}),
     },
   }, rotatorHeaders);
+}
+
+export const DEFAULT_IMAGE_GENERATION_MODEL = "gemini-nano-banana-3";
+
+// OpenAI `size` values and the Gemini `imageConfig.aspectRatio` they map to.
+// Only non-square ratios are forwarded; the upstream decides the concrete
+// pixel size. `auto` and square sizes send no imageConfig.
+const IMAGE_SIZE_ASPECT_RATIOS: Record<string, string> = {
+  "256x256": "1:1",
+  "512x512": "1:1",
+  "1024x1024": "1:1",
+  "1536x1024": "3:2",
+  "1024x1536": "2:3",
+  "1792x1024": "16:9",
+  "1024x1792": "9:16",
+};
+
+function imageAspectRatioForSize(size: string): string | null {
+  const ratio = IMAGE_SIZE_ASPECT_RATIOS[size];
+  return ratio && ratio !== "1:1" ? ratio : null;
+}
+
+function writeOpenAIImageError(
+  res: ServerResponse,
+  status: number,
+  message: string,
+  options?: {
+    type?: string;
+    param?: string | null;
+    code?: string | null;
+    headers?: Record<string, string>;
+  },
+): void {
+  writeJson(
+    res,
+    status,
+    {
+      error: {
+        message,
+        type: options?.type ?? "invalid_request_error",
+        param: options?.param ?? null,
+        code: options?.code ?? null,
+      },
+    },
+    options?.headers,
+  );
+}
+
+/**
+ * OpenAI-compatible `POST /v1/images/generations`. Builds a native Gemini
+ * `generateContent` request (`responseModalities: ["IMAGE"]`) per image and
+ * returns the upstream `inlineData` parts as `b64_json`. Only b64_json is
+ * supported (the rotator does not host generated files), and the model must
+ * be an image-generation model; it defaults to `gemini-nano-banana-3`.
+ */
+export async function handleOpenAIImagesGenerations(
+  req: IncomingMessage,
+  res: ServerResponse,
+  rotator: AccountRotator,
+): Promise<void> {
+  let parsed: unknown;
+  try {
+    parsed = await readJsonBody(req);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return writeOpenAIImageError(res, 413, "Payload too large");
+    }
+    return writeOpenAIImageError(res, 400, "Invalid JSON body");
+  }
+  if (!isRecord(parsed)) {
+    return writeOpenAIImageError(res, 400, "Body must be an object");
+  }
+
+  const prompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
+  if (!prompt) {
+    return writeOpenAIImageError(
+      res,
+      400,
+      "Missing required parameter: 'prompt' must be a non-empty string.",
+      { param: "prompt" },
+    );
+  }
+
+  const rawModel = parsed.model;
+  if (rawModel !== undefined && (typeof rawModel !== "string" || !rawModel.trim())) {
+    return writeOpenAIImageError(res, 400, "Parameter 'model' must be a string.", {
+      param: "model",
+    });
+  }
+  const model = typeof rawModel === "string" && rawModel.trim()
+    ? rawModel.trim()
+    : DEFAULT_IMAGE_GENERATION_MODEL;
+  if (model.toLowerCase() === "auto") {
+    return writeOpenAIImageError(
+      res,
+      400,
+      "Model 'auto' is not supported for image generation; pass an explicit image model (e.g. 'gemini-nano-banana-3').",
+      { param: "model", code: "model_not_found" },
+    );
+  }
+  if (!isImageGenerationModel(model)) {
+    return writeOpenAIImageError(
+      res,
+      400,
+      `Model '${model}' is not an image generation model. Use an image model such as 'gemini-nano-banana-3', 'gemini-3.1-flash-image' or 'imagen-3'.`,
+      { param: "model", code: "model_not_found" },
+    );
+  }
+
+  const rawN = parsed.n;
+  if (rawN !== undefined && (!Number.isInteger(rawN) || (rawN as number) < 1 || (rawN as number) > 10)) {
+    return writeOpenAIImageError(
+      res,
+      400,
+      "Parameter 'n' must be an integer between 1 and 10.",
+      { param: "n" },
+    );
+  }
+  const n = typeof rawN === "number" ? rawN : 1;
+
+  const responseFormat = parsed.response_format;
+  if (responseFormat !== undefined && responseFormat !== "b64_json") {
+    return writeOpenAIImageError(
+      res,
+      400,
+      responseFormat === "url"
+        ? "Parameter 'response_format: \"url\"' is not supported; the rotator returns image bytes, so use 'b64_json'."
+        : "Parameter 'response_format' must be 'b64_json'.",
+      { param: "response_format" },
+    );
+  }
+
+  const size = typeof parsed.size === "string" ? parsed.size.trim() : undefined;
+  if (parsed.size !== undefined && size !== "auto" && !(size && size in IMAGE_SIZE_ASPECT_RATIOS)) {
+    return writeOpenAIImageError(
+      res,
+      400,
+      `Parameter 'size' must be 'auto' or one of: ${Object.keys(IMAGE_SIZE_ASPECT_RATIOS).join(", ")}.`,
+      { param: "size" },
+    );
+  }
+
+  const outputFormat = parsed.output_format;
+  if (
+    outputFormat !== undefined &&
+    outputFormat !== "png" &&
+    outputFormat !== "jpeg" &&
+    outputFormat !== "jpg" &&
+    outputFormat !== "webp"
+  ) {
+    return writeOpenAIImageError(
+      res,
+      400,
+      "Parameter 'output_format' must be one of: png, jpeg, jpg, webp.",
+      { param: "output_format" },
+    );
+  }
+
+  const auth = await authenticateVirtualKey(req, model);
+  if (!auth.authenticated) {
+    sendAuthErrorResponse(res, auth);
+    return;
+  }
+  const apiKeyHash = auth.key?.tokenHash || (auth.rawKey ? hashKey(auth.rawKey) : null);
+
+  if (isRequestOff(rotator, { model })) return openAIModelOff(res, model);
+
+  const generationConfig: Record<string, unknown> = {
+    responseModalities: ["IMAGE"],
+  };
+  const aspectRatio = size ? imageAspectRatioForSize(size) : null;
+  if (aspectRatio) generationConfig.imageConfig = { aspectRatio };
+
+  // Distinct generations must not collapse into one idempotent result.
+  if (n > 1) req.headers["x-rotator-no-deduplicate"] = "true";
+
+  const started = Date.now();
+  const data: Array<{ b64_json: string }> = [];
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let lastContext: RotationAttemptContext | undefined;
+  let lastRetries: number | undefined;
+  let lastDeduplicated: boolean | undefined;
+  let lastCompressionStats: CompressionStats | null | undefined;
+
+  while (data.length < n) {
+    const body: RequestBody = {
+      model,
+      project: "",
+      request: {
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig,
+      },
+    };
+    const result = await completeViaRotator(req, res, rotator, body, "none", {
+      callType: "image_generation",
+      apiKeyHash,
+      requesterIp: req.socket?.remoteAddress || null,
+      rawRequest: parsed,
+    });
+    if (result.status !== 200) {
+      const compact = compactSessionResponse(result.status, result.errorText);
+      if (compact) return writeJson(res, compact.status, compact.body, compact.headers);
+      const retrySec = extractRetryAfterSeconds(result.errorText);
+      const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
+      const message = retrySec
+        ? `Rate limit exceeded. All accounts cooling down. Please wait ${retrySec} seconds before retrying.`
+        : result.errorText || "Upstream error";
+      return writeOpenAIImageError(res, result.status, message, {
+        type: result.status === 429 ? "rate_limit_error" : "server_error",
+        code: result.status === 429 ? "rate_limit_exceeded" : null,
+        headers,
+      });
+    }
+    if (result.streamed) return;
+    lastContext = result.context;
+    lastRetries = result.context?.retries;
+    lastDeduplicated = result.isDeduplicated;
+    lastCompressionStats = result.compressionStats;
+    inputTokens += result.completion.inputTokens;
+    outputTokens += result.completion.outputTokens;
+
+    const images = (result.completion.geminiParts ?? []).flatMap((part) => {
+      if (!isRecord(part) || !isRecord(part.inlineData)) return [];
+      const { mimeType, data: bytes } = part.inlineData;
+      if (
+        typeof mimeType !== "string" ||
+        !mimeType.startsWith("image/") ||
+        typeof bytes !== "string" ||
+        !bytes
+      ) {
+        return [];
+      }
+      return [bytes];
+    });
+    if (images.length === 0) {
+      return writeOpenAIImageError(
+        res,
+        502,
+        `Upstream model '${model}' returned no image for this prompt.`,
+        { type: "server_error", code: "upstream_no_image" },
+      );
+    }
+    for (const b64 of images.slice(0, n - data.length)) {
+      data.push({ b64_json: b64 });
+    }
+  }
+
+  const totalMs = Date.now() - started;
+  const rotatorHeaders = buildRotatorResponseHeaders({
+    accountLabel: lastContext?.label,
+    model,
+    requestedModel: lastContext?.requestedModel,
+    selectedProvider: lastContext?.providerId,
+    latencyMs: totalMs,
+    ttfbMs: totalMs,
+    inputTokens,
+    outputTokens,
+    healthScore: lastContext?.account?.healthScore,
+    routingPolicy: rotator?.getConfig?.()?.routingPolicy || "timer-first",
+    idempotencyHit: lastDeduplicated,
+    retries: lastRetries,
+    compression: getCompressionHeaderOpts(lastCompressionStats),
+  });
+  writeJson(
+    res,
+    200,
+    {
+      created: Math.floor(Date.now() / 1000),
+      data,
+      ...(size && size !== "auto" ? { size } : {}),
+      usage: {
+        total_tokens: inputTokens + outputTokens,
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        input_tokens_details: { text_tokens: inputTokens, image_tokens: 0 },
+      },
+    },
+    rotatorHeaders,
+  );
 }
 
 /** Dashboard inference: authorization is checked here, never from a client flag. */

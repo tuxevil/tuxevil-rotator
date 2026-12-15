@@ -13,6 +13,7 @@ import {
 	validateAnthropicMessagesRequest,
 	validateOpenAIChatCompletionRequest,
 	validateOpenAIResponsesRequest,
+	isImageGenerationModel,
 } from "../src/compat.js";
 import { logger } from "../src/logger.js";
 import { ANTIGRAVITY_IDENTITY_PROMPT } from "../src/types.js";
@@ -701,5 +702,84 @@ describe("setModelSpecsOverride", () => {
 			messages: [{ role: "user", content: "hello" }],
 		}) as { request: { generationConfig: { maxOutputTokens?: number; thinkingConfig?: { thinkingBudget?: number } } } };
 		assert.equal(body.request.generationConfig.thinkingConfig?.thinkingBudget, 10001);
+	});
+});
+
+describe("image generation models in compat translators", () => {
+	afterEach(() => {
+		setModelSpecsOverride(null);
+	});
+
+	it("classifies image-generation-only models", () => {
+		for (const model of [
+			"gemini-nano-banana-3",
+			"imagen-3",
+			"gemini-3.1-flash-image",
+			"models/gemini-2.5-flash-image-preview",
+			"studio-image-gen-2",
+		]) {
+			assert.equal(isImageGenerationModel(model), true, model);
+		}
+		for (const model of [
+			"gemini-3.8-flash",
+			"gemini-4-hydrogen-high",
+			"claude-sonnet-4-6",
+			"gpt-oss-120b",
+			"",
+		]) {
+			assert.equal(isImageGenerationModel(model), false, model);
+		}
+	});
+
+	it("omits maxOutputTokens/thinking for Nano Banana chat requests and asks for IMAGE", () => {
+		const body = openAIToAntigravityBody({
+			model: "gemini-nano-banana-3",
+			max_tokens: 1024,
+			messages: [{ role: "user", content: "draw a red circle" }],
+		}) as { request: { generationConfig: Record<string, unknown> } };
+		assert.deepEqual(body.request.generationConfig, {
+			responseModalities: ["IMAGE"],
+		});
+	});
+
+	it("omits maxOutputTokens/thinking for *-image Anthropic requests", () => {
+		const body = anthropicToAntigravityBody({
+			model: "gemini-3.1-flash-image",
+			max_tokens: 2048,
+			messages: [{ role: "user", content: "draw a red circle" }],
+		}) as { request: { generationConfig: Record<string, unknown> } };
+		assert.deepEqual(body.request.generationConfig, {
+			responseModalities: ["IMAGE"],
+		});
+	});
+
+	it("preserves client-provided response modalities for image models", () => {
+		const body = openAIToAntigravityBody({
+			model: "gemini-nano-banana-3",
+			response_modalities: ["text", "IMAGE"],
+			messages: [{ role: "user", content: "draw a red circle" }],
+		}) as { request: { generationConfig: Record<string, unknown> } };
+		assert.deepEqual(body.request.generationConfig, {
+			responseModalities: ["TEXT", "IMAGE"],
+		});
+	});
+
+	it("keeps token/thinking defaults for text models", () => {
+		const body = openAIToAntigravityBody({
+			model: "gemini-3.8-flash-high",
+			max_tokens: 1024,
+			messages: [{ role: "user", content: "hello" }],
+		}) as {
+			request: {
+				generationConfig: {
+					maxOutputTokens?: number;
+					thinkingConfig?: unknown;
+					responseModalities?: unknown;
+				};
+			};
+		};
+		assert.equal(typeof body.request.generationConfig.maxOutputTokens, "number");
+		assert.ok(body.request.generationConfig.thinkingConfig);
+		assert.equal(body.request.generationConfig.responseModalities, undefined);
 	});
 });

@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **OpenAI-compatible `POST /v1/images/generations`**: Accepts `{prompt, model?, n?, size?, response_format?, output_format?}` (model defaults to `gemini-nano-banana-3`, `n` 1–10, only `b64_json` supported) and returns `{created, data: [{b64_json}], usage}` by issuing one native Gemini `generateContent` request per image (`responseModalities: ["IMAGE"]`) through the rotator and surfacing the upstream `inlineData` parts. Non-square `size` values map to a Gemini `imageConfig.aspectRatio`; non-image models and `model: "auto"` are rejected with `400`.
+
 ### Fixed
+
+- **Image-generation models work through the compat routes**: Gemini image-only models (`gemini-nano-banana-3`, `imagen-*`, `*-image`) rejected upstream with `400 max_output_tokens is not supported for this model` because the OpenAI Chat / Responses / Anthropic translators injected `maxOutputTokens` and `thinkingConfig` defaults. `openAIToAntigravityBody` now detects image models (`isImageGenerationModel`), omits both fields, and sends `generationConfig.responseModalities: ["IMAGE"]` (honoring a client-provided `response_modalities`/`responseModalities` when present). Text models are unchanged. Verified live against production: native `generateContent` returned a `1024x1024` JPEG `inlineData` part for `gemini-nano-banana-3`.
 
 - **Switch-cooldown deferrals retry through the queue instead of failing prematurely**: When `accountSwitchCooldownMs` defers a rotation after `429 RESOURCE_EXHAUSTED`, `401`, `403`, `503`, `5xx`, or transport errors, the failure handlers now check `hasPendingSwitchCooldown` (with `autoScope` propagated to `getRetryAfterMs` and deferred-error processing) and retry via `getActiveAccount`, so the request queues for the switch cooldown and completes on the replacement account instead of returning an immediate `429`/`503`. `rotateModel` also clears stale `providerSwitchCooldownUntil` entries when no eligible candidate remains.
 - **Interleaved tool results stay atomic when folding AGY histories**: `groupTurnUnits` now maps each `ROLE_TOOL` message to its nearest preceding `ROLE_MODEL` declaration and closes units transitively, so tool calls and results separated by `USER` turns fold together instead of orphaning results at the 256-message boundary (`400 INVALID_ARGUMENT: tool_call_id does not match an earlier tool call`). Remaining orphaned `ROLE_TOOL` messages are downgraded to `ROLE_USER` summary entries with a warning log.
