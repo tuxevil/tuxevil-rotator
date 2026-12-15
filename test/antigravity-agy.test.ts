@@ -2515,6 +2515,109 @@ describe("antigravity-agy provider", () => {
       assert.match(joined, /Summarize the parallel results/, "the latest user turn stays in the folded payload");
     });
 
+    it("keeps interleaved USER turns between parallel tool calls and results atomic during 256-message folding", () => {
+      // Reproduces a 400+ message history where a parallel tool call batch is
+      // separated by a USER turn (e.g. tool image/steering) right on the 256 fold boundary.
+      const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
+      for (let i = 0; i < 120; i++) {
+        const idA = `call_interleaved_${i}_0`;
+        const idB = `call_interleaved_${i}_1`;
+        contents.push({
+          role: "user",
+          parts: [{ text: `Turn ${i}` }],
+        });
+        contents.push({
+          role: "model",
+          parts: [
+            { functionCall: { id: idA, name: "tool_a", args: { i } } },
+            { functionCall: { id: idB, name: "tool_b", args: { i } } },
+          ],
+        });
+        // First tool response paired with user text produces [TOOL(idA), USER(text)],
+        // followed by [TOOL(idB)] in the next turn.
+        contents.push({
+          role: "user",
+          parts: [
+            { functionResponse: { id: idA, name: "tool_a", response: { output: `a-${i}` } } },
+            { text: `Note after tool_a ${i}` },
+          ],
+        });
+        contents.push({
+          role: "user",
+          parts: [
+            { functionResponse: { id: idB, name: "tool_b", response: { output: `b-${i}` } } },
+          ],
+        });
+      }
+      contents.push({ role: "user", parts: [{ text: "Final question" }] });
+
+      const { request } = buildGetModelResponseRequest(
+        {
+          project: "",
+          model: "gemini-4-neon-xhigh",
+          request: { contents },
+        } as never,
+        "MODEL_GOOGLE_GEMINI_4_NEON_XHIGH",
+      );
+      const wireMessages = request.messages ?? [];
+      assert.ok(wireMessages.length <= AGY_MAX_MESSAGES);
+      const seenCallIds = new Set<string>();
+      for (let idx = 0; idx < wireMessages.length; idx++) {
+        const msg = wireMessages[idx];
+        if (msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_MODEL" && msg.toolCalls) {
+          for (const tc of msg.toolCalls) {
+            if (tc.id) seenCallIds.add(tc.id);
+          }
+        }
+        if (msg.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL") {
+          assert.ok(
+            msg.toolCallId && seenCallIds.has(msg.toolCallId),
+            `messages[${idx}] tool_call_id "${msg.toolCallId}" has no matching earlier tool call`,
+          );
+        }
+      }
+    });
+
+    it("downgrades orphaned ROLE_TOOL messages without an earlier toolCall declaration to ROLE_USER", () => {
+      const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+        { role: "user", parts: [{ text: "Start" }] },
+        {
+          role: "user",
+          parts: [
+            { functionResponse: { id: "call_orphan_1", name: "read_file", response: { output: "stale output" } } },
+          ],
+        },
+        {
+          role: "model",
+          parts: [
+            { functionCall: { id: "call_valid_1", name: "read_file", args: { path: "a.ts" } } },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            { functionResponse: { id: "call_valid_1", name: "read_file", response: { output: "valid output" } } },
+          ],
+        },
+      ];
+
+      const { request } = buildGetModelResponseRequest(
+        {
+          project: "",
+          model: "gemini-4-neon-xhigh",
+          request: { contents },
+        } as never,
+        "MODEL_GOOGLE_GEMINI_4_NEON_XHIGH",
+      );
+      const wireMessages = request.messages ?? [];
+      const toolMessages = wireMessages.filter((m) => m.role === "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL");
+      assert.deepEqual(
+        toolMessages.map((m) => m.toolCallId),
+        ["call_valid_1"],
+      );
+      assert.match(wireMessages[0]?.text ?? "", /Tool\(call_orphan_1\): stale output/);
+    });
+
     it("createDeferredGeminiSseResponseFromUnary emits an immediate SSE keepalive frame", async () => {
       let resolveRpc!: (res: { response: string }) => void;
       const rpc = new Promise<{ response: string }>((resolve) => {
