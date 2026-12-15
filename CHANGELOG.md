@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Switch-cooldown deferrals retry through the queue instead of failing prematurely**: When `accountSwitchCooldownMs` defers a rotation after `429 RESOURCE_EXHAUSTED`, `401`, `403`, `503`, `5xx`, or transport errors, the failure handlers now check `hasPendingSwitchCooldown` (with `autoScope` propagated to `getRetryAfterMs` and deferred-error processing) and retry via `getActiveAccount`, so the request queues for the switch cooldown and completes on the replacement account instead of returning an immediate `429`/`503`. `rotateModel` also clears stale `providerSwitchCooldownUntil` entries when no eligible candidate remains.
+- **Interleaved tool results stay atomic when folding AGY histories**: `groupTurnUnits` now maps each `ROLE_TOOL` message to its nearest preceding `ROLE_MODEL` declaration and closes units transitively, so tool calls and results separated by `USER` turns fold together instead of orphaning results at the 256-message boundary (`400 INVALID_ARGUMENT: tool_call_id does not match an earlier tool call`). Remaining orphaned `ROLE_TOOL` messages are downgraded to `ROLE_USER` summary entries with a warning log.
+
 ## [4.9.0] - 2026-12-13
 
 ### Added
