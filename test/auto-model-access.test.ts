@@ -56,6 +56,35 @@ it("uses account/model 402 evidence as a temporary exclusion and re-enables afte
   assert.equal(evaluateAutoModelAccess(account, "openai-codex", "gpt-6-luna", store, now + 3_600_011).eligible, true);
 });
 
+it("keeps documented Codex Free models eligible on/after the 2026-12-20 review boundary (prod incident)", () => {
+  // Production shape: tier=free, multi-provider account (Google + Codex +
+  // Zen), no declared Codex plan evidence. The plan stays "unknown", so
+  // eligibility comes from the documented-Free shortcut. The previous
+  // reviewAfter=2026-12-20 flipped evaluateModelAccess to "unknown" at
+  // 2026-12-20T00:00:00Z and every such account became ineligible, so
+  // gpt-6-luna returned "all accounts exhausted" despite live quota.
+  const account = {
+    email: "linked-free@test",
+    tier: "free" as const,
+    provider: "google-antigravity",
+    credentials: [
+      { provider: "google-antigravity", refreshToken: "google" },
+      { provider: "openai-codex", refreshToken: "codex", providerAccountId: "codex-id" },
+      { provider: "opencode-zen", apiKey: "zen" },
+    ],
+  };
+  const store = new AccessEvidenceStore();
+  for (const at of [
+    Date.parse("2026-12-19T23:59:00Z"),
+    Date.parse("2026-12-20T00:01:00Z"),
+    Date.parse("2026-12-20T12:00:00Z"),
+  ]) {
+    const decision = evaluateAutoModelAccess(account, "openai-codex", "gpt-6-luna", store, at);
+    assert.equal(decision.plan, "unknown");
+    assert.equal(decision.eligible, true, new Date(at).toISOString());
+  }
+});
+
 it("limits Codex Free to the documented model IDs and fails closed on unknown plans", () => {
   const store = new AccessEvidenceStore();
   const account = { email: "free-codex@test", credentials: [{ provider: "openai-codex", refreshToken: "free", providerAccountId: "free" }] };

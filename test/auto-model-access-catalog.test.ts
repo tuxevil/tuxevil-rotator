@@ -70,17 +70,20 @@ it("blocks a model the fresh catalog does not list at all", () => {
 
 it("falls back to the plan rules without a usable snapshot", () => {
   const store = new AccessEvidenceStore();
+  // Pin to before the default rules' reviewAfter (2026-12-20): this test
+  // covers catalog fallback logic, not the policy-expiry boundary.
+  const beforeReview = Date.parse("2026-12-19T12:00:00Z");
   const noSnapshot = proAccount("no-snapshot");
-  const carbon = evaluateAutoModelAccess(noSnapshot, provider, "gemini-4-carbon-medium", store);
+  const carbon = evaluateAutoModelAccess(noSnapshot, provider, "gemini-4-carbon-medium", store, beforeReview);
   assert.equal(carbon.eligible, true);
   assert.equal(carbon.catalog, undefined);
-  assert.equal(evaluateAutoModelAccess(noSnapshot, provider, "gemini-4-argon-medium", store).eligible, true);
+  assert.equal(evaluateAutoModelAccess(noSnapshot, provider, "gemini-4-argon-medium", store, beforeReview).eligible, true);
 
   // A snapshot for a replaced credential is not this credential's catalog:
   // its `-disabled` entry no longer applies and the plan rules decide.
   const rotated = proAccount("rotated", ["gemini-4-carbon-disabled"]);
   rotated.credentials![0].refreshToken = "replacement";
-  const rotatedDecision = evaluateAutoModelAccess(rotated, provider, "gemini-4-carbon-medium", store);
+  const rotatedDecision = evaluateAutoModelAccess(rotated, provider, "gemini-4-carbon-medium", store, beforeReview);
   assert.equal(rotatedDecision.catalog, undefined);
   assert.equal(rotatedDecision.eligible, true);
 

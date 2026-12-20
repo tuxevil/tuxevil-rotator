@@ -38,7 +38,9 @@ it("persists scoped evidence through the file repository without secrets", async
       const response = await fetch(url + "/plan", { method: "PUT", headers, body: JSON.stringify({ accountId: getAccountIdentity(account), provider: "ollama", plan: "free" }) });
       assert.equal(response.status, 200);
       assert.doesNotMatch(await response.text(), /private-key/);
-      const params = new URLSearchParams({ accountId: getAccountIdentity(account), provider: "ollama", model: "beam" });
+      // Pin `at` before the ollama-free rules' reviewAfter (2026-12-20):
+      // this test covers evidence persistence, not the policy-expiry boundary.
+      const params = new URLSearchParams({ accountId: getAccountIdentity(account), provider: "ollama", model: "beam", at: "2026-12-19T12:00:00Z" });
       const query = await fetch(url + "?" + params, { headers });
       const body = await query.json() as { planSource: string; decision: { state: string; declaredPlan: string } };
       assert.equal(body.planSource, "provider-declaration");

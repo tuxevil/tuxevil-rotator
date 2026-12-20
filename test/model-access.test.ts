@@ -23,6 +23,10 @@ it("handles the announced removal and does not invent historical evidence", () =
 });
 it("uses confirmed operator claims informationally and keeps client declarations conditional", () => {
   assert.equal(evaluateModelAccess({ provider: "openai-codex", model: "gpt-6-luna", plan: "free", at }).state, "allowed");
+  // Re-verified 2026-12-20 against the Help Center article (Free/Go use
+  // GPT-6 Luna, incl. desktop Codex): the old reviewAfter flipped the
+  // decision to "unknown" at 2026-12-20T00:00:00Z and blocked prod.
+  assert.equal(evaluateModelAccess({ provider: "openai-codex", model: "gpt-6-luna", plan: "free", at: "2026-12-20T00:00:00Z" }).state, "allowed");
   for (const client of ["unknown", "other", "opencode"]) {
     const result = evaluateModelAccess({ provider: "opencode-zen", model: "mimo-v2.5-free", client, at });
     assert.equal(result.state, "conditional"); assert.equal(result.clientVerified, false);
