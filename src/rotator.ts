@@ -2842,6 +2842,9 @@ export class AccountRotator {
     if (account.flagged)
       return { reason: "flagged", detail: "account quarantined or flagged" };
     if (autoScope) {
+      if (autoScope.throttledAccountIds?.has(getAccountIdentity(account))) {
+        return { reason: "provider-ineligible", detail: "already throttled on this request" };
+      }
       const access = this.evaluateModelAccess(
         account.config,
         autoScope.providerId,
@@ -3093,6 +3096,7 @@ export class AccountRotator {
   private buildRoutingDiagnostics(
     modelKey: string,
     now: number,
+    autoScope?: AutoAccountScope,
   ): RoutingModelDiagnostics {
     const policy = this.config.routingPolicy || "timer-first";
     const weeklyPriority =
@@ -3133,6 +3137,8 @@ export class AccountRotator {
         modelKey,
         now,
         policy,
+        false,
+        autoScope,
       );
       const snapshot = this.getTokenBucketSnapshot(account, now);
       const priority = rejection
@@ -4314,7 +4320,7 @@ export class AccountRotator {
         `[${modelKey}] All accounts exhausted. Waiting ${Math.ceil(shortestCooldown / 1000)}s for cooldown`,
       );
     } else {
-      const diagnostics = this.buildRoutingDiagnostics(modelKey, effectiveNow);
+      const diagnostics = this.buildRoutingDiagnostics(modelKey, effectiveNow, autoScope);
       this.routingDiagnostics[modelKey] = diagnostics;
       const lastLoggedAt = this.routingWarningLastLoggedAt.get(modelKey);
       if (
@@ -4323,7 +4329,9 @@ export class AccountRotator {
       ) {
         this.routingWarningLastLoggedAt.set(modelKey, effectiveNow);
         this.log(
-          `[${modelKey}] All accounts disabled or unavailable: ${diagnostics.reason}`,
+          diagnostics.selectedEmail
+            ? `[${modelKey}] No replacement selected for this request; pool has ${diagnostics.availableCandidates} available candidate(s)`
+            : `[${modelKey}] All accounts disabled or unavailable: ${diagnostics.reason}`,
           "warn",
         );
       }
@@ -6205,6 +6213,7 @@ export class AccountRotator {
     autoScope?: AutoAccountScope,
   ): boolean {
     if (!this.isAvailable(account, now)) return false;
+    if (autoScope?.throttledAccountIds?.has(getAccountIdentity(account))) return false;
     const providerId = getProviderIdForPoolKey(modelKey);
     if (
       autoScope &&

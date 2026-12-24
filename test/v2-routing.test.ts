@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Config } from "../src/types.js";
+import type { AccountRuntime, Config } from "../src/types.js";
 import { setAntigravityAccountCatalogsForTest, setAntigravityModelsForTest } from "./fixtures/antigravity-catalog.js";
 
 const savedEnv = {
@@ -2010,6 +2010,70 @@ describe("v2 routing and status", () => {
     clearTimeout(rotator.stateSaveTimer);
     rotator.stateSaveTimer = null;
   });
+
+  for (const [switchMs, backupStatus] of [[0, 200], [60_000, 200], [60_000, 429]] as const) {
+    it(`retries a transient AGY 429 once per account (switch ${switchMs}ms, backup ${backupStatus})`, async (t) => {
+      const { agyModelCatalog } = await import("../src/providers/antigravity-agy/catalog.js");
+      const providerId = "antigravity-agy";
+      const model = "gemini-helium-medium";
+      const pool = "agy:gemini";
+      const config = makeConfig();
+      config.routingPolicy = "sticky-quota";
+      config.accountSwitchCooldownMs = switchMs;
+      config.accounts = ["first", "backup"].map((name) => ({
+        email: `${name}-${switchMs}@agy.test`, provider: providerId,
+        credentials: [{ provider: providerId, providerAccountId: name, refreshToken: name }],
+      }));
+      const rotator = new AccountRotator(config) as any;
+      rotator.stopQuotaPolling();
+      rotator.modelState.clear();
+      rotator.saveState = async () => {};
+      const entry = { id: model, modelEnum: model, displayName: model, contextWindow: 1_000_000, quotaPool: pool };
+      agyModelCatalog.updateModels([entry]);
+      rotator.setAgyModels([model]);
+      const [first, backup] = rotator.accounts;
+      for (const account of rotator.accounts) {
+        agyModelCatalog.setAccountModels(getAccountIdentity(account), [entry]);
+        account.quota = [{ modelKey: pool, displayName: pool, providerId, percentRemaining: account === first ? 58 : 100, resetTime: null, timerType: "5h" }];
+      }
+      const adapter = getProviderAdapter(providerId);
+      const attempts: string[] = [];
+      t.mock.method(adapter, "ensureValidToken", async () => {});
+      t.mock.method(adapter, "forwardRequest", async (account: AccountRuntime) => {
+        attempts.push(account.config.email);
+        const response = account === first || backupStatus === 429
+          ? Response.json({ error: { code: 429, status: "RESOURCE_EXHAUSTED" } }, { status: 429 })
+          : new Response("ok");
+        return { response, endpoint: "mock" };
+      });
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+      try {
+        const pending = withRotation(rotator, model, {}, { project: "", model, providerId, request: {} }, (res) => res.text());
+        if (switchMs) {
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.equal(rotator.requestWaiters.length, 1);
+          t.mock.timers.tick(switchMs - 1);
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.deepEqual(attempts, [first.config.email]);
+          t.mock.timers.tick(1);
+        }
+        const outcome = await pending;
+        assert.deepEqual(attempts, [first.config.email, backup.config.email]);
+        assert.equal(outcome.ok ? outcome.result : outcome.status, backupStatus === 200 ? "ok" : 429);
+        assert.equal(first.quota[0].percentRemaining, 58);
+        assert.equal(first.inFlightRequests + backup.inFlightRequests, 0);
+        assert.equal(rotator.modelState.get(pool).stickyAccountIndex, 0);
+        t.mock.timers.tick(60_001);
+        const recovered = await rotator.getActiveAccount(model, undefined, providerId);
+        assert.equal(recovered, first);
+        rotator.finishRequest(recovered, pool, providerId);
+      } finally {
+        clearTimeout(rotator.stateSaveTimer);
+        rotator.clearRequestWaiterWake();
+        agyModelCatalog.clearForTest();
+      }
+    });
+  }
 
   it("enforces accountSwitchCooldownMs before switching to a different account on the same provider", async () => {
     const config = makeConfig();

@@ -26,7 +26,7 @@ import {
   resolveDisplayModelKey,
 } from "./types.js";
 import type { AccountRuntime } from "./types.js";
-import { getCredentialGeneration } from "./account-identity.js";
+import { getAccountIdentity, getCredentialGeneration } from "./account-identity.js";
 import type { AccountRotator } from "./rotator.js";
 import { COMPACT_SESSION_REQUIRED, conversationGuardMode } from "./conversation-guard.js";
 import { DEFAULT_PROVIDER, getProviderAdapter, getProviderForAccount, findProviderForModel, isKnownProvider } from "./providers/registry.js";
@@ -936,6 +936,10 @@ async function handleUpstreamAccountAction(
       options.canRetry &&
       provider.shouldRetryOnQuotaExhaustion(account, model, action.errorText)
     ) {
+      // The switch wait can outlast the 429. Keep the failed account out of this retry.
+      if (action.transientRateLimit && provider.id === ANTIGRAVITY_AGY_PROVIDER_ID && options.autoScope) {
+        (options.autoScope.throttledAccountIds ??= new Set()).add(getAccountIdentity(account));
+      }
       const replacement = await hasReplacementOrPendingSwitch(options);
       if (replacement.ready) {
         writeLog(

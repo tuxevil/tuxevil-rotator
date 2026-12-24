@@ -19,6 +19,8 @@ export interface AutoModelAccessDecision {
 export interface AutoAccountScope {
   providerId: string;
   modelId: string;
+  /** Accounts throttled during this request, including time spent in the switch queue. */
+  throttledAccountIds?: Set<string>;
 }
 
 export function requiresAntigravityAccessPolicy(model: string): boolean {
