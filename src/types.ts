@@ -1591,10 +1591,10 @@ export const TAGS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const ANTIGRAVITY_VERSION =
   rotatorEnv("ANTIGRAVITY_VERSION") ||
   process.env.PI_AI_ANTIGRAVITY_VERSION ||
-  "2.39.0";
+  "2.43.1";
 export const ANTIGRAVITY_BUILD_CL =
-  rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1036773067";
-export const AGY_CLI_VERSION = rotatorEnv("AGY_CLI_VERSION") || "1.5.25";
+  rotatorEnv("ANTIGRAVITY_BUILD_CL") || "1051926885";
+export const AGY_CLI_VERSION = rotatorEnv("AGY_CLI_VERSION") || "1.6.4";
 export const ANTIGRAVITY_OS_TYPE =
   process.platform === "win32" ? "windows" : process.platform;
 export const ANTIGRAVITY_ARCH =

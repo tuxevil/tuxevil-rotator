@@ -61,7 +61,7 @@ it("builds the modern quota User-Agent from the configured Antigravity version",
 	const expectedArch = process.arch === "x64" ? "amd64" : process.arch;
 	assert.equal(
 		DEFAULT_ANTIGRAVITY_USER_AGENT,
-		`antigravity/cli/${process.env.TUXEVIL_ROTATOR_AGY_CLI_VERSION || "1.5.25"} (aidev_client; os_type=${expectedOsType}; arch=${expectedArch}; cl=${ANTIGRAVITY_BUILD_CL}; auth_method=consumer)`,
+		`antigravity/cli/${process.env.TUXEVIL_ROTATOR_AGY_CLI_VERSION || "1.6.4"} (aidev_client; os_type=${expectedOsType}; arch=${expectedArch}; cl=${ANTIGRAVITY_BUILD_CL}; auth_method=consumer)`,
 	);
 });
 

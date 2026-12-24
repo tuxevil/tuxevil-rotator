@@ -27,7 +27,7 @@ tuxevil-rotator start --config-dir /path/to/config
 | `TUXEVIL_ROTATOR_LOG_RETENTION_DAYS` | Spend log retention in days (default: `30`) |
 | `TYPESAFE_API_KEY` | Optional fallback TypeSafe API key for Jev routing when no configured key is stored in `typesafeRouting` |
 | `TUXEVIL_ROTATOR_QUOTA_USER_AGENT` | Override the User-Agent for quota API fetches |
-| `TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION` | Override the Antigravity version in the User-Agent and client metadata (default: `2.39.0`) |
+| `TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION` | Override the Antigravity version in the User-Agent and client metadata (default: `2.43.1`) |
 | `TUXEVIL_ROTATOR_ACCOUNT_SWITCH_COOLDOWN_MS` | Minimum wait in milliseconds before switching to a different account within the same provider/pool (`ACCOUNT_SWITCH_COOLDOWN_MS` is also accepted; overridden by `config.accountSwitchCooldownMs`, default: `0`) |
 | `TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS` | Inference timeout in milliseconds for `antigravity-agy` `GetModelResponse` / `StreamModelResponse` RPCs (`>= 1000`, default: `240000`) |
 | `USE_AICODE` | Google AICode endpoint (`aicode.googleapis.com`). Default `auto`: off, and it turns on per account only when Google enables the `enable-inference-traffic-migration` experiment, the same flag Antigravity.app follows. `false`/`off` never uses AICode; `true`/`on` forces it for eligible personal accounts with the `aicode` scope. `TUXEVIL_ROTATOR_USE_AICODE` is accepted as an alias. |

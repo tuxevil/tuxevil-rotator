@@ -2,9 +2,11 @@
 // Replicates Antigravity.app's exact invocation (dist/languageServer.js + dist/lsDefaults.js):
 // - Spawns `language_server` with --standalone, --override_ide_name antigravity,
 //   --subclient_type hub, --override_user_agent_name antigravity, --https_server_port 0,
-//   --app_data_dir, --api_server_url, --cloud_code_endpoint, --gemini_dir
+//   --http_server_port 0, --app_data_dir, --api_server_url, --cloud_code_endpoint, --gemini_dir
 // - Passes ANTIGRAVITY_SERVER_CSRF_TOKEN via child env (never argv) and closes stdin immediately
-// - Parses stdout/stderr for /listening on \w+ port at (\d+) for HTTP(S)?\b/i
+// - Parses stdout/stderr for /listening on \w+ port at (\d+) for HTTP(S)?\b/i and uses
+//   http://127.0.0.1:<port> on Antigravity 2.43.1+ (where --https_server_port 0 disables HTTPS)
+//   while retaining https://127.0.0.1:<port> fallback for pre-2.43.1 binaries
 // - Supports both isolated per-account `--gemini_dir` file storage (default, concurrent)
 //   and serialized OS keychain switching (`ANTIGRAVITY_AGY_AUTH_MODE=keychain`)
 
@@ -33,6 +35,7 @@ const lsLogger = logger.child("provider/antigravity-agy/ls");
 
 export const LS_API_SERVER_URL = "https://generativelanguage.googleapis.com";
 export const LS_CLOUD_CODE_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
+export const HTTP_PORT_PATTERN = /listening on \w+ port at (\d+) for HTTP\b(?!S)/i;
 export const PORT_PATTERN = /listening on \w+ port at (\d+) for HTTP(S)?\b/i;
 
 const LS_STARTUP_TIMEOUT_MS = 60_000;
@@ -100,12 +103,13 @@ export function detectAntigravityAppVersion(lsBinaryPath?: string): string {
       }
     }
   }
-  return rotatorEnv("ANTIGRAVITY_VERSION") || "2.39.0";
+  return rotatorEnv("ANTIGRAVITY_VERSION") || "2.43.1";
 }
 
 export function buildBaseLsArgs(opts: {
   ideVersion: string;
   httpsServerPort: number;
+  httpServerPort?: number;
   appDataDir: string;
   geminiDir?: string;
 }): string[] {
@@ -121,6 +125,9 @@ export function buildBaseLsArgs(opts: {
     "antigravity",
     "--https_server_port",
     String(opts.httpsServerPort),
+    ...(opts.httpServerPort !== undefined
+      ? ["--http_server_port", String(opts.httpServerPort)]
+      : []),
     "--app_data_dir",
     opts.appDataDir,
     "--api_server_url",
@@ -198,6 +205,7 @@ export async function spawnLanguageServerProcess(opts: {
   const args = buildBaseLsArgs({
     ideVersion,
     httpsServerPort: 0,
+    httpServerPort: 0,
     appDataDir: opts.appDataDir ?? "antigravity",
     geminiDir: opts.geminiDir,
   });
@@ -241,60 +249,68 @@ export async function spawnLanguageServerProcess(opts: {
   });
 
   const startupTimeoutMs = opts.startupTimeoutMs ?? LS_STARTUP_TIMEOUT_MS;
-  const port = await new Promise<number>((resolve, reject) => {
-    let settled = false;
-    const rl = createInterface({ input: combined, crlfDelay: Infinity });
+  const { port, protocol } = await new Promise<{ port: number; protocol: "http" | "https" }>(
+    (resolve, reject) => {
+      let settled = false;
+      const rl = createInterface({ input: combined, crlfDelay: Infinity });
 
-    const finish = (err: Error | null, boundPort?: number): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      rl.close();
-      combined.destroy();
-      child.stdout?.resume();
-      child.stderr?.resume();
-      if (err) {
-        if (!exited) {
-          try {
-            child.kill("SIGTERM");
-          } catch {
-            // ignore
+      const finish = (
+        err: Error | null,
+        bound?: { port: number; protocol: "http" | "https" },
+      ): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        rl.close();
+        combined.destroy();
+        child.stdout?.resume();
+        child.stderr?.resume();
+        if (err) {
+          if (!exited) {
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              // ignore
+            }
+          }
+          reject(err);
+        } else {
+          resolve(bound!);
+        }
+      };
+
+      const timer = setTimeout(() => {
+        finish(
+          new Error(
+            `Timed out waiting for Antigravity language_server port after ${startupTimeoutMs}ms`,
+          ),
+        );
+      }, startupTimeoutMs);
+      timer.unref?.();
+
+      child.once("error", (err) => finish(err));
+      child.once("exit", () => {
+        finish(
+          new Error(
+            `Antigravity language_server exited before listening (code=${String(exitCode)}, signal=${String(exitSignal)}): ${stderrTail.join("").slice(-400)}`,
+          ),
+        );
+      });
+
+      rl.on("line", (line) => {
+        const m = PORT_PATTERN.exec(line);
+        if (m) {
+          const parsedPort = Number.parseInt(m[1], 10);
+          if (Number.isFinite(parsedPort) && parsedPort > 0) {
+            finish(null, {
+              port: parsedPort,
+              protocol: m[2] ? "https" : "http",
+            });
           }
         }
-        reject(err);
-      } else {
-        resolve(boundPort!);
-      }
-    };
-
-    const timer = setTimeout(() => {
-      finish(
-        new Error(
-          `Timed out waiting for Antigravity language_server port after ${startupTimeoutMs}ms`,
-        ),
-      );
-    }, startupTimeoutMs);
-    timer.unref?.();
-
-    child.once("error", (err) => finish(err));
-    child.once("exit", () => {
-      finish(
-        new Error(
-          `Antigravity language_server exited before listening (code=${String(exitCode)}, signal=${String(exitSignal)}): ${stderrTail.join("").slice(-400)}`,
-        ),
-      );
-    });
-
-    rl.on("line", (line) => {
-      const m = PORT_PATTERN.exec(line);
-      if (m) {
-        const parsedPort = Number.parseInt(m[1], 10);
-        if (Number.isFinite(parsedPort) && parsedPort > 0) {
-          finish(null, parsedPort);
-        }
-      }
-    });
-  });
+      });
+    },
+  );
 
   let killPromise: Promise<void> | null = null;
   const kill = async (): Promise<void> => {
@@ -332,7 +348,7 @@ export async function spawnLanguageServerProcess(opts: {
   return {
     accountId: opts.accountId,
     port,
-    baseUrl: `https://127.0.0.1:${port}`,
+    baseUrl: `${protocol}://127.0.0.1:${port}`,
     csrfToken,
     pid: child.pid,
     geminiDir: opts.geminiDir ?? null,

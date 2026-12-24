@@ -2,7 +2,7 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import * as http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,11 +39,13 @@ import {
 } from "../src/providers/antigravity-agy/acp-login.js";
 import {
   AgyLanguageServerManager,
+  HTTP_PORT_PATTERN,
   LS_API_SERVER_URL,
   LS_CLOUD_CODE_ENDPOINT,
   PORT_PATTERN,
   buildBaseLsArgs,
   getAgyLanguageServerManager,
+  spawnLanguageServerProcess,
   type ManagedLsHandle,
 } from "../src/providers/antigravity-agy/ls-manager.js";
 import {
@@ -440,10 +442,11 @@ describe("antigravity-agy provider", () => {
       assert.equal(JSON.parse(json).text, "abc\ufffd...");
     });
 
-    it("builds Antigravity.app-identical baseLsArgs and parses PORT_PATTERN", () => {
+    it("builds Antigravity.app-identical baseLsArgs and parses HTTP/HTTPS PORT_PATTERN", () => {
       const args = buildBaseLsArgs({
-        ideVersion: "2.39.0",
+        ideVersion: "2.43.1",
         httpsServerPort: 0,
+        httpServerPort: 0,
         appDataDir: "antigravity",
         geminiDir: "/tmp/agy-1",
       });
@@ -454,10 +457,12 @@ describe("antigravity-agy provider", () => {
         "--subclient_type",
         "hub",
         "--override_ide_version",
-        "2.39.0",
+        "2.43.1",
         "--override_user_agent_name",
         "antigravity",
         "--https_server_port",
+        "0",
+        "--http_server_port",
         "0",
         "--app_data_dir",
         "antigravity",
@@ -469,8 +474,95 @@ describe("antigravity-agy provider", () => {
         "/tmp/agy-1",
       ]);
 
-      const match = PORT_PATTERN.exec("listening on loopback port at 54321 for HTTPS");
-      assert.equal(match?.[1], "54321");
+      const argsWithoutHttp = buildBaseLsArgs({
+        ideVersion: "2.39.0",
+        httpsServerPort: 0,
+        appDataDir: "antigravity",
+      });
+      assert.ok(!argsWithoutHttp.includes("--http_server_port"));
+
+      const httpLine = "listening on random port at 54321 for HTTP";
+      const httpsLine = "listening on loopback port at 54321 for HTTPS";
+      assert.equal(HTTP_PORT_PATTERN.exec(httpLine)?.[1], "54321");
+      assert.equal(HTTP_PORT_PATTERN.exec(httpsLine), null);
+
+      const httpMatch = PORT_PATTERN.exec(httpLine);
+      assert.equal(httpMatch?.[1], "54321");
+      assert.equal(httpMatch?.[2], undefined);
+
+      const httpsMatch = PORT_PATTERN.exec(httpsLine);
+      assert.equal(httpsMatch?.[1], "54321");
+      assert.equal(httpsMatch?.[2], "S");
+    });
+
+    it("selects http:// for 2.43.1+ HTTP listeners and https:// for legacy 2.39.0 HTTPS listeners", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "agy-ls-spawn-test-"));
+      try {
+        const scriptPath = join(dir, "mock-ls");
+        const argsLogPath = join(dir, "args.json");
+        await writeFile(
+          scriptPath,
+          [
+            `#!${process.execPath}`,
+            `const fs = require("node:fs");`,
+            `fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(process.argv.slice(2)));`,
+            `const mode = process.env.MOCK_LS_MODE || "http";`,
+            `if (mode === "https") {`,
+            `  console.log("Language server listening on random port at 45124 for HTTPS (gRPC)");`,
+            `} else {`,
+            `  console.log("Language server listening on random port at 45123 for HTTP");`,
+            `}`,
+            `const keepAlive = setInterval(() => {}, 1000);`,
+            `process.on("SIGTERM", () => { clearInterval(keepAlive); process.exit(0); });`,
+          ].join("\n"),
+          "utf8",
+        );
+        await chmod(scriptPath, 0o755);
+
+        const prevMode = process.env.MOCK_LS_MODE;
+        try {
+          process.env.MOCK_LS_MODE = "http";
+          const httpHandle = await spawnLanguageServerProcess({
+            binaryPath: scriptPath,
+            accountId: "acc-http",
+            forceFileStorage: true,
+            ideVersion: "2.43.1",
+            startupTimeoutMs: 5_000,
+          });
+          try {
+            assert.equal(httpHandle.port, 45123);
+            assert.equal(httpHandle.baseUrl, "http://127.0.0.1:45123");
+            const recordedArgs = JSON.parse(await readFile(argsLogPath, "utf8")) as string[];
+            const httpsIdx = recordedArgs.indexOf("--https_server_port");
+            assert.ok(httpsIdx >= 0);
+            assert.equal(recordedArgs[httpsIdx + 1], "0");
+            assert.equal(recordedArgs[httpsIdx + 2], "--http_server_port");
+            assert.equal(recordedArgs[httpsIdx + 3], "0");
+          } finally {
+            await httpHandle.kill();
+          }
+
+          process.env.MOCK_LS_MODE = "https";
+          const httpsHandle = await spawnLanguageServerProcess({
+            binaryPath: scriptPath,
+            accountId: "acc-https",
+            forceFileStorage: true,
+            ideVersion: "2.39.0",
+            startupTimeoutMs: 5_000,
+          });
+          try {
+            assert.equal(httpsHandle.port, 45124);
+            assert.equal(httpsHandle.baseUrl, "https://127.0.0.1:45124");
+          } finally {
+            await httpsHandle.kill();
+          }
+        } finally {
+          if (prevMode === undefined) delete process.env.MOCK_LS_MODE;
+          else process.env.MOCK_LS_MODE = prevMode;
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
 
     it("performs unary Connect-RPC and gzipped server-streaming envelopes over loopback", async () => {
