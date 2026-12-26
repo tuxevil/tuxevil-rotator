@@ -1774,8 +1774,8 @@ export async function withRotation<T>(
   const policyModel = requiresAntigravityAccessPolicy(model) || body.displayModel?.toLowerCase() === "auto"
     ? model
     : body.catalogModel ?? model;
-  const autoScope = providerId && (body.displayModel?.toLowerCase() === "auto" ||
-    (providerId === ANTIGRAVITY_AGY_PROVIDER_ID && !policyModel.trim().toLowerCase().startsWith("agy:")) ||
+  const autoScope: AutoAccountScope | undefined = providerId && (body.displayModel?.toLowerCase() === "auto" ||
+    providerId === ANTIGRAVITY_AGY_PROVIDER_ID ||
     (providerId === DEFAULT_PROVIDER && requiresAntigravityAccessPolicy(policyModel)))
     ? { providerId, modelId: policyModel }
     : undefined;
