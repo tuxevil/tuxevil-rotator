@@ -7,7 +7,7 @@ set -euo pipefail
 
 ANTIGRAVITY_DOWNLOAD_PAGE="https://antigravity.google/download"
 AGY_CLI_INSTALL_URL="https://antigravity.google/cli/install.sh"
-FALLBACK_HUB_BASE="https://storage.googleapis.com/antigravity-public/antigravity-hub/2.39.0-6460267027103744"
+FALLBACK_HUB_BASE="https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.1-4643048328658944"
 
 CHECK_ONLY=0
 INSTALL_LS=1

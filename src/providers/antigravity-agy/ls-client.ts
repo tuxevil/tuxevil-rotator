@@ -417,6 +417,7 @@ export interface LsAuthResult {
   authMode?: string;
   licenseType?: string;
   organizationName?: string;
+  sessionGeneration?: string | number;
 }
 
 export interface LsGetAuthStatusResponse {
@@ -458,6 +459,8 @@ export interface LsListAvailableModelsResponse {
     flashModels?: LsModelOption[];
     proModels?: LsModelOption[];
   };
+  defaultAgentModelId?: string;
+  defaultThreadModelId?: string;
 }
 
 export interface LsGetAvailableModelsResponse {
