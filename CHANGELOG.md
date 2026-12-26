@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## [4.9.2] - 2026-12-26
+
+### Fixed
+
+- **`language_server 2.43.1` HTTP loopback transport & `agy 1.6.4` defaults**: `Antigravity.app 2.43.1` changed `--https_server_port=0` from "random port" to "disables HTTPS" and now speaks plain loopback HTTP (`http://127.0.0.1:<port>`) with `--http_server_port 0`. `spawnLanguageServerProcess` now passes both `--https_server_port 0` and `--http_server_port 0`, derives the protocol (`http`/`https`) from `PORT_PATTERN` (exporting `HTTP_PORT_PATTERN`), and keeps backward compatibility with `language_server 2.39.0` HTTPS listeners. Also adds optional `sessionGeneration`, `defaultAgentModelId`, and `defaultThreadModelId` fields to the LS client types and bumps default versions and installer fallbacks to `ANTIGRAVITY_VERSION = "2.43.1"` (`2.43.1-4643048328658944`), `ANTIGRAVITY_BUILD_CL = "1051926885"`, and `AGY_CLI_VERSION = "1.6.4"`.
+- **Transient AGY 429 retries exclude the already-throttled account**: During sticky retries and switch-cooldown waits, the failing `antigravity-agy` account identity is now recorded in a per-request `AutoAccountScope.throttledAccountIds` set (including `agy:`-prefixed pool keys, skipping per-model catalog checks for `agy:` prefixes), preventing the retry from re-selecting the same throttled account. `buildRoutingDiagnostics` now honors `autoScope` and clarifies its warning when the pool still has available candidates that are ineligible for the current request.
+
+### Documentation
+
+- **Clarified LAN / headless Google Antigravity OAuth options**: Documented `/login-cli` manual paste, SSH port forwarding (`ssh -L 51121:localhost:51121 <host>`), and custom OAuth clients in `docs/adding-accounts.md` and `README.md`, and improved the CLI login hint and state-mismatch error message in `src/providers/google-antigravity/login.ts` ([PR #65](https://github.com/tuxevil/tuxevil-rotator/pull/65)).
+
+### Contributors
+
+- Thanks to [@javargasm](https://github.com/javargasm) for `language_server 2.43.1` HTTP loopback support, `agy 1.6.4` default bumps, and excluding throttled AGY accounts across sticky retries and switch waits ([PR #64](https://github.com/tuxevil/tuxevil-rotator/pull/64)).
+
 ## [4.9.1] - 2026-12-20
 
 ### Added
