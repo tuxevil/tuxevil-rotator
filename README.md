@@ -219,6 +219,8 @@ tuxevil-rotator start
 
 Ollama Cloud accounts from a previous `~/ollama-rotator` install are imported automatically at startup — no manual step required.
 
+On a remote, LAN, or headless host? Use the dashboard's `/login-cli` page or `ssh -L 51121:localhost:51121 <host>` for Google Antigravity login — see [LAN / Headless / Remote Hosts](docs/adding-accounts.md#lan--headless--remote-hosts).
+
 > **Coming from `pi-antigravity-rotator`?** Install the new package, then run the guided migration:
 >
 > ```bash

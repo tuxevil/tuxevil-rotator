@@ -9,6 +9,8 @@ Run `tuxevil-rotator login` (or `npm run login` from source) once per Google acc
 3. With the default loopback redirect, the CLI receives the callback automatically and the browser page can close itself
 4. Set `TUXEVIL_OPEN_BROWSER=1` to open the URL automatically. If the loopback port is unavailable, the CLI falls back to pasting the **full URL** from the browser's address bar
 
+> **On a LAN, SSH, LXC, or headless host?** The default `http://localhost:51121/oauth-callback` redirect points at the browser's own machine, not the server. Use `/login-cli` in the dashboard or SSH port forwarding instead — see [LAN / Headless / Remote Hosts](#lan--headless--remote-hosts) below.
+
 The tool automatically:
 - Creates or updates the account store with the account credentials
 - Configures `~/.pi/agent/auth.json` with proxy-managed credentials (for the Pi agent)
@@ -124,6 +126,21 @@ The rotator includes a web-based OAuth login flow at `/login`. This is useful fo
 The dashboard's **Add account** button (top bar, Accounts page, Settings, or <kbd>⌘K</kbd>) opens `/login` in a new tab when hosted OAuth is configured, and `/login-cli` otherwise.
 
 Set `ANTIGRAVITY_REDIRECT_URI` to the HTTPS callback registered in your OAuth client for hosted deployments.
+
+## LAN / Headless / Remote Hosts
+
+With the default Google Antigravity OAuth client, Google always redirects to `http://localhost:51121/oauth-callback`. From another machine on your LAN, `localhost` resolves to your browser's computer rather than the rotator host — binding the callback server to `0.0.0.0` does not change that. Each login session also validates both `state` and its PKCE `code_verifier`, so a redirect URL from one run cannot be pasted into a different run.
+
+Use one of these three supported options instead (no public proxy required):
+
+1. **Web UI manual paste flow (recommended for LAN):** Open the dashboard → **Add account** (or navigate directly to `/login-cli`). It generates the Google sign-in link, expects the `localhost:51121` redirect to fail in your browser, and lets you paste the full redirect URL back into the **same** session.
+2. **SSH port forwarding with the CLI:** Forward the loopback callback port while running the CLI login:
+   ```bash
+   ssh -L 51121:localhost:51121 <host>
+   tuxevil-rotator login
+   ```
+   When Google redirects to `http://localhost:51121/oauth-callback`, the request lands back in the remote CLI automatically.
+3. **Custom OAuth client:** For a fully automatic redirect without pasting, register your own OAuth client with a reachable callback URL and set `ANTIGRAVITY_CLIENT_ID`, `ANTIGRAVITY_CLIENT_SECRET`, and `ANTIGRAVITY_REDIRECT_URI`.
 
 ## Activation Rule
 

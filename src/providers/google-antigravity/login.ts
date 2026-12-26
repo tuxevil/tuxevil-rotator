@@ -234,6 +234,10 @@ export async function runLogin(): Promise<AccountConfig> {
   const redirectUri = getOAuthClientConfig().redirectUri;
   let parsed: { code?: string; state?: string };
   if (isLoopbackRedirectUri(redirectUri)) {
+    console.log(
+      "Note: the callback listens on localhost:51121. On a remote/LAN/headless host, use /login-cli in the dashboard (recommended) or `ssh -L 51121:localhost:51121 <host>`.",
+    );
+    console.log();
     if (shouldOpenBrowser() && openOAuthBrowser(authUrl)) {
       console.log("Opened the OAuth page in your browser.");
     }
@@ -260,7 +264,9 @@ export async function runLogin(): Promise<AccountConfig> {
   }
 
   if (parsed.state !== state) {
-    throw new Error("State mismatch - the URL does not match this login session.");
+    throw new Error(
+      "State mismatch - the URL does not match this login session. A redirect URL from a previous login run cannot be reused because each session has its own state and PKCE verifier.",
+    );
   }
 
   console.log();
