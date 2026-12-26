@@ -4182,12 +4182,17 @@ export async function handleOpenAIResponsesCreate(
     responsesStore.delete(responseId);
     const compact = compactSessionResponse(result.status, result.errorText);
     if (compact) return writeJson(res, compact.status, compact.body, compact.headers);
+    const retrySec = extractRetryAfterSeconds(result.errorText);
+    const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
+    const message = retrySec
+      ? rateLimitMessage(retrySec, result.retrySameAccountOnly)
+      : (result.errorText || "Upstream error");
     return writeJson(res, result.status, {
       error: {
-        message: result.errorText || "Upstream error",
-        type: "upstream_error",
+        message,
+        type: result.status === 429 ? "rate_limit_error" : "upstream_error",
       },
-    });
+    }, headers);
   }
 
   const responseObject = buildResponsesResponse(

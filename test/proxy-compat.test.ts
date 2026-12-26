@@ -767,6 +767,53 @@ describe("effort-based routing endpoint e2e", () => {
 		});
 	}
 
+	for (const route of ["/v1/chat/completions", "/v1/responses"] as const) {
+		it(`formats untimed AGY 429 consistently on ${route} without claiming all accounts cooling down`, async (t) => {
+			const model = "gemini-helium-xhigh";
+			const account = createAccount();
+			account.config.provider = ANTIGRAVITY_AGY_PROVIDER_ID;
+			account.config.credentials = [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, refreshToken: "test" }];
+			const rotator = createE2eRotator(account, { requestLogs: [], latencies: [], tokenUsage: [] });
+			Object.assign(rotator, {
+				getConfig: () => ({
+					accounts: [account.config], providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
+					streamRecoveryMaxRetries: 0,
+				}),
+				getAgyModels: () => [model],
+				hasActiveProvider: (id: string) => id === ANTIGRAVITY_AGY_PROVIDER_ID,
+				resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+				getConversationLink: () => null,
+			});
+			t.mock.method(antigravityAgyAdapter, "ensureValidToken", async () => {});
+			t.mock.method(antigravityAgyAdapter, "forwardRequest", async () => ({
+				endpoint: "mock",
+				response: Response.json({ error: { status: "RESOURCE_EXHAUSTED" } }, { status: 429 }),
+			}));
+			const proxy = startProxy(rotator, 0, "127.0.0.1");
+			await once(proxy, "listening");
+			try {
+				const body = route === "/v1/responses"
+					? { model, input: "ping", stream: false }
+					: { model, messages: [{ role: "user", content: "ping" }], stream: false };
+				const res = await fetch(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}${route}`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(body),
+					signal: AbortSignal.timeout(5000),
+				});
+				assert.equal(res.status, 429);
+				assert.equal(res.headers.get("retry-after"), "60");
+				const payload = await res.json() as { error: { type: string; message: string } };
+				assert.equal(payload.error.type, "rate_limit_error");
+				assert.match(payload.error.message, /Provider temporarily rate limited this request/i);
+				assert.doesNotMatch(payload.error.message, /all accounts cooling down/i);
+			} finally {
+				proxy.closeAllConnections?.();
+				await closeServer(proxy);
+			}
+		});
+	}
+
 	it("warns for live Ollama collisions without changing provider precedence", () => {
 		const collisions = [
 			{
