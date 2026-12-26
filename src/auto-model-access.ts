@@ -19,7 +19,9 @@ export interface AutoModelAccessDecision {
 export interface AutoAccountScope {
   providerId: string;
   modelId: string;
-  /** Accounts throttled during this request, including time spent in the switch queue. */
+  /** Limit a transient retry to the account that received the 429. */
+  retryAccountId?: string;
+  /** Accounts exhausted during this request, including time spent in the switch queue. */
   throttledAccountIds?: Set<string>;
 }
 

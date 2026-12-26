@@ -72,6 +72,27 @@ function parseDurationToMs(errorText: string): number | null {
 	return Number.isFinite(durationMs) ? Math.ceil(durationMs) : null;
 }
 
+/** Only the AGY error message can authorize a quota handoff, not retry headers or metadata. */
+export function parseAgyResetMs(errorText: string): number | null {
+	let message = errorText.trim();
+	if (message.startsWith("{") || message.startsWith("[")) {
+		try {
+			const parsed: unknown = JSON.parse(message);
+			const root = Array.isArray(parsed) ? parsed[0] : parsed;
+			const error = isRecord(root) && isRecord(root.error) ? root.error : root;
+			if (!isRecord(error) || typeof error.message !== "string") return null;
+			message = error.message;
+		} catch {
+			return null;
+		}
+	}
+	const match = /\bresets\s+in\s+(?=\d)(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?(?=$|[\s.,;:)])/i.exec(message);
+	if (!match) return null;
+	const [, days = "0", hours = "0", minutes = "0", seconds = "0"] = match;
+	const ms = Math.ceil((((Number(days) * 24 + Number(hours)) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000);
+	return Number.isSafeInteger(ms) && ms > 0 && Number.isFinite(new Date(Date.now() + ms).getTime()) ? ms : null;
+}
+
 export function parseErrorJsonDetails(errorText: string): ParsedErrorDetails {
 	const result: ParsedErrorDetails = {
 		reasons: [],

@@ -276,6 +276,7 @@ import {
   isAntigravityRetryableError,
   isModelCapacityExhaustedError,
   isRequestPayloadLimitError,
+  parseAgyResetMs,
   parseRetryAfterMs,
   RESOURCE_EXHAUSTED_FALLBACK_MS,
 } from "./rate-limit-parser.js";
@@ -446,6 +447,7 @@ export type RotationOutcome<T> =
       status: number;
       errorText: string;
       retryAfterMs?: number;
+      retrySameAccountOnly?: boolean;
       endpoint?: string;
       context?: RotationAttemptContext;
       totalMs?: number;
@@ -462,12 +464,7 @@ export type UpstreamAction =
       kind: "rate-limited";
       cooldownMs: number;
       providerResourceExhausted: boolean;
-      /**
-       * A bare `RESOURCE_EXHAUSTED` with no reset information: a transient
-       * per-minute rate limit rather than a real quota exhaustion. The account
-       * still gets a (short) cooldown and rotates, but its real quota display
-       * must not be zeroed.
-       */
+      /** A temporary refusal must preserve the reported quota. */
       transientRateLimit?: boolean;
       errorText: string;
       endpoint: string;
@@ -511,6 +508,17 @@ export async function classifyUpstreamResponse(
     if (isRequestPayloadLimitError(errorText)) {
       return {
         kind: "bad-request",
+        errorText,
+        endpoint,
+      };
+    }
+    if (response.status === 429 && providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      const resetMs = parseAgyResetMs(errorText);
+      return {
+        kind: "rate-limited",
+        cooldownMs: resetMs ?? BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS,
+        providerResourceExhausted: resetMs !== null,
+        transientRateLimit: resetMs === null,
         errorText,
         endpoint,
       };
@@ -670,7 +678,8 @@ function capCooldown(ms: number): number {
 }
 
 type UpstreamActionDecision =
-  | { kind: "retry" }
+  | { kind: "retry"; retryAccountId?: undefined }
+  | { kind: "retry"; retryAccountId: string; backoffMs: number }
   | {
       kind: "fail";
       status: number;
@@ -681,6 +690,7 @@ type UpstreamActionDecision =
       totalMs: number;
       actionKind: Exclude<UpstreamAction["kind"], "success">;
       providerResourceExhausted?: boolean;
+      retrySameAccountOnly?: boolean;
       noReplacementReason?: string;
     };
 
@@ -691,6 +701,7 @@ type UpstreamFailureExtra = Partial<
     | "retryAfterMs"
     | "endpoint"
     | "providerResourceExhausted"
+    | "retrySameAccountOnly"
     | "noReplacementReason"
   >
 >;
@@ -884,11 +895,23 @@ async function handleUpstreamAccountAction(
   }
 
   if (action.kind === "rate-limited") {
+    recordFailureAttempt?.(429);
+    if (provider.id === ANTIGRAVITY_AGY_PROVIDER_ID && action.transientRateLimit) {
+      logRequestEnd(429, `transient=true endpoint=${action.endpoint}`);
+      const next = options.canRetry ? `retrying the same account in ${action.cooldownMs / 1000}s` : "returning provider error";
+      writeLog(`[${label}] AGY 429 without a reset time; ${next}. Error text: ${action.errorText.slice(0, 300)}`, "warn");
+      if (!options.canRetry) {
+        return buildFailureDecision(options, 429, action.errorText, {
+          retryAfterMs: action.cooldownMs,
+          retrySameAccountOnly: true,
+        });
+      }
+      return { kind: "retry", backoffMs: action.cooldownMs, retryAccountId: getAccountIdentity(account) };
+    }
     writeLog(
       `[${label}] 429 rate limited${action.providerResourceExhausted ? " (RESOURCE_EXHAUSTED)" : ""}, cooldown ${Math.ceil(action.cooldownMs / 1000)}s. Error text: ${action.errorText.slice(0, 300)}`,
       "warn",
     );
-    recordFailureAttempt?.(429);
     rotator.markExhausted(
       account,
       model,
@@ -936,8 +959,8 @@ async function handleUpstreamAccountAction(
       options.canRetry &&
       provider.shouldRetryOnQuotaExhaustion(account, model, action.errorText)
     ) {
-      // The switch wait can outlast the 429. Keep the failed account out of this retry.
-      if (action.transientRateLimit && provider.id === ANTIGRAVITY_AGY_PROVIDER_ID && options.autoScope) {
+      // The switch wait can outlast a short quota reset.
+      if (provider.id === ANTIGRAVITY_AGY_PROVIDER_ID && options.autoScope) {
         (options.autoScope.throttledAccountIds ??= new Set()).add(getAccountIdentity(account));
       }
       const replacement = await hasReplacementOrPendingSwitch(options);
@@ -1247,6 +1270,7 @@ function failureDecisionToOutcome<T>(
     status: decision.status,
     errorText: decision.errorText,
     retryAfterMs: decision.retryAfterMs,
+    retrySameAccountOnly: decision.retrySameAccountOnly,
     endpoint: decision.endpoint,
     context: decision.context,
     totalMs: decision.totalMs,
@@ -1835,25 +1859,31 @@ export async function withRotation<T>(
   const apiRetriedAccounts = new Set<string>();
   let forceSingleAccountApiRetry = false;
   let extraSingleAccountRetries = 0;
+  let retryAccountId: string | undefined;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (requestIsOff()) return modelOffOutcome();
     const admissionStartedMs = Date.now();
     let grantedModelKey: string | undefined;
+    const admissionScope = retryAccountId && autoScope ? { ...autoScope, retryAccountId } : autoScope;
     const account = await rotator.getActiveAccount(
       model,
       signal,
       providerId,
-      autoScope,
+      admissionScope,
       (key) => {
         grantedModelKey = key;
       },
     );
-    if (!account) {
+    if (!account || (retryAccountId && getAccountIdentity(account) !== retryAccountId)) {
+      if (account) rotator.finishRequest(account, grantedModelKey ?? routingModelKey(rotator, model, providerId), providerId);
       if (signal?.aborted) {
         return { ok: false, status: 499, errorText: "Client closed request" };
       }
       if (requestIsOff()) return modelOffOutcome();
+      if (retryAccountId) {
+        return { ok: false, status: 503, errorText: "Original retry account unavailable", retrySameAccountOnly: true };
+      }
       return sendNoAccountsAvailable("rotation returned no available account");
     }
 
@@ -1861,6 +1891,7 @@ export async function withRotation<T>(
     // Release this admission's pool even if later settings or catalog updates
     // change routing while token validation or the upstream request awaits.
     const modelKey = grantedModelKey ?? routingModelKey(rotator, model, providerId);
+    retryAccountId = undefined;
     const displayModelKey = observedModelKey(
       rotator,
       body.displayModel || model,
@@ -1892,7 +1923,7 @@ export async function withRotation<T>(
     // context a successful attempt would have returned.
     let abortProviderId = providerId ?? DEFAULT_PROVIDER;
     const buildAbortOutcome = (): RotationOutcome<T> => {
-      logRequestEnd(499, "client-aborted");
+      if (!accountReleased) logRequestEnd(499, "client-aborted");
       return {
         ok: false,
         status: 499,
@@ -1915,6 +1946,18 @@ export async function withRotation<T>(
         },
         totalMs: Date.now() - requestStartMs,
       };
+    };
+
+    const waitForRetry = async (decision: Extract<UpstreamActionDecision, { kind: "retry" }>) => {
+      if (!decision.retryAccountId) return true;
+      retryAccountId = decision.retryAccountId;
+      releaseCurrentAccount();
+      try {
+        await sleep(decision.backoffMs, signal);
+        return true;
+      } catch {
+        return false;
+      }
     };
 
     const guardMode = conversationGuardMode();
@@ -2110,7 +2153,10 @@ export async function withRotation<T>(
           conversationFingerprint: fingerprint,
           conversationGuardStrict: guardMode === "strict",
         });
-        if (decision.kind === "retry") continue;
+        if (decision.kind === "retry") {
+          if (!(await waitForRetry(decision))) return buildAbortOutcome();
+          continue;
+        }
         if (
           attempt < maxRetries &&
           (decision.actionKind !== "rate-limited" ||
@@ -2248,7 +2294,10 @@ export async function withRotation<T>(
           conversationGuardStrict: guardMode === "strict",
         });
         if (decision) {
-          if (decision.kind === "retry") continue;
+          if (decision.kind === "retry") {
+            if (!(await waitForRetry(decision))) return buildAbortOutcome();
+            continue;
+          }
           return failureDecisionToOutcome(decision);
         }
       }
