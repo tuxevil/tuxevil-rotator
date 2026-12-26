@@ -5,6 +5,7 @@ import {
 	hasQuotaResetSignal,
 	isAntigravityRetryableError,
 	isRequestPayloadLimitError,
+	parseAgyResetMs,
 	parseRetryAfterMs,
 } from "../src/rate-limit-parser.js";
 
@@ -34,6 +35,18 @@ describe("rate limit parser", () => {
 	it("parses the full Antigravity reset duration", () => {
 		const ms = parseRetryAfterMs("RESOURCE_EXHAUSTED. Resets in 1h20m14s", new Headers());
 		assert.equal(ms, 4_814_000);
+	});
+
+	it("only accepts a positive duration after Resets in in the AGY message", () => {
+		assert.equal(parseAgyResetMs("Individual quota reached. Resets in 167h40m3s."), 603_603_000);
+		assert.equal(parseAgyResetMs("retry in 2s; RESETS IN 30m."), 1_800_000);
+		assert.equal(parseAgyResetMs('{"error":{"message":"Resets in 1h30m0.5s."}}'), 5_400_500);
+		for (const text of [
+			"RESOURCE_EXHAUSTED", "Please retry in 12s", "quota exceeded", "Resets in 0s",
+			"Resets in -3s", "Resets in 7", "Resets in 3minutes", "Resets in 1h2oops",
+			"Resets in 999999999999h", "Resets in soon; duration 15s",
+			'{"error":{"message":"Throttled","details":[{"reason":"Resets in 1h"}]}}',
+		]) assert.equal(parseAgyResetMs(text), null, text);
 	});
 
 	it("falls back to the default retry window", () => {

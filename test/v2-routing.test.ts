@@ -2011,19 +2011,25 @@ describe("v2 routing and status", () => {
     rotator.stateSaveTimer = null;
   });
 
-  for (const [model, switchMs, backupStatus] of [
-    ["gemini-helium-medium", 0, 200],
-    ["gemini-helium-medium", 60_000, 200],
-    ["gemini-helium-medium", 60_000, 429],
-    ["agy:gemini", 60_000, 200],
-  ] as const) {
-    it(`retries a transient AGY 429 once per account (model ${model}, switch ${switchMs}ms, backup ${backupStatus})`, async (t) => {
+  for (const { scenario, switchMs, replies, expected, status } of [
+    { scenario: "pool key", switchMs: 60_000, replies: ["bare", "ok"], expected: [0, 0], status: 200 },
+    { scenario: "retry", switchMs: 0, replies: ["bare", "ok"], expected: [0, 0], status: 200 },
+    { scenario: "deferred", switchMs: 60_000, replies: ["deferred", "ok"], expected: [0, 0], status: 200 },
+    { scenario: "persistent", switchMs: 60_000, replies: ["bare", "bare", "bare"], expected: [0, 0, 0], status: 429 },
+    { scenario: "abort", switchMs: 0, replies: ["bare"], expected: [0], status: 499 },
+    { scenario: "disabled", switchMs: 0, replies: ["bare"], expected: [0], status: 503 },
+    { scenario: "reset", switchMs: 60_000, replies: ["reset", "ok"], expected: [0, 1], status: 200 },
+    { scenario: "retry then reset", switchMs: 0, replies: ["bare", "reset", "ok"], expected: [0, 0, 1], status: 200 },
+  ]) {
+    it(`AGY 429 switches accounts only with a timed reset: ${scenario}`, async (t) => {
       const { agyModelCatalog } = await import("../src/providers/antigravity-agy/catalog.js");
       const providerId = "antigravity-agy";
       const pool = "agy:gemini";
+      const model = scenario === "pool key" ? pool : "gemini-helium-xhigh";
       const config = makeConfig();
       config.routingPolicy = "sticky-quota";
       config.accountSwitchCooldownMs = switchMs;
+      config.streamRecoveryMaxRetries = 2;
       config.accounts = ["first", "backup"].map((name) => ({
         email: `${name}-${switchMs}@agy.test`, provider: providerId,
         credentials: [{ provider: providerId, providerAccountId: name, refreshToken: name }],
@@ -2032,7 +2038,7 @@ describe("v2 routing and status", () => {
       rotator.stopQuotaPolling();
       rotator.modelState.clear();
       rotator.saveState = async () => {};
-      const entry = { id: "gemini-helium-medium", modelEnum: "gemini-helium-medium", displayName: "gemini-helium-medium", contextWindow: 1_000_000, quotaPool: pool };
+      const entry = { id: "gemini-helium-xhigh", modelEnum: "gemini-helium-xhigh", displayName: "gemini-helium-xhigh", contextWindow: 1_000_000, quotaPool: pool };
       agyModelCatalog.updateModels([entry]);
       rotator.setAgyModels([entry.id]);
       const [first, backup] = rotator.accounts;
@@ -2043,35 +2049,68 @@ describe("v2 routing and status", () => {
       const adapter = getProviderAdapter(providerId);
       const attempts: string[] = [];
       t.mock.method(adapter, "ensureValidToken", async () => {});
+      const controller = new AbortController();
+      const { AgyRpcError } = await import("../src/providers/antigravity-agy/ls-client.js");
+      const bare = "Resource has been exhausted (e.g. check quota).";
+      const reset = "Individual quota reached. Resets in 167h40m3s.";
       t.mock.method(adapter, "forwardRequest", async (account: AccountRuntime) => {
         attempts.push(account.config.email);
-        const response = account === first || backupStatus === 429
-          ? Response.json({ error: { code: 429, status: "RESOURCE_EXHAUSTED" } }, { status: 429 })
-          : new Response("ok");
+        const reply = replies[attempts.length - 1];
+        if (reply === "deferred") {
+          const response = new Response(new ReadableStream({
+            start(stream) {
+              stream.enqueue(new TextEncoder().encode(": keepalive\n\n"));
+            },
+            pull(stream) {
+              stream.error(new AgyRpcError("resource_exhausted", bare));
+            },
+          }));
+          return { response, endpoint: "mock" };
+        }
+        const response = reply === "ok"
+          ? new Response("ok")
+          : Response.json({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: reply === "reset" ? reset : bare } }, { status: 429 });
         return { response, endpoint: "mock" };
       });
       t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+      const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
       try {
-        const pending = withRotation(rotator, model, {}, { project: "", model, providerId, request: {} }, (res) => res.text());
-        if (switchMs) {
-          await new Promise((resolve) => setImmediate(resolve));
-          assert.equal(rotator.requestWaiters.length, 1);
-          t.mock.timers.tick(switchMs - 1);
-          await new Promise((resolve) => setImmediate(resolve));
-          assert.deepEqual(attempts, [first.config.email]);
-          t.mock.timers.tick(1);
+        const pending = withRotation(rotator, model, {}, { project: "", model, providerId, request: {} }, (res) => res.text(), controller.signal);
+        await flush();
+        assert.deepEqual(attempts, [first.config.email]);
+        assert.equal(first.inFlightRequests + backup.inFlightRequests, 0);
+        if (scenario !== "reset") {
+          assert.equal(first.quota[0].percentRemaining, 58);
+          assert.equal(first.cooldownsByModel[pool], undefined);
+          assert.equal(rotator.modelState.get(pool).activeAccountIndex, 0);
+          assert.equal(rotator.hasPendingSwitchCooldown(model, providerId), false);
+        }
+        if (scenario === "abort") controller.abort();
+        if (scenario === "disabled") first.disabled = true;
+        if (scenario === "deferred") {
+          // Another request moved the pool while this one was waiting.
+          rotator.modelState.get(pool).activeAccountIndex = 1;
+          rotator.modelState.get(pool).stickyAccountIndex = 1;
+        }
+        t.mock.timers.tick(59_999);
+        await flush();
+        assert.deepEqual(attempts, [first.config.email]);
+        t.mock.timers.tick(1);
+        await flush();
+        if (scenario === "persistent") {
+          assert.deepEqual(attempts, [first.config.email, first.config.email]);
+          t.mock.timers.tick(60_000);
         }
         const outcome = await pending;
-        assert.deepEqual(attempts, [first.config.email, backup.config.email]);
-        assert.equal(outcome.ok ? outcome.result : outcome.status, backupStatus === 200 ? "ok" : 429);
-        assert.equal(first.quota[0].percentRemaining, 58);
+        assert.deepEqual(attempts, expected.map((idx) => rotator.accounts[idx].config.email));
+        assert.equal(outcome.ok ? 200 : outcome.status, status);
+        if (status === 429) assert.equal(!outcome.ok && outcome.retryAfterMs, 60_000);
+        if (scenario === "deferred") assert.equal(rotator.modelState.get(pool).activeAccountIndex, 1);
+        assert.equal(first.quota[0].percentRemaining, replies.includes("reset") ? 0 : 58);
+        assert.equal(backup.quota[0].percentRemaining, 100);
         assert.equal(first.inFlightRequests + backup.inFlightRequests, 0);
-        assert.equal(rotator.modelState.get(pool).stickyAccountIndex, 0);
-        t.mock.timers.tick(60_001);
-        const recovered = await rotator.getActiveAccount(model, undefined, providerId);
-        assert.equal(recovered, first);
-        rotator.finishRequest(recovered, pool, providerId);
       } finally {
+        controller.abort();
         clearTimeout(rotator.stateSaveTimer);
         rotator.clearRequestWaiterWake();
         agyModelCatalog.clearForTest();

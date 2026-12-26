@@ -55,6 +55,8 @@ import {
   type CompatModelEntry,
 } from "./providers/google-antigravity/catalog.js";
 import { agyModelCatalog } from "./providers/antigravity-agy/catalog.js";
+import { ANTIGRAVITY_AGY_PROVIDER_ID } from "./providers/antigravity-agy/identity.js";
+import { AgyRpcError } from "./providers/antigravity-agy/ls-client.js";
 import {
   DEFAULT_MODEL_SPECS,
   setModelSpecsOverride,
@@ -396,7 +398,14 @@ const compatLogger = logger.child("compat");
 
 const VALIDATION_LOG_MAX_CHARS = 200;
 
+interface AgyStreamSession {
+  id: string;
+  created: number;
+  stopKeepalive?: () => void;
+}
+
 export interface CompatStreamOptions {
+  agySession?: AgyStreamSession;
   idleTimeoutMs?: number;
   backpressureTimeoutMs?: number;
   keepaliveIntervalMs?: number;
@@ -465,6 +474,11 @@ export function compactSessionResponse(
     },
     headers: {},
   };
+}
+
+function rateLimitMessage(seconds: number, sameAccountOnly = false): string {
+  const reason = sameAccountOnly ? "Provider temporarily rate limited this request." : "Rate limit exceeded. All accounts cooling down.";
+  return `${reason} Please wait ${seconds} seconds before retrying.`;
 }
 
 export function extractRetryAfterSeconds(errorText?: string): number | null {
@@ -933,11 +947,9 @@ export async function streamCompatSse(
   let responseId: string | undefined;
   let toolCallIndex = 0;
 
-  const created = Math.floor(Date.now() / 1000);
-  const id =
-    format === "openai"
-      ? `chatcmpl-${Date.now().toString(36)}`
-      : `msg_${Date.now().toString(36)}`;
+  const session = options.agySession;
+  const created = session?.created ?? Math.floor(Date.now() / 1000);
+  const id = session?.id ?? `${format === "openai" ? "chatcmpl-" : "msg_"}${Date.now().toString(36)}`;
 
   const openaiToolCalls: OpenAIToolCall[] = [];
   let anthropicActiveBlockIndex = -1;
@@ -960,27 +972,31 @@ export async function streamCompatSse(
     compression: getCompressionHeaderOpts(compressionStats),
   });
 
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream",
-    "Cache-Control": "no-cache",
-    Connection: "keep-alive",
-    "X-Accel-Buffering": "no",
-    ...rotatorHeaders,
-  });
-  const stopKeepalive = startSseKeepalive(
+  // AGY may reject after keepalive headers but before the first model delta.
+  if (!session?.stopKeepalive) {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+      ...rotatorHeaders,
+    });
+    if (format === "openai") {
+      res.write(
+        `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] })}\n\n`,
+      );
+    } else if (format === "anthropic") {
+      res.write(
+        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`,
+      );
+    }
+  }
+  const stopKeepalive = session?.stopKeepalive ?? startSseKeepalive(
     res,
     options.keepaliveIntervalMs ?? rotator?.getConfig?.()?.sseKeepaliveIntervalMs,
   );
-
-  if (format === "openai") {
-    res.write(
-      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] })}\n\n`,
-    );
-  } else if (format === "anthropic") {
-    res.write(
-      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`,
-    );
-  }
+  if (session) session.stopKeepalive = stopKeepalive;
+  let emittedModelOutput = false;
 
   let tailBuffer = "";
   let reqClosed = false;
@@ -1327,6 +1343,7 @@ export async function streamCompatSse(
               const part = geminiResponsePartToCompat(rawPart);
               if (!part) continue;
               if (typeof part.text === "string" && part.text) {
+                emittedModelOutput = true;
                 if (part.thought === true) {
                   // Thought block → reasoning_content (OpenAI) or thinking_delta (Anthropic)
                   if (format === "openai") {
@@ -1377,6 +1394,7 @@ export async function streamCompatSse(
                   }
                 }
               } else if (isRecord(part.functionCall)) {
+                emittedModelOutput = true;
                 const fc = part.functionCall;
                 const name = typeof fc.name === "string" ? fc.name : "unknown";
                 const args =
@@ -1485,6 +1503,10 @@ export async function streamCompatSse(
     }
   } catch (err) {
     if (!reqClosed) {
+      if (session && !emittedModelOutput && !res.destroyed && !res.writableEnded &&
+          err instanceof AgyRpcError && err.httpStatus === 429) {
+        throw err;
+      }
       streamError ??= redactSensitive(String(err)).slice(0, 200);
       compatLogger.warn(
         `Stream read error: ${streamError}`,
@@ -1493,7 +1515,7 @@ export async function streamCompatSse(
     }
   } finally {
     idleGuard.clear();
-    stopKeepalive();
+    if (!session) stopKeepalive();
     req.off("aborted", closeUpstreamForClient);
     responseEvents.off?.("close", onResClose);
   }
@@ -2574,6 +2596,7 @@ async function completeViaRotator(
   errorText?: string;
   streamed: boolean;
   context?: RotationAttemptContext;
+  retrySameAccountOnly?: boolean;
   isDeduplicated?: boolean;
   compressionStats?: CompressionStats | null;
 }> {
@@ -2584,6 +2607,7 @@ async function completeViaRotator(
   const shouldDedup = enabled && streamMode === "none" && !idempotencyManager.isOptedOut(req);
   const { controller, cleanup } = attachClientAbortController(req, res);
 
+  let agySession: AgyStreamSession | undefined;
   const runWithRotation = () =>
     withRotation(
       rotator,
@@ -2637,6 +2661,12 @@ async function completeViaRotator(
               return completion;
             }
           }
+          if (context.providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+            agySession ??= {
+              id: `${streamMode === "openai" ? "chatcmpl-" : "msg_"}${Date.now().toString(36)}`,
+              created: Math.floor(Date.now() / 1000),
+            };
+          }
           const completion = await streamCompatSse(
             upstreamBody,
             req,
@@ -2649,6 +2679,7 @@ async function completeViaRotator(
             rotator,
             options?.compressionStats,
             upstreamFormat(context),
+            { agySession },
           );
           if (completion.inputTokens > 0 || completion.outputTokens > 0) {
             rotator.recordTokenUsage(
@@ -2719,11 +2750,16 @@ async function completeViaRotator(
       outcome = await runWithRotation();
     }
   } finally {
+    agySession?.stopKeepalive?.();
     cleanup();
   }
 
   if (!outcome.ok) {
     recordCompatFailure(rotator, body, outcome, startedAt, options);
+    if (agySession && streamMode !== "none" && res.headersSent && !res.writableEnded && !res.destroyed) {
+      if (!controller.signal.aborted) writeCompatStreamError(res, streamMode, redactSensitive(outcome.errorText).slice(0, 200));
+      res.end();
+    }
     if (outcome.status === 404) {
       compatLogger.warn(
         `Compat upstream 404 endpoint=${outcome.endpoint || "unknown"} ${summarizeCompatRequest(body)} error=${(outcome.errorText || "").slice(0, 300)}`,
@@ -2732,10 +2768,11 @@ async function completeViaRotator(
     return {
       completion: { text: "", inputTokens: 0, outputTokens: 0 },
       status: outcome.status,
+      retrySameAccountOnly: outcome.retrySameAccountOnly,
       errorText: outcome.retryAfterMs
         ? `${outcome.errorText}; retryAfterMs=${outcome.retryAfterMs}`
         : outcome.errorText,
-      streamed: false,
+      streamed: streamMode !== "none" && res.headersSent,
       context: outcome.context,
       isDeduplicated,
       compressionStats: options?.compressionStats,
@@ -3256,7 +3293,7 @@ export async function handleGeminiGenerateContent(
     const retrySec = extractRetryAfterSeconds(result.errorText);
     const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
     const message = retrySec
-      ? `Rate limit exceeded. All accounts cooling down. Please wait ${retrySec} seconds before retrying.`
+      ? rateLimitMessage(retrySec, result.retrySameAccountOnly)
       : (result.errorText || "Upstream error");
     return writeJson(res, result.status, {
       error: {
@@ -3513,7 +3550,7 @@ export async function handleOpenAIImagesGenerations(
       const retrySec = extractRetryAfterSeconds(result.errorText);
       const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
       const message = retrySec
-        ? `Rate limit exceeded. All accounts cooling down. Please wait ${retrySec} seconds before retrying.`
+        ? rateLimitMessage(retrySec, result.retrySameAccountOnly)
         : result.errorText || "Upstream error";
       return writeOpenAIImageError(res, result.status, message, {
         type: result.status === 429 ? "rate_limit_error" : "server_error",
@@ -3842,7 +3879,7 @@ async function handleChatCompletions(
       conversation: { model: routedRequest.model, messages: validation.value.messages, tools: validation.value.tools },
     },
   );
-  if (autoRequested && await recoverAutoChatCandidate(
+  if (autoRequested && !result.retrySameAccountOnly && await recoverAutoChatCandidate(
     req,
     res,
     rotator,
@@ -3864,7 +3901,7 @@ async function handleChatCompletions(
       const retrySec = extractRetryAfterSeconds(result.errorText);
       const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
       const message = retrySec
-        ? `Rate limit exceeded. All accounts cooling down. Please wait ${retrySec} seconds before retrying.`
+        ? rateLimitMessage(retrySec, result.retrySameAccountOnly)
         : (result.errorText || "Upstream error");
       return writeJson(res, result.status, {
         error: {
@@ -4145,12 +4182,17 @@ export async function handleOpenAIResponsesCreate(
     responsesStore.delete(responseId);
     const compact = compactSessionResponse(result.status, result.errorText);
     if (compact) return writeJson(res, compact.status, compact.body, compact.headers);
+    const retrySec = extractRetryAfterSeconds(result.errorText);
+    const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
+    const message = retrySec
+      ? rateLimitMessage(retrySec, result.retrySameAccountOnly)
+      : (result.errorText || "Upstream error");
     return writeJson(res, result.status, {
       error: {
-        message: result.errorText || "Upstream error",
-        type: "upstream_error",
+        message,
+        type: result.status === 429 ? "rate_limit_error" : "upstream_error",
       },
-    });
+    }, headers);
   }
 
   const responseObject = buildResponsesResponse(
@@ -4394,7 +4436,7 @@ export async function handleAnthropicMessages(
       const retrySec = extractRetryAfterSeconds(result.errorText);
       const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
       const message = retrySec
-        ? `Rate limit exceeded. All accounts cooling down. Please wait ${retrySec} seconds before retrying.`
+        ? rateLimitMessage(retrySec, result.retrySameAccountOnly)
         : (result.errorText || "Upstream error");
       return writeJson(res, result.status, {
         type: "error",

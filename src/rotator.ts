@@ -2842,6 +2842,9 @@ export class AccountRotator {
     if (account.flagged)
       return { reason: "flagged", detail: "account quarantined or flagged" };
     if (autoScope) {
+      if (autoScope.retryAccountId && autoScope.retryAccountId !== getAccountIdentity(account)) {
+        return { reason: "provider-ineligible", detail: "retry pinned to another account" };
+      }
       if (autoScope.throttledAccountIds?.has(getAccountIdentity(account))) {
         return { reason: "provider-ineligible", detail: "already throttled on this request" };
       }
@@ -3809,6 +3812,29 @@ export class AccountRotator {
     const fallbackTarget = modelKey
       ? this.resolveFallbackTarget(modelKey, now, autoScope, resolvedProviderId)
       : null;
+    // A transient retry belongs to this request. Another request may have moved
+    // the pool pin while we waited; leave that assignment untouched.
+    if (autoScope?.retryAccountId && modelKey) {
+      const retry = this.accounts[this.resolveAccountIndexByIdentity(autoScope.retryAccountId)];
+      if (!retry || this.getRoutingRejectionForModel(retry, modelKey, now, this.config.routingPolicy, false, autoScope)) {
+        return null;
+      }
+      const switchKey = fallbackTarget?.switchKey ?? this.resolveSwitchCooldownScopeKey(modelKey, autoScope.providerId);
+      const waitMs = this.getAccountSwitchCooldownRemainingMs(switchKey, retry, now, autoScope);
+      if (waitMs > 0) {
+        if (attemptContext) attemptContext.switchCooldownUntil = now + waitMs;
+        return null;
+      }
+      this.startRequest(retry, modelKey, autoScope.providerId, switchKey);
+      try {
+        await this.ensureValidTokenForModel(retry, modelKey);
+        return retry;
+      } catch (error) {
+        this.refundTokenBucket(retry, Date.now());
+        this.finishRequest(retry, modelKey, autoScope.providerId);
+        throw error;
+      }
+    }
     const rawFallbackState = fallbackTarget
       ? this.modelScopedFallbackState.get(fallbackTarget.fallbackKey) ?? null
       : null;
