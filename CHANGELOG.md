@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## [4.9.3] - 2026-12-28
+
+### Fixed
+
+- **AGY 429 rotates only with an explicit quota reset time**: Only a positive `Resets in …` duration inside the `antigravity-agy` error message (`parseAgyResetMs` in `src/rate-limit-parser.ts`) now marks the account exhausted and permits rotation; `Retry-After` headers, unrelated durations, and generic `RESOURCE_EXHAUSTED` messages do not establish a quota reset. For untimed 429s, the rotator preserves reported quota, releases the concurrency slot, waits 60s (cancelable via `AbortSignal`), and rechecks the same account (`autoScope.retryAccountId`) within `streamRecoveryMaxRetries` without disturbing concurrent changes to the pool pin.
+- **Deferred AGY 429 retries and consistent rate-limit responses**: `streamCompatSse` now reuses a single `AgyStreamSession` (`id`, `created`, and keepalive timer) so a deferred `AgyRpcError` 429 before the first model delta retries cleanly on the existing stream without duplicating the opening chunk or replaying partial output. Exhausted same-account retries return `rate_limit_error` with `Retry-After` and `"Provider temporarily rate limited this request."` instead of claiming all accounts are cooling down, now consistent across `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1beta/models/...`, and `/v1/images/generations`.
+
+### Contributors
+
+- Thanks to [@javargasm](https://github.com/javargasm) for requiring an explicit `Resets in …` duration before rotating on AGY 429s, same-account backoff retries, and deferred stream recovery ([PR #66](https://github.com/tuxevil/tuxevil-rotator/pull/66)).
+
 ## [4.9.2] - 2026-12-26
 
 ### Fixed
