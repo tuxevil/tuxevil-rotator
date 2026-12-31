@@ -781,8 +781,9 @@ export { isAntigravityAccountSanction };
 
 /**
  * A provider 403 takes only the failing provider credential out of rotation;
- * sibling provider credentials on the same account stay eligible. Only an
- * Antigravity ToS sanction quarantines the whole account.
+ * sibling provider credentials on the same account stay eligible. An
+ * Antigravity ToS sanction quarantines only the Antigravity providers on the
+ * account — siblings such as Codex keep serving.
  */
 async function hasReplacementOrPendingSwitch(
   options: Pick<
@@ -812,7 +813,7 @@ async function invalidateProviderAfterForbidden(
   const accountSanction = parseAntigravityAccountSanction(provider.id, "generation", 403, errorText);
   if (accountSanction) {
     if (getCredentialGeneration(account, provider.id) === options.credentialGeneration) {
-      await rotator.quarantineAccountAfterForbidden(account, accountSanction);
+      await rotator.quarantineAccountAfterForbidden(account, accountSanction, provider.id);
     }
     return buildFailureDecision(options, 403, errorText);
   }
@@ -1631,7 +1632,7 @@ export async function benchmarkAccount(
     if (!forwarded.response.ok) {
       const sanction = parseAntigravityAccountSanction(benchmarkProvider.id, "benchmark", forwarded.response.status, raw);
       if (sanction && getCredentialGeneration(account, benchmarkProvider.id) === generation) {
-        await rotator.quarantineAccountAfterForbidden(account, sanction);
+        await rotator.quarantineAccountAfterForbidden(account, sanction, benchmarkProvider.id);
       }
       return benchmarkFailure(
         account,
@@ -3298,7 +3299,7 @@ async function handleCodeAssistPassthrough(
       const responseBody = await forwarded.response.text();
       const sanction = parseAntigravityAccountSanction(DEFAULT_PROVIDER, action, forwarded.response.status, responseBody);
       if (sanction && getCredentialGeneration(account, DEFAULT_PROVIDER) === generation) {
-        await rotator.quarantineAccountAfterForbidden(account, sanction);
+        await rotator.quarantineAccountAfterForbidden(account, sanction, DEFAULT_PROVIDER);
       }
       if (clientController.signal.aborted || res.destroyed) return;
       res.writeHead(forwarded.response.status, {

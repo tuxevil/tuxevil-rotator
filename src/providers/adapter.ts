@@ -43,7 +43,11 @@ export interface QuotaFetchContext {
     statusCode: number,
     errorText: string,
   ): void;
-  quarantineAccountAfterForbidden?(account: AccountRuntime, sanction: AntigravitySanction): Promise<void>;
+  quarantineAccountAfterForbidden?(
+    account: AccountRuntime,
+    sanction: AntigravitySanction,
+    providerId?: string,
+  ): Promise<void>;
   /** Provider-scoped invalidation/cooldown hooks; never affect sibling providers. */
   markProviderInvalid?(
     account: AccountRuntime,
@@ -143,6 +147,7 @@ export interface ProviderAdapter {
       quarantineAccountAfterForbidden?: (
         account: AccountRuntime,
         sanction: AntigravitySanction,
+        providerId?: string,
       ) => Promise<void>;
       markProviderInvalid?: (
         account: AccountRuntime,

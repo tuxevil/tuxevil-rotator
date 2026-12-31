@@ -276,7 +276,7 @@ export async function completeAgySessionCycle(
   account: AccountRuntime,
   isCurrentGeneration: () => boolean,
 ): Promise<void> {
-  if (!isCurrentGeneration() || account.flagged) return;
+  if (!isCurrentGeneration() || account.flagged || account.quarantinedProviders?.[DEFAULT_PROVIDER]) return;
   const state = ensureSessionState(account);
   state.checkedAt = Date.now();
   await emitAgyStartupTelemetryOnce(account);

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- **Antigravity ToS quarantines are provider-scoped**: An explicit Antigravity Terms of Service suspension (`403` `TOS_VIOLATION`) now quarantines only the Antigravity providers on the account (`google-antigravity` + `antigravity-agy`, recorded in the new persisted `quarantinedProviders` state) instead of flagging the whole account. Sibling credentials on the same account (Codex, Ollama, OpenCode Zen) keep routing, quota polling and probes; the quarantined providers stay blocked across restarts and re-authentication until an operator lifts the quarantine (**Lift provider quarantine** in the dashboard, or Restore). Existing whole-account `flagged` + `antigravitySanction` state migrates to the provider-scoped quarantine on load. Manual operator quarantine still excludes the entire account.
+
 ## [4.9.3] - 2026-12-28
 
 ### Fixed

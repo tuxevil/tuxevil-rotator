@@ -287,6 +287,34 @@ describe("attention items", () => {
     assert.equal(actionableCount(items), items.filter((i) => i.severity !== "info").length);
   });
 
+  it("scopes an Antigravity quarantine to that provider while Codex keeps serving", () => {
+    const reason = "Quarantined after 403 (generation): This service has been disabled in this account for violation of Terms of Service.";
+    const dual = account("dual@x.dev", {
+      provider: "google-antigravity+openai-codex",
+      status: "ready",
+      invalidProviders: { "google-antigravity": reason },
+      quarantinedProviders: {
+        "google-antigravity": {
+          reason,
+          quarantinedAt: NOW - H,
+          sanction: { operation: "generation", httpStatus: 403, googleReason: "TOS_VIOLATION" },
+        },
+      },
+    });
+    assert.equal(accountDisplayStatus(dual), "ready", "the account still serves through Codex");
+    assert.equal(canServe(dual), true);
+    assert.equal(needsAttention(dual), true);
+
+    const items = buildAttention(overview({ accounts: [dual] }), NOW, (email) => `name(${email})`);
+    const item = items.find((i) => i.id === "provider-quarantine:dual@x.dev")!;
+    assert.ok(item, "a provider-quarantine attention item is listed");
+    assert.equal(item.severity, "critical");
+    assert.match(item.title, /quarantined on Antigravity/);
+    assert.equal(item.detectedAt, NOW - H);
+    assert.deepEqual(item.actions.map((a) => a.kind), ["open-account", "restore"]);
+    assert.ok(!items.some((i) => i.id === "flagged:dual@x.dev"), "the account itself is not flagged");
+  });
+
   it("names unroutable models when routing is not paused", () => {
     const items = buildAttention({ ...data, protectivePause: { until: 0, reason: null } }, NOW);
     const ids = items.map((i) => i.id);

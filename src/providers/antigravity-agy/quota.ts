@@ -386,7 +386,7 @@ export async function fetchAgyQuota(
               httpStatus: 403,
               googleStatus: "PERMISSION_DENIED",
               googleReason: "TOS_VIOLATION",
-            });
+            }, ANTIGRAVITY_AGY_PROVIDER_ID);
           } else {
             ctx.markProviderInvalid?.(
               account,
@@ -418,7 +418,7 @@ export async function fetchAgyQuota(
                 }
               : parseAntigravityAccountSanction(ANTIGRAVITY_AGY_PROVIDER_ID, "fetchQuotaStatus", 403, message);
           if (sanction && ctx.quarantineAccountAfterForbidden) {
-            await ctx.quarantineAccountAfterForbidden(account, sanction);
+            await ctx.quarantineAccountAfterForbidden(account, sanction, ANTIGRAVITY_AGY_PROVIDER_ID);
             return;
           }
           if (authResult.hasValidAuth === false || sanction) {
@@ -497,7 +497,7 @@ export async function fetchAgyQuota(
           err.rawBody || err.message,
         );
         if (sanction) {
-          await ctx.quarantineAccountAfterForbidden(account, sanction);
+          await ctx.quarantineAccountAfterForbidden(account, sanction, ANTIGRAVITY_AGY_PROVIDER_ID);
           return;
         }
       }

@@ -418,7 +418,7 @@ export async function refreshAicodeEligibilityIfNeeded(
   quarantineIfSanction?: (operation: "loadCodeAssist" | "listExperiments", status: number, body: string) => Promise<boolean>,
 ): Promise<void> {
   await refreshLoadCodeAssistIfNeeded(account, headers, isCurrentGeneration, quarantineIfSanction);
-  if (!isCurrentGeneration() || account.flagged) return;
+  if (!isCurrentGeneration() || account.flagged || account.quarantinedProviders?.[DEFAULT_PROVIDER]) return;
   await refreshListExperimentsIfNeeded(account, headers, isCurrentGeneration, quarantineIfSanction);
 }
 
@@ -429,6 +429,7 @@ export function buildAccountAuthWarning(
     !hasGoogleAntigravityCredential(account) ||
     account.disabled ||
     account.flagged ||
+    account.quarantinedProviders?.[DEFAULT_PROVIDER] ||
     account.invalidProviders?.[DEFAULT_PROVIDER] ||
     account.disabledProviders?.includes(DEFAULT_PROVIDER)
   ) {

@@ -34,10 +34,10 @@ Every page uses the same labels. The value in parentheses is what `/api/status` 
 | **Out of quota** (`exhausted`) | Stopped by a [daily safety budget](how-it-works.md#daily-safety-budgets) until the next UTC day |
 | **Erroring** (`error`) | Recent requests failed; review the error before it escalates to Disabled |
 | **Disabled** (`disabled`) | Out of service after repeated errors or by an operator; re-enable once fixed |
-| **Quarantined** (`flagged`) | Flagged by the provider or quarantined by an operator; excluded from routing until restored |
+| **Quarantined** (`flagged`) | Quarantined by an operator; excluded from routing until restored. A provider-triggered quarantine (below) only affects that provider |
 | **Off** (`off`) | Every provider on the account is turned off on the [Models page](#models); it stays signed in and gets no traffic |
 
-An explicit Antigravity Terms of Service suspension (`403`) quarantines the affected account when detected during generation, Kickstart, or quota polling. The quarantine survives a restart and other accounts remain available. Re-authentication updates the credential; wait for Google to lift the suspension before restoring the account to rotation.
+An explicit Antigravity Terms of Service suspension (`403`) quarantines only the Antigravity providers on the affected account (`google-antigravity` and `antigravity-agy`, the same Google service) when detected during generation, Kickstart, or quota polling. Sibling providers on the same account — Codex, Ollama, OpenCode Zen — keep serving, and the account itself is not quarantined. The provider quarantine survives a restart and re-authentication; wait for Google to lift the suspension, then use **Lift provider quarantine** (account menu or detail) to restore that provider. Quarantining an account by hand from the dashboard still takes the whole account out of rotation until restored.
 
 | Routing state | Meaning |
 |---|---|

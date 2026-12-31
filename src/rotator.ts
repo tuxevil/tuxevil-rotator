@@ -9,6 +9,7 @@ import {
   type AntigravitySanction,
   type AccountTier,
   type Config,
+  type ProviderQuarantine,
   type HealthScoreBreakdown,
   type ModelQuota,
   type ModelRotationState,
@@ -240,6 +241,16 @@ function nextUtcDayStartMs(now = Date.now()): number {
 function projectModelKey(projectId: string, modelKey: string): string {
   return `${projectId}::${modelKey}`;
 }
+
+/**
+ * Both Antigravity frontends talk to the same Google service/account, so a
+ * Terms of Service sanction observed through either one quarantines both —
+ * but never sibling providers such as openai-codex.
+ */
+const ANTIGRAVITY_FAMILY_PROVIDERS: readonly string[] = [
+  DEFAULT_PROVIDER,
+  ANTIGRAVITY_AGY_PROVIDER_ID,
+];
 
 const REQUEST_QUEUE_TIMEOUT_MS = 300_000;
 // Node clamps delays above the signed 32-bit millisecond limit to 1ms. Long
@@ -946,6 +957,7 @@ export class AccountRotator {
 
     try {
       let prunedDeprecatedModels = false;
+      let migratedProviderQuarantines = false;
       dynamicCatalog.restoreDiscoveredQuotaPools(state.dynamicModelQuotaPools);
       dynamicCatalog.restorePersistedModelOwnership(
         state.dynamicModelOwnership,
@@ -1050,15 +1062,48 @@ export class AccountRotator {
           account.quotaExhaustedAt = saved.quotaExhaustedAt;
           account.disabled = saved.disabled;
           account.flagged = saved.flagged ?? false;
-          if (account.flagged) {
-            const sanction = saved.antigravitySanction;
-            account.antigravitySanction = sanction;
-            account.lastError = sanction ? antigravityQuarantineReason(sanction.operation) : saved.flagReason ?? null;
+          if (saved.quarantinedProviders) {
+            for (const [providerId, entry] of Object.entries(saved.quarantinedProviders)) {
+              if (entry && typeof entry.reason === "string" && entry.reason &&
+                typeof entry.quarantinedAt === "number" && Number.isFinite(entry.quarantinedAt)) {
+                (account.quarantinedProviders ??= {})[providerId] = entry;
+              }
+            }
+          }
+          const legacyToSQuarantine = account.flagged &&
+            Boolean(saved.antigravitySanction || saved.flagReason?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX));
+          if (legacyToSQuarantine) {
+            // Legacy whole-account ToS quarantine: narrow it to the Antigravity
+            // providers so sibling credentials (Codex, Ollama, …) serve again.
+            const at = typeof saved.flaggedAt === "number" && Number.isFinite(saved.flaggedAt) && saved.flaggedAt > 0
+              ? saved.flaggedAt
+              : Date.now();
+            const entry: ProviderQuarantine = {
+              reason: saved.antigravitySanction
+                ? antigravityQuarantineReason(saved.antigravitySanction.operation)
+                : saved.flagReason ?? antigravityQuarantineReason("generation"),
+              quarantinedAt: at,
+              ...(saved.antigravitySanction ? { sanction: saved.antigravitySanction } : {}),
+            };
+            const targets = ANTIGRAVITY_FAMILY_PROVIDERS.filter((pid) => hasCredential(account.config, pid));
+            for (const pid of targets.length > 0 ? targets : [DEFAULT_PROVIDER]) {
+              (account.quarantinedProviders ??= {})[pid] ??= entry;
+            }
+            account.flagged = false;
+            delete account.flaggedAt;
+            account.lastError = null;
+            migratedProviderQuarantines = true;
+          } else if (account.flagged) {
+            account.lastError = saved.flagReason ?? null;
             if (typeof saved.flaggedAt === "number" && Number.isFinite(saved.flaggedAt) && saved.flaggedAt > 0) {
               account.flaggedAt = saved.flaggedAt;
             }
           } else {
             delete account.flaggedAt;
+          }
+          this.expandAntigravityQuarantineToFamily(account);
+          for (const providerId of Object.keys(account.quarantinedProviders ?? {})) {
+            this.applyProviderQuarantineBlock(account, providerId, false);
           }
           account.allowFreshWindowStartsOverride =
             saved.allowFreshWindowStartsOverride ?? false;
@@ -1118,7 +1163,7 @@ export class AccountRotator {
       if (prunedDeprecatedModels) {
         this.log("Pruned persisted state for deprecated Antigravity models");
       }
-      if (prunedDeprecatedModels || prunedExpiredCooldowns) {
+      if (prunedDeprecatedModels || prunedExpiredCooldowns || migratedProviderQuarantines) {
         this.scheduleStateSave();
       }
     } catch {
@@ -1311,7 +1356,9 @@ export class AccountRotator {
         flagged: account.flagged,
         ...(account.flagged && account.flaggedAt ? { flaggedAt: account.flaggedAt } : {}),
         flagReason: account.flagged ? account.lastError : null,
-        antigravitySanction: account.flagged ? account.antigravitySanction : undefined,
+        ...(account.quarantinedProviders && Object.keys(account.quarantinedProviders).length > 0
+          ? { quarantinedProviders: account.quarantinedProviders }
+          : {}),
         allowFreshWindowStartsOverride: account.allowFreshWindowStartsOverride,
         ...(account.quota.length > 0
           ? {
@@ -1611,7 +1658,8 @@ export class AccountRotator {
           this.markFlagged(acc, reason, options),
         reportQuotaPollFlag: (acc, statusCode, errorText) =>
           this.reportQuotaPollFlag(acc, statusCode, errorText),
-        quarantineAccountAfterForbidden: (acc, sanction) => this.quarantineAccountAfterForbidden(acc, sanction),
+        quarantineAccountAfterForbidden: (acc, sanction, providerId) =>
+          this.quarantineAccountAfterForbidden(acc, sanction, providerId),
         markProviderInvalid: (acc, providerId, reason) =>
           this.markProviderInvalid(acc, providerId, reason),
         setProviderCooldown: (acc, providerId, durationMs) =>
@@ -1630,6 +1678,8 @@ export class AccountRotator {
         if (this.isProviderOffForAccount(account, pid)) continue;
         const providerQuotaCtx: QuotaFetchContext = {
           ...quotaCtx,
+          quarantineAccountAfterForbidden: (acc, sanction) =>
+            this.quarantineAccountAfterForbidden(acc, sanction, pid),
           reportQuotaPollFlag: (acc, statusCode, errorText) =>
             this.reportQuotaPollFlag(acc, statusCode, errorText, "quota-poll", pid),
           refreshMode: pid === ANTIGRAVITY_AGY_PROVIDER_ID ? agyRefreshMode : undefined,
@@ -5677,7 +5727,7 @@ export class AccountRotator {
     const wasFlagged = account.flagged;
     account.flagged = true;
     if (!wasFlagged || !account.flaggedAt) account.flaggedAt = Date.now();
-    if (!account.antigravitySanction && !account.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX)) {
+    if (!account.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX)) {
       account.lastError = reason;
     }
     this.reconcileDynamicCatalog();
@@ -5686,13 +5736,75 @@ export class AccountRotator {
     return true;
   }
 
-  /** Takes one account out of rotation after an explicit ToS sanction. */
-  async quarantineAccountAfterForbidden(account: AccountRuntime, sanction: AntigravitySanction): Promise<void> {
-    if (account.antigravitySanction) return;
-    account.flagged = true;
-    if (!account.flaggedAt) account.flaggedAt = Date.now();
-    account.antigravitySanction = sanction;
-    account.lastError = antigravityQuarantineReason(sanction.operation);
+  /** True when a provider-triggered quarantine blocks this provider. */
+  isProviderQuarantined(account: AccountRuntime, providerId: string): boolean {
+    return Boolean(account.quarantinedProviders?.[providerId]);
+  }
+
+  /**
+   * Materialize a provider quarantine into the routing block used everywhere
+   * (`invalidProviders` + cleared token). The persistent record lives in
+   * `quarantinedProviders`; this keeps every existing provider-scoped
+   * eligibility check working without touching sibling providers.
+   */
+  private applyProviderQuarantineBlock(
+    account: AccountRuntime,
+    providerId: string,
+    invalidateWorker = true,
+  ): void {
+    const quarantine = account.quarantinedProviders?.[providerId];
+    if (!quarantine) return;
+    account.invalidProviders ??= {};
+    account.invalidProviders[providerId] = quarantine.reason;
+    account.providerTokens ??= {};
+    account.providerTokens[providerId] = { accessToken: null, tokenExpires: 0 };
+    if (invalidateWorker && providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+      getAgyLanguageServerManager().invalidateAccountWorker(account, quarantine.reason);
+    }
+  }
+
+  /** An Antigravity sanction covers both Antigravity frontends on the account. */
+  private expandAntigravityQuarantineToFamily(account: AccountRuntime): void {
+    const existing = ANTIGRAVITY_FAMILY_PROVIDERS
+      .map((pid) => account.quarantinedProviders?.[pid])
+      .find(Boolean);
+    if (!existing) return;
+    for (const pid of ANTIGRAVITY_FAMILY_PROVIDERS) {
+      if (!account.quarantinedProviders?.[pid] && hasCredential(account.config, pid)) {
+        (account.quarantinedProviders ??= {})[pid] = { ...existing };
+      }
+    }
+  }
+
+  /**
+   * Takes only the flagging Antigravity service out of rotation after an
+   * explicit ToS sanction. Sibling providers on the same account (Codex,
+   * Ollama, …) keep serving — the account itself is not flagged.
+   */
+  async quarantineAccountAfterForbidden(
+    account: AccountRuntime,
+    sanction: AntigravitySanction,
+    providerId?: string,
+  ): Promise<void> {
+    const entry: ProviderQuarantine = {
+      reason: antigravityQuarantineReason(sanction.operation),
+      quarantinedAt: Date.now(),
+      sanction,
+    };
+    const targets = ANTIGRAVITY_FAMILY_PROVIDERS.filter((pid) => hasCredential(account.config, pid));
+    if (providerId && ANTIGRAVITY_FAMILY_PROVIDERS.includes(providerId) && !targets.includes(providerId)) {
+      targets.push(providerId);
+    }
+    if (targets.length === 0) targets.push(DEFAULT_PROVIDER);
+    account.quarantinedProviders ??= {};
+    const newlyTargets: string[] = [];
+    for (const pid of targets) {
+      if (!account.quarantinedProviders[pid]) {
+        account.quarantinedProviders[pid] = entry;
+        newlyTargets.push(pid);
+      }
+    }
+    for (const pid of targets) this.applyProviderQuarantineBlock(account, pid);
     this.recordProviderAccountActivity(account, primaryProviderId(account.config));
     if (hasCredential(account.config, ANTIGRAVITY_AGY_PROVIDER_ID)) {
       this.recordProviderAccountActivity(account, AGY_QUOTA_POOL_CLAUDE);
@@ -5701,7 +5813,9 @@ export class AccountRotator {
     this.reconcileDynamicCatalog();
     this.requestWaiterDrain();
     const { httpStatus, operation, googleStatus, googleReason } = sanction;
-    this.log(`${account.config.email}: quarantined after ${httpStatus} operation=${operation}${googleStatus ? ` googleStatus=${googleStatus}` : ""}${googleReason ? ` googleReason=${googleReason}` : ""}`, "warn");
+    if (newlyTargets.length > 0) {
+      this.log(`${account.config.email}: ${newlyTargets.join("+")} quarantined after ${httpStatus} operation=${operation}${googleStatus ? ` googleStatus=${googleStatus}` : ""}${googleReason ? ` googleReason=${googleReason}` : ""} (sibling providers unaffected)`, "warn");
+    }
     await this.flushPendingStateSave();
   }
 
@@ -5713,7 +5827,15 @@ export class AccountRotator {
     delete account.flaggedAt;
     account.consecutiveErrors = 0;
     account.lastError = null;
-    delete account.antigravitySanction;
+    for (const providerId of Object.keys(account.quarantinedProviders ?? {})) {
+      if (account.invalidProviders) {
+        delete account.invalidProviders[providerId];
+        if (Object.keys(account.invalidProviders).length === 0) {
+          delete account.invalidProviders;
+        }
+      }
+    }
+    delete account.quarantinedProviders;
     this.reconcileDynamicCatalog();
     await this.saveState();
     this.log(`${email}: restored by operator`, "warn");
@@ -6045,7 +6167,7 @@ export class AccountRotator {
     signal?: AbortSignal,
     options?: { force?: boolean },
   ): Promise<void> {
-    if (account.disabled || account.flagged) return;
+    if (account.disabled || account.flagged || account.quarantinedProviders?.[providerId]) return;
     if (this.quotaPollingStopped && !options?.force) return;
     const adapter = getProviderAdapter(providerId);
     if (!adapter.prepareSession) return;
@@ -6054,7 +6176,7 @@ export class AccountRotator {
         signal,
         log: (message) => this.log(message),
         quarantineAccountAfterForbidden: (acc, sanction) =>
-          this.quarantineAccountAfterForbidden(acc, sanction),
+          this.quarantineAccountAfterForbidden(acc, sanction, providerId),
       });
     } catch {
       // Non-fatal: generation proceeds unless the session check itself flagged the account.
@@ -6387,6 +6509,12 @@ export class AccountRotator {
       return {
         reason: "provider-ineligible",
         detail: `account has no ${providerId} credential for this provider pool`,
+      };
+    }
+    if (account.quarantinedProviders?.[providerId]) {
+      return {
+        reason: "provider-ineligible",
+        detail: `${providerId} is quarantined by the provider`,
       };
     }
     if (account.invalidProviders?.[providerId]) {
@@ -6906,10 +7034,10 @@ export class AccountRotator {
         lastUsed: a.lastUsed,
         lastError: a.lastError,
         ...(a.flagged && a.flaggedAt ? { flaggedAt: a.flaggedAt } : {}),
-        antigravitySanction: a.flagged ? a.antigravitySanction : undefined,
         consecutiveErrors: a.consecutiveErrors,
         hasValidToken: !!(a.accessToken && a.tokenExpires > now),
         invalidProviders: a.invalidProviders,
+        quarantinedProviders: a.quarantinedProviders,
         providerCooldowns: a.providerCooldowns,
         ...(a.disabledProviders?.length
           ? { disabledProviders: [...a.disabledProviders] }
@@ -7264,7 +7392,7 @@ export class AccountRotator {
         tier: normalizedConfig.tier || existing.config.tier || "unknown",
       };
       const keepQuarantine = existing.flagged &&
-        (existing.antigravitySanction || existing.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX));
+        Boolean(existing.lastError?.startsWith(ANTIGRAVITY_QUARANTINE_PREFIX));
       existing.disabled = false;
       if (!keepQuarantine) {
         existing.flagged = false;
@@ -7300,6 +7428,12 @@ export class AccountRotator {
       }
       if (updatedProviders.has(ANTIGRAVITY_AGY_PROVIDER_ID)) {
         getAgyLanguageServerManager().invalidateAccountWorker(existing, "re-authenticated");
+      }
+      // Re-authentication updates the credential but never lifts a provider
+      // quarantine: re-apply the block cleared above for quarantined providers.
+      this.expandAntigravityQuarantineToFamily(existing);
+      for (const providerId of Object.keys(existing.quarantinedProviders ?? {})) {
+        this.applyProviderQuarantineBlock(existing, providerId, false);
       }
       this.config.accounts[existingIndex] = existing.config;
       this.log(`${normalizedConfig.email}: account updated via hosted login`);
@@ -7395,13 +7529,18 @@ export class AccountRotator {
           const nextDisabled = account.disabledProviders.filter((id) => id !== providerId);
           account.disabledProviders = nextDisabled.length > 0 ? nextDisabled : undefined;
         }
+        if (account.quarantinedProviders) {
+          delete account.quarantinedProviders[providerId];
+          if (Object.keys(account.quarantinedProviders).length === 0) {
+            delete account.quarantinedProviders;
+          }
+        }
         if (providerId === DEFAULT_PROVIDER) {
           account.accessToken = null;
           account.tokenExpires = 0;
           delete account.tokenScopes;
           delete account.aicodeEligibility;
           delete account.aicodeState;
-          delete account.antigravitySanction;
         }
         this.reconcileDynamicCatalog();
         await removeAccountFromConfig(email, providerId);
@@ -7780,6 +7919,14 @@ export class AccountRotator {
         error: `Antigravity.app never sends warm-up requests; set ${GOOGLE_KICKSTART_ENV} to opt in`,
       };
     }
+    if (account.quarantinedProviders?.[target.providerId]) {
+      return {
+        ok: false,
+        status: 409,
+        upstreamModel: target.upstreamModel,
+        error: `${target.providerId} is quarantined by the provider`,
+      };
+    }
     if (account.invalidProviders?.[target.providerId]) {
       return {
         ok: false,
@@ -7950,7 +8097,7 @@ export class AccountRotator {
         }
       }
 
-      if (account.flagged || account.disabled ||
+      if (account.flagged || account.disabled || account.invalidProviders?.[target.providerId] ||
           getCredentialGeneration(account, target.providerId) !== generation) {
         return { ok: false, status: 409, upstreamModel, error: "account changed during kickstart" };
       }
@@ -7985,7 +8132,7 @@ export class AccountRotator {
         if (sanction) {
           this.kickstartDeniedUntil.delete(denialKey);
           this.reportQuotaPollFlag(account, sanction.httpStatus, errorText, upstreamModel, target.providerId);
-          await this.quarantineAccountAfterForbidden(account, sanction);
+          await this.quarantineAccountAfterForbidden(account, sanction, target.providerId);
           return { ok: false, status: sanction.httpStatus, upstreamModel, error: antigravityQuarantineReason(sanction.operation) };
         }
         const failure = describeKickstartAuthFailure(response.status, upstreamModel, errorText);

@@ -303,6 +303,9 @@ export function accountMenuItems(account: DashboardAccount, options: { includeOp
   }
   if (account.status === "disabled") items.push({ label: "Re-enable", icon: "play", onSelect: () => void actions.enable(account.email) });
   if (account.status === "flagged") items.push({ label: "Restore to rotation", icon: "play", onSelect: () => void actions.restore(account.email) });
+  if (account.status !== "flagged" && Object.keys(account.quarantinedProviders ?? {}).length > 0) {
+    items.push({ label: "Lift provider quarantine", icon: "play", onSelect: () => void actions.restore(account.email) });
+  }
   if (account.status !== "disabled") items.push({ label: "Disable", icon: "pause", onSelect: () => void actions.disable(account.email) });
   if (account.status !== "flagged") items.push({ label: "Quarantine", icon: "shield", onSelect: () => void actions.quarantine(account.email) });
   items.push(

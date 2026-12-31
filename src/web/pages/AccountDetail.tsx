@@ -291,11 +291,14 @@ function ErrorBlock({
 }
 
 function ProviderProblems({ account }: { account: DashboardAccount }): JSX.Element | null {
-  const invalid = Object.entries(account.invalidProviders || {});
+  const quarantined = Object.entries(account.quarantinedProviders || {});
+  const invalid = Object.entries(account.invalidProviders || {}).filter(
+    ([provider]) => !account.quarantinedProviders?.[provider],
+  );
   const cooldowns = Object.entries(account.providerCooldowns || {}).filter(([, until]) => until > now.value);
   const modelCooldowns = Object.entries(account.cooldownsByModel || {}).filter(([, until]) => until > now.value);
   const turnedOff = account.disabledProviders ?? [];
-  if (invalid.length === 0 && cooldowns.length === 0 && modelCooldowns.length === 0 && turnedOff.length === 0) return null;
+  if (quarantined.length === 0 && invalid.length === 0 && cooldowns.length === 0 && modelCooldowns.length === 0 && turnedOff.length === 0) return null;
   return (
     <section class="callout tone-warn">
       <Icon name="clock" size={16} />
@@ -308,6 +311,31 @@ function ProviderProblems({ account }: { account: DashboardAccount }): JSX.Eleme
         {cooldowns.map(([provider, until]) => (
           <div key={`p-${provider}`}>
             <strong>{providerLabel(provider)}</strong> paused for <Countdown until={until} />
+          </div>
+        ))}
+        {quarantined.map(([provider, quarantine], index) => (
+          <div key={`q-${provider}`}>
+            <strong>{providerLabel(provider)}</strong> quarantined by the provider
+            {quarantine.quarantinedAt ? (
+              <>
+                {" "}since{" "}
+                <time dateTime={new Date(quarantine.quarantinedAt).toISOString()}>
+                  {formatDateTime(quarantine.quarantinedAt)}
+                </time>{" "}
+                (<RelativeTime ts={quarantine.quarantinedAt} />)
+              </>
+            ) : null}
+            : {masker.value.text(quarantine.reason)}
+            <div class="callout-hint">
+              Only this provider is out of rotation; the account's other providers keep serving. Restore lifts the quarantine once the provider has lifted its suspension.
+            </div>
+            {index === 0 && (
+              <div style={{ marginTop: "6px" }}>
+                <AsyncButton size="sm" variant="primary" icon="play" onClick={() => actions.restore(account.email)}>
+                  Lift provider quarantine
+                </AsyncButton>
+              </div>
+            )}
           </div>
         ))}
         {invalid.map(([provider, reason]) => (

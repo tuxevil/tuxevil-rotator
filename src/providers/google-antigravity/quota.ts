@@ -856,13 +856,13 @@ export async function fetchProviderQuota(
     const sanction = parseAntigravityAccountSanction(DEFAULT_PROVIDER, operation, status, errorText);
     if (!sanction || !ctx.quarantineAccountAfterForbidden || !isCurrentGeneration()) return false;
     ctx.reportQuotaPollFlag(account, status, errorText);
-    await ctx.quarantineAccountAfterForbidden(account, sanction);
+    await ctx.quarantineAccountAfterForbidden(account, sanction, DEFAULT_PROVIDER);
     return true;
   };
 
   try {
     await fetchOAuthUserInfo(account, isCurrentGeneration);
-    if (!isCurrentGeneration() || account.flagged) return;
+    if (!isCurrentGeneration() || account.flagged || account.quarantinedProviders?.[DEFAULT_PROVIDER]) return;
 
     await refreshLoadCodeAssistIfNeeded(
       account,
@@ -870,7 +870,7 @@ export async function fetchProviderQuota(
       isCurrentGeneration,
       quarantineIfSanction,
     );
-    if (!isCurrentGeneration() || account.flagged) return;
+    if (!isCurrentGeneration() || account.flagged || account.quarantinedProviders?.[DEFAULT_PROVIDER]) return;
 
     const ccpaBase = ANTIGRAVITY_ENDPOINTS[0]?.replace(/\/+$/, "");
     const modelsUrl = ccpaBase && ccpaBase !== "https://daily-cloudcode-pa.googleapis.com"
@@ -950,7 +950,7 @@ export async function fetchProviderQuota(
       isCurrentGeneration,
       quarantineIfSanction,
     );
-    if (!isCurrentGeneration() || account.flagged) return;
+    if (!isCurrentGeneration() || account.flagged || account.quarantinedProviders?.[DEFAULT_PROVIDER]) return;
 
     await fetchAntigravityUserInfo(
       account,
@@ -959,7 +959,7 @@ export async function fetchProviderQuota(
       isCurrentGeneration,
       quarantineIfSanction,
     );
-    if (!isCurrentGeneration() || account.flagged) return;
+    if (!isCurrentGeneration() || account.flagged || account.quarantinedProviders?.[DEFAULT_PROVIDER]) return;
 
     await refreshListExperimentsIfNeeded(
       account,
@@ -967,10 +967,10 @@ export async function fetchProviderQuota(
       isCurrentGeneration,
       quarantineIfSanction,
     );
-    if (!isCurrentGeneration() || account.flagged) return;
+    if (!isCurrentGeneration() || account.flagged || account.quarantinedProviders?.[DEFAULT_PROVIDER]) return;
 
     await maybeShadowFetchAicodeConfig(account, isCurrentGeneration);
-    if (!isCurrentGeneration() || account.flagged) return;
+    if (!isCurrentGeneration() || account.flagged || account.quarantinedProviders?.[DEFAULT_PROVIDER]) return;
 
     if (shouldShadowAicodeQuotaStatus(account)) {
       // Shadow-only, like Antigravity.app: the result never replaces CCPA quota.
@@ -983,7 +983,7 @@ export async function fetchProviderQuota(
     }
 
     await completeAgySessionCycle(account, isCurrentGeneration);
-    if (!isCurrentGeneration() || account.flagged) return;
+    if (!isCurrentGeneration() || account.flagged || account.quarantinedProviders?.[DEFAULT_PROVIDER]) return;
 
     const oldQuota = account.quota || [];
     const poolOverrides = buildSummaryModelPoolMap(data, summary);

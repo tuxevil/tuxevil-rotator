@@ -1,6 +1,6 @@
 import { describe, it, before, after, afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -1079,28 +1079,30 @@ describe("v2 routing and status", () => {
         await rotator.pollAccountQuota(account);
       }
       assert.equal(calls.length, expectedInitialCalls, "no additional calls to the provider after a sanction");
-      assert.equal(account.flagged, true);
-      assert.equal(typeof account.flaggedAt, "number");
-      assert.ok(account.flaggedAt > 0, "records ban detection timestamp");
-      assert.equal(account.invalidProviders?.["google-antigravity"], undefined);
-      assert.match(account.lastError, new RegExp(`^Quarantined after 403 \\(${source}\\): .*violation of Terms of Service`));
-      assert.deepEqual(account.antigravitySanction, { operation: source, httpStatus: 403, googleStatus: "PERMISSION_DENIED" });
+      assert.equal(account.flagged, false, "a provider sanction must not flag the whole account");
+      const quarantine = account.quarantinedProviders?.["google-antigravity"];
+      assert.ok(quarantine, "google-antigravity is quarantined");
+      assert.equal(typeof quarantine.quarantinedAt, "number");
+      assert.ok(quarantine.quarantinedAt > 0, "records ban detection timestamp");
+      assert.match(quarantine.reason, new RegExp(`^Quarantined after 403 \\(${source}\\): .*violation of Terms of Service`));
+      assert.deepEqual(quarantine.sanction, { operation: source, httpStatus: 403, googleStatus: "PERMISSION_DENIED" });
+      assert.equal(account.invalidProviders?.["google-antigravity"], quarantine.reason, "the quarantined provider is blocked");
       const saved = JSON.parse(readFileSync(join(testDir, "state.json"), "utf-8"));
-      assert.equal(saved.accounts[email].flagged, true, "quarantine is written before the request completes");
-      assert.equal(saved.accounts[email].flaggedAt, account.flaggedAt);
-      assert.equal(saved.accounts[email].flagReason, account.lastError);
-      assert.deepEqual(saved.accounts[email].antigravitySanction, account.antigravitySanction);
+      assert.equal(saved.accounts[email].flagged, false, "quarantine is written before the request completes");
+      assert.equal(saved.accounts[email].flaggedAt, undefined);
+      assert.equal(saved.accounts[email].flagReason, null);
+      assert.deepEqual(saved.accounts[email].quarantinedProviders?.["google-antigravity"], quarantine);
 
       const restarted = new AccountRotator(config) as any;
       restarted.stopQuotaPolling();
-      assert.equal(restarted.accounts[0].flagged, true);
-      assert.equal(restarted.accounts[0].flaggedAt, account.flaggedAt);
-      assert.equal(restarted.getStatus().accounts[0].flaggedAt, account.flaggedAt);
-      assert.equal(restarted.accounts[0].lastError, account.lastError);
-      assert.deepEqual(restarted.accounts[0].antigravitySanction, account.antigravitySanction);
+      assert.equal(restarted.accounts[0].flagged, false);
+      assert.deepEqual(restarted.accounts[0].quarantinedProviders?.["google-antigravity"], quarantine);
+      assert.equal(restarted.accounts[0].invalidProviders?.["google-antigravity"], quarantine.reason);
+      assert.deepEqual(restarted.getStatus().accounts[0].quarantinedProviders?.["google-antigravity"], quarantine);
+      assert.equal(restarted.getStatus().accounts[0].flaggedAt, undefined);
       assert.equal(restarted.getStatus().protectivePauseRemaining, 0);
       restarted.recordRequest(restarted.accounts[0], "gemini-3.8-flash-tiered", "google-antigravity");
-      assert.equal(restarted.accounts[0].lastError, account.lastError, "an already in-flight success keeps the reason");
+      assert.deepEqual(restarted.accounts[0].quarantinedProviders?.["google-antigravity"], quarantine, "an already in-flight success keeps the quarantine");
       await restarted.pollAccountQuota(restarted.accounts[0]);
       assert.equal((await restarted.kickstartTimerForAccount(email, "gemini")).status, 409);
       assert.equal(calls.length, expectedInitialCalls, "restart prevents new requests to the quarantined account");
@@ -1112,16 +1114,102 @@ describe("v2 routing and status", () => {
       if (source === "kickstart") {
         t.mock.method(restarted, "pollAllQuotas", async () => {});
         await restarted.addOrUpdateAccount({ ...config.accounts![0], refreshToken: "new-refresh-token" });
-        assert.equal(restarted.getStatus().accounts[0].status, "flagged", "OAuth login cannot lift a provider sanction");
-        assert.equal(restarted.getStatus().accounts[0].flaggedAt, account.flaggedAt, "OAuth login preserves original ban timestamp");
+        assert.notEqual(restarted.getStatus().accounts[0].status, "flagged", "OAuth login cannot lift a provider sanction");
+        assert.deepEqual(restarted.accounts[0].quarantinedProviders?.["google-antigravity"], quarantine, "OAuth login preserves the provider quarantine");
+        assert.equal(restarted.accounts[0].invalidProviders?.["google-antigravity"], quarantine.reason, "the quarantined provider stays blocked after re-authentication");
         assert.equal(await restarted.restoreAccount(email), true);
         assert.equal(restarted.accounts[0].flagged, false, "explicit restore clears the local quarantine");
-        assert.equal(restarted.accounts[0].flaggedAt, undefined);
-        assert.equal(restarted.getStatus().accounts[0].flaggedAt, undefined);
-        assert.equal(restarted.accounts[0].antigravitySanction, undefined);
+        assert.equal(restarted.accounts[0].quarantinedProviders, undefined);
+        assert.equal(restarted.accounts[0].invalidProviders?.["google-antigravity"], undefined);
+        assert.equal(restarted.getStatus().accounts[0].quarantinedProviders, undefined);
       }
     });
   }
+
+  it("keeps Codex routing on an Antigravity-quarantined dual account and migrates legacy flagged state", async () => {
+    const config = makeConfig();
+    config.accounts = [
+      {
+        email: "dual-codex@example.com",
+        credentials: [
+          { provider: "google-antigravity", refreshToken: "g", projectId: "pg" },
+          { provider: "openai-codex", refreshToken: "c", providerAccountId: "c1" },
+        ],
+        tier: "pro",
+      },
+      {
+        email: "google-only@example.com",
+        credentials: [{ provider: "google-antigravity", refreshToken: "g2", projectId: "pg2" }],
+        tier: "pro",
+      },
+    ];
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    advertiseGoogleModelForRotator(rotator, "gemini-3.8-flash-tiered");
+    rotator.setCodexModels(["gpt-6.1-terra"]);
+    rotator.ensureValidTokenForProvider = async () => {};
+    const { accessEvidenceStore } = await import("../src/access-evidence.js");
+    accessEvidenceStore().declarePlan(rotator.accounts[0].config, "openai-codex", "plus");
+    const account = rotator.accounts[0];
+    account.quota = [
+      { modelKey: "openai-codex", displayName: "Codex", providerId: "openai-codex", percentRemaining: 100, resetTime: null, timerType: "7d" },
+      { modelKey: "gemini", displayName: "Gemini", providerId: "google-antigravity", percentRemaining: 100, resetTime: null, timerType: "7d" },
+    ];
+
+    await rotator.quarantineAccountAfterForbidden(account, {
+      operation: "generation",
+      httpStatus: 403,
+      googleStatus: "PERMISSION_DENIED",
+      googleReason: "TOS_VIOLATION",
+    }, "google-antigravity");
+
+    assert.equal(account.flagged, false, "a provider sanction must not flag the whole account");
+    assert.ok(account.quarantinedProviders?.["google-antigravity"], "google-antigravity is quarantined");
+    assert.equal(account.quarantinedProviders?.["openai-codex"], undefined, "Codex is not quarantined");
+    assert.equal(account.invalidProviders?.["openai-codex"], undefined, "Codex credential stays valid");
+
+    const codexAccount = await rotator.getActiveAccount("gpt-6.1-terra", undefined, "openai-codex");
+    assert.equal(codexAccount?.config.email, "dual-codex@example.com", "Codex keeps routing on the quarantined account");
+    rotator.finishRequest(codexAccount, "gpt-6.1-terra", "openai-codex");
+
+    const googleAccount = await rotator.getActiveAccount("gemini-3.8-flash-tiered", undefined, "google-antigravity");
+    assert.equal(googleAccount?.config.email, "google-only@example.com", "Antigravity routes skip the quarantined account");
+    rotator.finishRequest(googleAccount, "gemini-3.8-flash-tiered", "google-antigravity");
+
+    // Legacy whole-account state (flagged + antigravitySanction) migrates to a
+    // provider-scoped quarantine on load, so Codex resumes without a restore.
+    await rotator.flushPendingStateSave();
+    const statePath = join(testDir, "state.json");
+    const legacy = JSON.parse(readFileSync(statePath, "utf-8"));
+    const legacyEntry = legacy.accounts["dual-codex@example.com"];
+    const quarantinedAt = legacyEntry.quarantinedProviders["google-antigravity"].quarantinedAt;
+    legacy.accounts["dual-codex@example.com"] = {
+      ...legacyEntry,
+      flagged: true,
+      flaggedAt: quarantinedAt,
+      flagReason: legacyEntry.quarantinedProviders["google-antigravity"].reason,
+      antigravitySanction: { operation: "generation", httpStatus: 403, googleStatus: "PERMISSION_DENIED", googleReason: "TOS_VIOLATION" },
+      quarantinedProviders: undefined,
+    };
+    writeFileSync(statePath, JSON.stringify(legacy));
+
+    const restarted = new AccountRotator(config) as any;
+    restarted.stopQuotaPolling();
+    restarted.setCodexModels(["gpt-6.1-terra"]);
+    restarted.ensureValidTokenForProvider = async () => {};
+    const migrated = restarted.accounts[0];
+    assert.equal(migrated.flagged, false, "legacy flagged sanction migrates off the whole account");
+    assert.equal(migrated.flaggedAt, undefined);
+    assert.equal(migrated.quarantinedProviders?.["google-antigravity"]?.quarantinedAt, quarantinedAt);
+    assert.equal(migrated.quarantinedProviders?.["google-antigravity"]?.sanction?.googleReason, "TOS_VIOLATION");
+    assert.equal(migrated.quarantinedProviders?.["openai-codex"], undefined);
+    assert.match(migrated.invalidProviders?.["google-antigravity"] ?? "", /^Quarantined after 403/);
+
+    accessEvidenceStore().declarePlan(migrated.config, "openai-codex", "plus");
+    const migratedCodex = await restarted.getActiveAccount("gpt-6.1-terra", undefined, "openai-codex");
+    assert.equal(migratedCodex?.config.email, "dual-codex@example.com", "Codex routing resumes after migration");
+    restarted.finishRequest(migratedCodex, "gpt-6.1-terra", "openai-codex");
+  });
 
   it("uses the Antigravity reset duration for a kickstart 429 on one pool", async () => {
     const originalFetch = globalThis.fetch;
@@ -2786,7 +2874,7 @@ describe("v2 routing and status", () => {
       );
       assert.equal(rotator.pickBestModelAccount(googlePool, Date.now(), -1), null);
 
-      // Antigravity ToS sanction quarantines the whole account (real rotator).
+      // Antigravity ToS sanction quarantines only the Antigravity provider (real rotator).
       tosMode = true;
       delete account.invalidProviders;
       account.inFlightRequests = 0;
@@ -2800,8 +2888,18 @@ describe("v2 routing and status", () => {
         async () => "unreachable",
       );
       assert.equal(hits, 2, `ToS request reached upstream: ${JSON.stringify(tosOutcome).slice(0, 200)}`);
-      assert.equal(account.flagged, true, "ToS sanction quarantines the account");
-      assert.match(account.lastError ?? "", /^Quarantined after 403 \(generation\): .*violation of Terms of Service/);
+      assert.equal(account.flagged, false, "ToS sanction must not flag the whole account");
+      const tosQuarantine = account.quarantinedProviders?.["google-antigravity"];
+      assert.ok(tosQuarantine, "google-antigravity is quarantined after the ToS sanction");
+      assert.match(tosQuarantine.reason, /^Quarantined after 403 \(generation\): .*violation of Terms of Service/);
+      assert.equal(account.invalidProviders?.["google-antigravity"], tosQuarantine.reason);
+      assert.equal(account.invalidProviders?.ollama, undefined, "ollama credential stays valid after the ToS sanction");
+      assert.equal(
+        rotator.pickBestModelAccount("session", Date.now(), -1)?.config.email,
+        "dual-403@example.com",
+        "sibling Ollama pool remains eligible after the ToS sanction",
+      );
+      assert.equal(rotator.pickBestModelAccount(googlePool, Date.now(), -1), null);
     } finally {
       endpoints.splice(0, endpoints.length, ...savedEndpoints);
       await new Promise<void>((resolve) => upstream.close(() => resolve()));

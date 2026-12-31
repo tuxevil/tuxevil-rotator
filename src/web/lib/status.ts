@@ -55,7 +55,7 @@ export const ACCOUNT_STATUS: Record<AccountState, StatusMeta> = {
     label: "Quarantined",
     tone: "bad",
     description:
-      "Flagged by the provider or quarantined by an operator. Excluded from routing until restored.",
+      "Quarantined by an operator; excluded from routing until restored. Provider-triggered quarantines only affect that provider.",
   },
   off: {
     label: "Off",
@@ -98,6 +98,7 @@ export function isCooling(account: { status: AccountState }): boolean {
 export function needsAttention(account: {
   status: AccountState;
   invalidProviders?: Record<string, string>;
+  quarantinedProviders?: Record<string, unknown>;
   authWarning?: { code: string } | null;
 }): boolean {
   return (
@@ -105,6 +106,7 @@ export function needsAttention(account: {
     account.status === "disabled" ||
     account.status === "flagged" ||
     Object.keys(account.invalidProviders ?? {}).length > 0 ||
+    Object.keys(account.quarantinedProviders ?? {}).length > 0 ||
     Boolean(account.authWarning)
   );
 }

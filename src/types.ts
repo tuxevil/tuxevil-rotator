@@ -635,6 +635,19 @@ export interface AntigravitySanction {
   googleReason?: string;
 }
 
+/**
+ * Provider-triggered quarantine, scoped to the provider that flagged the
+ * account (e.g. an Antigravity Terms of Service suspension). Persisted and
+ * only lifted by an explicit operator restore — re-authentication does not
+ * clear it. Sibling providers on the same account (Codex, Ollama, …) keep
+ * serving; contrast with the account-wide `flagged` operator quarantine.
+ */
+export interface ProviderQuarantine {
+  reason: string;
+  quarantinedAt: number;
+  sanction?: AntigravitySanction;
+}
+
 // Runtime state for a single account
 export interface AccountRuntime {
   config: AccountConfig;
@@ -715,6 +728,8 @@ export interface AccountRuntime {
   };
   /** Provider-local auth failures/cooldowns; Google/Ollama remain routable. */
   invalidProviders?: Record<string, string>;
+  /** Provider-scoped quarantines from the provider itself; siblings stay routable. */
+  quarantinedProviders?: Record<string, ProviderQuarantine>;
   providerCooldowns?: Record<string, number>;
   /** Providers the operator turned off for this account only. */
   disabledProviders?: string[];
@@ -734,10 +749,9 @@ export interface AccountRuntime {
   // Status
   lastUsed: number;
   lastError: string | null;
-  antigravitySanction?: AntigravitySanction;
   consecutiveErrors: number;
   disabled: boolean; // permanently disabled (revoked token, etc.)
-  flagged: boolean; // flagged for infringement/abuse by Google
+  flagged: boolean; // account-wide operator quarantine; provider quarantines live in quarantinedProviders
   flaggedAt?: number; // epoch ms when the flag/ban was first detected
   inFlightRequests: number;
   inFlightByModel: Record<string, number>;
@@ -836,7 +850,9 @@ export interface PersistedState {
       flagged: boolean;
       flaggedAt?: number | null;
       flagReason?: string | null;
+      /** Legacy whole-account sanction state; migrated to quarantinedProviders on load. */
       antigravitySanction?: AntigravitySanction;
+      quarantinedProviders?: Record<string, ProviderQuarantine>;
       allowFreshWindowStartsOverride?: boolean;
       disabledProviders?: string[];
       quota?: ModelQuota[];
@@ -972,11 +988,12 @@ export interface AccountStatus {
   lastUsed: number;
   lastError: string | null;
   flaggedAt?: number | null;
-  antigravitySanction?: AntigravitySanction;
   consecutiveErrors: number;
   hasValidToken: boolean;
   /** Provider-scoped authentication failures; sibling providers may remain usable. */
   invalidProviders?: Record<string, string>;
+  /** Provider-triggered quarantines; only these providers are out of rotation. */
+  quarantinedProviders?: Record<string, ProviderQuarantine>;
   /** Provider-scoped cooldown deadlines, kept separate from account breakers. */
   providerCooldowns?: Record<string, number>;
   /** Providers the operator turned off for this account only. */

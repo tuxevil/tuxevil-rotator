@@ -106,7 +106,7 @@ export async function serveAccessProbe(req: IncomingMessage, res: ServerResponse
         return;
       }
       sanction = parseAntigravityAccountSanction(provider, "access-probe", status, detail);
-      if (sanction) await rotator.quarantineAccountAfterForbidden(account, sanction);
+      if (sanction) await rotator.quarantineAccountAfterForbidden(account, sanction, provider);
       // Do not turn a successful HTTP envelope with missing/failed completion into access success.
       if (forwarded.response.ok && !completedAccessProbe(provider, detail)) status = null;
     } catch { status = null; transport = true; }

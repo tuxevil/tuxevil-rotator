@@ -1,7 +1,7 @@
 // Operator action items, each with the action that resolves it.
 
 import type { DashboardOverview, DashboardRoutingDiagnostics } from "../../dashboard-types.js";
-import { errorHint, type Tone } from "./status.js";
+import { errorHint, providerLabel, type Tone } from "./status.js";
 
 export type AttentionAction =
   | { kind: "open-account"; email: string }
@@ -207,6 +207,24 @@ export function buildAttention(
       });
     }
 
+    const quarantinedProviders = Object.entries(account.quarantinedProviders ?? {});
+    const hasProviderQuarantine = quarantinedProviders.length > 0 && account.status !== "flagged";
+    if (hasProviderQuarantine) {
+      const [firstProvider, firstQuarantine] = quarantinedProviders[0];
+      items.push({
+        id: `provider-quarantine:${account.email}`,
+        severity: "critical",
+        title: `${name(account.email)} quarantined on ${quarantinedProviders.map(([provider]) => providerLabel(provider)).join(", ")}`,
+        ...(firstQuarantine.quarantinedAt ? { detectedAt: firstQuarantine.quarantinedAt } : {}),
+        detail: truncate(firstQuarantine.reason || `Flagged by ${providerLabel(firstProvider)}.`, 220),
+        hint: "Only the quarantined provider is out of rotation — sibling providers on this account keep serving. Restore lifts the quarantine once the provider has lifted its suspension.",
+        actions: [
+          { kind: "open-account", email: account.email },
+          { kind: "restore", email: account.email },
+        ],
+      });
+    }
+
     if (account.status === "flagged") {
       items.push({
         id: `flagged:${account.email}`,
@@ -224,7 +242,7 @@ export function buildAttention(
           { kind: "restore", email: account.email },
         ],
       });
-    } else if (account.status === "error") {
+    } else if (account.status === "error" && !hasProviderQuarantine) {
       items.push({
         id: `error:${account.email}`,
         severity: "warning",
